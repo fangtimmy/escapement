@@ -233,17 +233,17 @@ enum Effect { None, Applied, Unknown }   // 副作用语义，见 §7.3
 
 ### 5.3 预算与压缩
 
-**触发**：`context_tokens > context_window - reserve_tokens`（`reserve_tokens` 默认 16384）。检查点只在边界：每个 turn 结束时（工具批次结算后、下一次请求前）以及每条投递注入前。
+**触发**：`context_tokens > context_window - reserve_tokens`（`reserve_tokens` 默认 16384）。检查只发生在 **run 边界**：有投递待处理、尚未开 run 时，先压缩再开 run。不在 turn 中途、不在工具批次中间压缩——否则摘要会切在一轮里，下一次请求结构就不合法了。
 
-**context_tokens 来源**：最近一次**有效** usage（跳过 `interrupted` / `failed` / 全零）；没有则按 chars/4 估算，图片固定按 4800 字符估。估算偏保守。
+**context_tokens 来源**：最近一条 `usage.report` 的 `input_tokens + cache_read_tokens`（缓存命中的 token 仍是提示的一部分，各家是否计入 `input_tokens` 不一致，所以两者相加，宁高不低）；没有任何 usage 时按 chars/4 估算，图片每张固定 4096 token 估。
 
-**保留窗口**：`keep_recent_tokens` 默认 20000。从最新 turn 往旧累加，达到阈值即停。**切点必须落在 turn 边界**（某条 `user.message` 之后、该轮第一个 `assistant.start` 之前），所以永远整轮保留——不做 pi 的「turn 内切分 + 前缀摘要」。
+**保留窗口**：`keep_recent_tokens` 默认 20000。最新一轮永远保留，再往旧逐轮扩展直到超预算。**切点必须落在 turn 边界**（某条 `user.message`），所以永远整轮保留——不做 pi 的「turn 内切分 + 前缀摘要」。
 
 **摘要**：一次独立 `Purpose::Compaction` 的 turn，结果写进 `context.compaction.end{summary}`。
 
-- 结构化段落，固定顺序：Goal / Constraints & Preferences / Progress(Done, In Progress, Blocked) / Key Decisions / Next Steps / Critical Context。保留路径、函数名、错误原文。
-- **累进**：已有摘要时不是重新总结，而是「保留旧内容 + 追加新信息 + 更新状态」。否则每压一次就丢掉更早的历史。
-- 摘要输入：`thinking` 不进（重放的思考本就不在有效上下文里）、单条工具结果截断到 2000 字符、尾部附 `<read-files>` / `<modified-files>` 清单（从窗口内 read/write/edit 调用推导）。
+- 结构化段落，固定顺序：Goal / State / Decisions / Open items / Next step。要求引用路径、标识符、数字与错误原文，而不是转述。
+- **累进**：请求里带上一份旧摘要（即投影里的 `<summary>` 框架），所以是「保留旧内容 + 合并新信息」；否则每压一次就丢掉更早的历史。
+- 摘要输入是 `[floor, keep_from)` 的常规投影：**不含保留下来的近期轮**（它们不是溢出的原因，再发一遍只会同样超窗），不含工具（`tools` 清空，摘要轮不可能产生副作用）。
 - 投影时摘要带固定框架出现：
 
   ```text
@@ -254,9 +254,11 @@ enum Effect { None, Applied, Unknown }   // 副作用语义，见 §7.3
   </summary>
   ```
 
-**失败**：摘要 turn 以 `error` 结束或 `length` 截断 ⇒ **不落 checkpoint**（半截摘要绝不能当事实），`status: failed`；本轮照常继续请求，可能超窗，错误原样返回，下一轮再试。
+**失败**：摘要 turn 报错或产出空文本 ⇒ **不落 checkpoint**（半截摘要绝不能当事实），`status: failed`，floor 不动；本轮照常继续请求，可能超窗，错误原样返回，下一轮再试。
 
-`context_floor` 只在 `context.compaction.end{status: completed}` 时推进；`keep_from` 记录被保留的起始 seq。
+`context_floor` 只在 `context.compaction.end{status: completed}` 时推进到 `keep_from`；否则保持不变。
+
+**没有可压缩内容时不压缩**：若 `[floor, keep_from)` 里没有任何 `user.message` / `assistant.delta` / `toolcall.end`，说明整个上下文都在保留窗口内，空摘要只会看起来像保住了历史。
 
 ### 5.4 RequestSnapshot
 

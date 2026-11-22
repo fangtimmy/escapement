@@ -95,9 +95,11 @@ stopping is not the same as inserting.
 ## Status
 
 Done: journal + invariants, compile, SQLite store, run loop, steering, cancellation,
-crash recovery, the four tools (`read/write/edit/bash`, pi parameter names), the local
-environment, HTTP + SSE, 42 tests and an end-to-end smoke test against a mock gateway.
+crash recovery, compaction, the four tools (`read/write/edit/bash`, pi parameter names),
+the local environment, HTTP + SSE, 44 tests and an end-to-end smoke test against a mock
+gateway.
 
-Next: automatic compaction (the journal events, projection and limits exist; the run
-that produces the summary does not), image normalization at ingress, the docker
-environment, `purge_session`, and a TypeScript SDK for the business layer.
+Next: image normalization at ingress (spec §4.5 — the journal can already hold images,
+but nothing normalizes them yet), the docker environment, `purge_session`, a TS SDK for the
+business layer, and the deferred compaction refinements (tool-output truncation and
+file-list appendix in the summariser input).
