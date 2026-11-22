@@ -84,6 +84,7 @@ $ESCAPEMENT_DATA_DIR/
   escapement.db        # agents, sessions, entries, inbox, provider_models, usage
   token                # HTTP bearer token（0600）
   workspaces/<agent>/  # local 环境的 cwd 根
+  tool-output/<session>/<seq>.log   # bash 超限时的完整输出（非事实来源，可清理）
 ```
 
 引擎是内部细节；**对外契约只有 §9 的接口与 §12 的版本**。但有一条硬约束：journal 的 `seq` 必须能在不重写历史行的前提下追加，且能按 `seq` 范围高效读。
@@ -131,7 +132,7 @@ struct Entry {
 | `toolcall.start` | `call: CallRef {assistant, index}` | 工具批次 |
 | `toolcall.output` | `toolcall: Seq, text` | 工具执行中（可选） |
 | `toolcall.end` | `toolcall, status: ToolOutcome, effect: Effect, content: Vec<Content>, elapsed_ms?` | 工具结束 |
-| `context.compaction.start` | `context: Seq, keep_from: Option<Seq>` | 边界 |
+| `context.compaction.start` | `context: Seq, keep_from: Option<Seq>`（`keep_from` 是 turn 边界的 `user.message` seq） | 边界 |
 | `context.compaction.end` | `compaction: Seq, status: Outcome, summary: Option<String>, elapsed_ms?` | 边界 |
 
 ```rust
@@ -162,18 +163,37 @@ enum Effect { None, Applied, Unknown }   // 副作用语义，见 §7.3
 
 ### 4.4 内容与限额
 
-限额是配置项（`limits.*`），默认值第一版先固定：
+工具输出截断对齐 pi：**两个独立上限（行 / 字节），谁先命中算谁，绝不返回半行**。限额是配置项（`limits.*`）。
 
-| 项 | 默认 | 作用 |
+| 项 | 默认 | 说明 |
 |---|---|---|
-| 单条 `assistant.delta` | 256 KiB | 防畸形流 |
+| 工具输出行上限 | 2000 行 | `read` 与 `bash` 共用 |
+| 工具输出字节上限 | 50 KiB | 同上 |
+| `read` 保留 | 头部 | 截断提示带 `Use offset=<n> to continue.` |
+| `bash` 保留 | 尾部 | 错误与最终结果在末尾；完整输出 spill 到文件 |
+| 单行超限 | 返回空 + 可执行建议 | 不给半行、不给空话 |
+| 单张图片（内联） | ≤ 4 MiB 且 ≤ 2000×2000 | 归一化见 §4.5 |
+| 单条 entry 序列化后 | 24 MiB | 硬上限，超出拒绝追加 |
+| 单条 `assistant.delta` | 256 KiB | **我们独有**（流式 journal），防畸形流 |
 | 单个 assistant 生成总量 | 4 MiB | 同上 |
-| 单次工具结果 | 1 MiB（超出截断并标注） | 防 `cat core.dump` |
-| `read` 单次返回 | 256 KiB | 同上 |
-| 单张图片 | 10 MiB | 内联进 journal |
-| 单条 entry 序列化后 | 16 MiB | 硬上限 |
+| 单次请求总字节 | 32 MiB | 超限报错，不静默丢图 |
 
-`read` / `bash` 的截断必须**显式**：结果文本里带 `[truncated: N bytes omitted]`，绝不静默丢。
+**完整输出 spill。** `bash` 输出超限时，完整内容写到 `$DATA_DIR/tool-output/<session_id>/<seq>.log`，结果文本里给出路径。spill 文件**不是事实来源**（journal 才是），可随保留策略清理；路径失效不影响历史可解释性。
+
+截断必须显式，形如 `[Showing lines A-B of N. Full output: <path>]`、`[Showing last <size> of line N …]`、`[N more lines in file. Use offset=<n> to continue.]`。绝不静默丢。
+
+### 4.5 图片归一化（入口变换）
+
+图片在**入口**归一化，journal 存归一化后的字节；`compile` 不碰像素。入口有三处：delivery 注入、工具结果（`read` 或远端插件返回的 image 块）、将来的附件。
+
+1. 允许的 mime：`png / jpeg / webp / gif`。其它（如 `bmp`）能转则转 png，不能转则**用文本占位符顶替**，不让整轮失败。
+2. 尺寸：长边 ≤ 2000px 且编码后 ≤ 4 MiB，jpeg 质量 80。超限缩放；缩放失败同样用占位符。
+3. 模型不支持图片（`provider_models.metadata.modalities.input` 不含 `image`）⇒ 存**文本占位符**而不是图片块。误发会让网关 400，宁可在入口丢。
+4. 占位符是可读文本，进 journal，例如 `[Image omitted: could not be converted to a supported inline image format]`、`[Image resized 4032x3024 to 2000x1500]`、`[Image converted from image/bmp to image/png]`。这样事后能解释「模型当时看到的是什么」。
+5. `Content::Image` 带可选 `detail`（`low/high/auto`），原样透传给网关。
+6. 归一化失败只降级、不重试；进入请求的任何图片都必须是已归一化的。
+
+理由：pi 在 prompt 输入、`read`、任意工具的 image 结果三处做同一件事（`utils/image-process.js`、`utils/tool-result-images.js`），默认 `autoResize: true`，上限 2000×2000 / 4.5 MiB / jpeg q80，且**每个模型的 `inputLimits.images.resize` 可以不同**。我们不引入模型级差异，用一组固定值；不归一化的后果是 12MP 截图吃满上下文或直接 400。
 
 ---
 
@@ -191,7 +211,7 @@ enum Effect { None, Applied, Unknown }   // 副作用语义，见 §7.3
 | `assistant.start..end` | `assistant`，text + tool_calls（若有） |
 | `thinking.*` | `assistant.reasoning_content`（仅在模型声明支持 reasoning 时） |
 | `toolcall.end` | `tool`，`tool_call_id = wire_id` |
-| `context.compaction.end{summary}` | `user`（带显式分隔标记的摘要块） |
+| `context.compaction.end{summary}` | `user`，外层固定框架，见 §5.3 |
 
 `context_floor` + `keep_from` 之前的 turn 不再投影（已被摘要覆盖）。
 
@@ -210,10 +230,30 @@ enum Effect { None, Applied, Unknown }   // 副作用语义，见 §7.3
 
 ### 5.3 预算与压缩
 
-- 请求前按 `provider_models.metadata.context_window` 与 `max_output_tokens` 计算预算，超限先压缩再请求。
-- 压缩是一次独立 `Purpose::Compaction` 的 turn：把 `keep_from` 之前的 turn 摘要成一段文本，写进 `context.compaction.end{summary}`，并推进 `context_floor`。
-- `summary` 内联、受 §4.4 限额约束；超出则截断并标注。
-- 压缩失败不阻塞：`status: failed`，本轮照常请求（预算可能超限，由网关报错，错误原样返回）。
+**触发**：`context_tokens > context_window - reserve_tokens`（`reserve_tokens` 默认 16384）。检查点只在边界：每个 turn 结束时（工具批次结算后、下一次请求前）以及每条投递注入前。
+
+**context_tokens 来源**：最近一次**有效** usage（跳过 `interrupted` / `failed` / 全零）；没有则按 chars/4 估算，图片固定按 4800 字符估。估算偏保守。
+
+**保留窗口**：`keep_recent_tokens` 默认 20000。从最新 turn 往旧累加，达到阈值即停。**切点必须落在 turn 边界**（某条 `user.message` 之后、该轮第一个 `assistant.start` 之前），所以永远整轮保留——不做 pi 的「turn 内切分 + 前缀摘要」。
+
+**摘要**：一次独立 `Purpose::Compaction` 的 turn，结果写进 `context.compaction.end{summary}`。
+
+- 结构化段落，固定顺序：Goal / Constraints & Preferences / Progress(Done, In Progress, Blocked) / Key Decisions / Next Steps / Critical Context。保留路径、函数名、错误原文。
+- **累进**：已有摘要时不是重新总结，而是「保留旧内容 + 追加新信息 + 更新状态」。否则每压一次就丢掉更早的历史。
+- 摘要输入：`thinking` 不进（重放的思考本就不在有效上下文里）、单条工具结果截断到 2000 字符、尾部附 `<read-files>` / `<modified-files>` 清单（从窗口内 read/write/edit 调用推导）。
+- 投影时摘要带固定框架出现：
+
+  ```text
+  The conversation history before this point was compacted into the following summary:
+
+  <summary>
+  …summary…
+  </summary>
+  ```
+
+**失败**：摘要 turn 以 `error` 结束或 `length` 截断 ⇒ **不落 checkpoint**（半截摘要绝不能当事实），`status: failed`；本轮照常继续请求，可能超窗，错误原样返回，下一轮再试。
+
+`context_floor` 只在 `context.compaction.end{status: completed}` 时推进；`keep_from` 记录被保留的起始 seq。
 
 ### 5.4 RequestSnapshot
 
@@ -286,12 +326,14 @@ v1 工具的 `interruptible`：`bash = true`（杀子进程，`effect: Unknown`�
 
 | 工具 | 参数 | 中断 | 说明 |
 |---|---|---|---|
-| `read` | `path, offset?, limit?` | 否 | 在 environment 内读；超限截断并标注 |
-| `write` | `path, content` | 否 | 在 environment 内整文件写 |
-| `edit` | `path, old, new` | 否 | 精确替换；`old` 必须唯一匹配，否则报错 |
-| `bash` | `command, cwd?, timeout_ms?` | 是 | 在 environment 内执行；输出截断并标注 |
+| `read` | `path, offset?, limit?` | 否 | `offset` 1-indexed，`limit` 行数；头部截断（§4.4）；图片走 §4.5 |
+| `write` | `path, content` | 否 | 覆盖写，自动建父目录 |
+| `edit` | `path, edits: [{oldText, newText}]` | 否 | 多条一次性替换；对**原文件**匹配、互不重叠、各自唯一；任一不满足则整体拒绝 |
+| `bash` | `command, timeout?` | 是 | 在 environment 内执行；`timeout` 单位**秒**，无默认超时，上限 2147483647 ms；`cwd` 恒为 session cwd |
 
-不做的：异步执行、`yield_time`、`write_stdin`、会话复用、`grep`/`glob`（用 `bash`）、`submit_*` 之类的业务工具。
+参数名与语义**照抄 pi**（`read/write/edit/bash`），不设 `file_path`、`old_string` 之类的别名——模型对这几个名字最熟。`bash` 的结果文本带退出码、耗时与截断说明（`Command timed out after N seconds` / `Command aborted`）。
+
+不做的：异步执行、`yield_time`、`write_stdin`、会话复用、`grep`/`glob`/`ls`/`find`（用 `bash`）、`submit_*` 之类的业务工具。
 
 ### 7.2 声明与参数校验
 
@@ -604,7 +646,28 @@ relay：    POST /agents/{id}/deliver（带同一个 delivery_id）
 
 按优先级，实现前必须定下来的小事：
 
-1. `read`/`write`/`edit` 的参数命名（`path` vs `file_path`，`old`/`new` vs `old_string`/`new_string`）——直接抄 pi 的，减少模型适配成本。
-2. `instructions` 里是否自动注入 `cwd`、工具清单、时间——v1 只注入 `cwd`，其余交给业务写进 instructions。
-3. 压缩的触发阈值（占 `context_window` 的百分比）与 `keep_from` 的选择策略（保留最近 N 个 turn 还是按 token）。
-4. agent `error` 状态下的恢复入口是 `PATCH` 还是显式 `POST /agents/{id}/retry`。
+1. ~~工具参数命名~~ → 已定：照抄 pi（§7.1）。
+2. `instructions` 只注入 `cwd`，工具清单与时间不注入（由业务写进 instructions）。
+3. ~~压缩阈值与切点~~ → 已定：reserve 16384 / keep_recent 20000，按整轮切（§5.3）。
+4. agent `error` 的恢复入口：`PATCH /agents/{id}` 重新绑定 `provider_model` 即视为重试，不单开 `/retry`。
+5. 图片归一化是否留在核心（需要 `image` crate 解码 png/jpeg/webp/gif）还是要求投递方预缩放——**当前选前者**，因为它同时覆盖 `read` 工作区图片这条核心路径。
+6. spill 文件保留期（建议跟随 session 保留策略，默认 30 天）。
+
+---
+
+## 16. 与 pi 的刻意差异
+
+对齐行为见 §4.4 / §4.5 / §5.2 / §5.3 / §7.1。以下是**明知不同**的地方，写下来避免以后被当成 bug「修掉」：
+
+| 项 | pi | escapement | 理由 |
+|---|---|---|---|
+| journal 粒度 | 每条消息落一行，流式中不落 | 逐 delta 落盘（`assistant.delta` / `thinking.delta`） | 会话是唯一事实 + 实时流要能重放；代价是限额（§4.4 两行「我们独有」） |
+| 输入入口 | `steer` / `followUp` / `nextTurn` 直接进 session | delivery 先进 inbox（loop 外），消费时才落 `user.message` | 业务侧要能「已接受未处理」的可观察状态 |
+| 中断 | 中止即整条 assistant 不进投影 | 保留 text、丢弃 reasoning/tool_calls | 用户可见的半句话有价值，reasoning 无法合法重放 |
+| 孤儿 tool call | 补 `No result provided` 的 synthetic 结果 | 整条丢 | v1 无异步工具，不会产生孤儿 |
+| 中断后的连续性 | 无 | 无（明确不做思考摘要） | 保持简单；需要连续性由下一条 user 消息自己带 |
+| 压缩切分 | 可在 turn 内切，配前缀摘要 | 只在 turn 边界切，整轮保留 | 我们的边界不变量更严，换掉一整类状态 |
+| 压缩超窗恢复 | 失败后做 omission edits + 重试一次 | 不重试，`status: failed`，错误原样返回 | 不确定的副作用与重放不自动做 |
+| 模型元数据 | 内置 catalog + 每模型 `inputLimits` | 只认 magpie `/models`，一组统一图片上限 | 我们不做供应商适配层 |
+| 工具结果 spill | 临时文件（`pi-output-*`） | `$DATA_DIR/tool-output/<session>/<seq>.log` | 可被保留策略覆盖，位置可预测 |
+| 压缩摘要存储 | 独立 `compaction` entry + `firstKeptEntryId` | `context.compaction.end{summary}` 事件 + `context_floor` | 事件枚举更少，重放规则不变 |
