@@ -95,7 +95,10 @@ curl -s -H "$H" "http://127.0.0.1:7411/sessions/se_.../events?from_seq=0"
 A **turn** is one model request. A **step** is that turn plus all its tool calls. A
 **run** is one or more steps. The existing `inject: "turn"` schedules input for a new
 run; `inject: "step"` lands after the current tool batch, before the next model request.
-`cancel` stops a run without injecting anything.
+`inject: "preempt"` can interrupt a model turn or interruptible tool before steering
+the same run. `cancel` stops the run and leaves queued work for the next wake.
+After daemon restart, `start` or a new run-opening delivery recovers the journal
+before processing the backlog; tool calls are never replayed.
 
 ## TypeScript client
 

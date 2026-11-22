@@ -1,16 +1,13 @@
 //! The loop engine: one agent at a time, driven by deliveries and journalled as it goes.
 //!
 //! Ordering rules that matter (docs/spec/core.md §6.2):
-//! * deliveries are merged into one `user.message` per injection point, in acceptance
-//!   order, so a burst of steers reads as one instruction rather than several turns;
-//! * `Step`/`Preempt` only land at a turn boundary, so no message ever interrupts a
-//!   half-recorded turn;
-//! * a cancelled turn ends as `interrupted` and leaves the delivery in the inbox, so the
-//!   next run picks it up instead of losing it.
+//! * deliveries are accepted durably, then injected in bounded batches at step boundaries;
+//! * preemption interrupts an operation, not the run; the step settles before injection;
+//! * cancellation stops the runner and leaves unconsumed deliveries in the inbox.
 
 mod control;
 
-use control::RunControl;
+use control::{RunControl, RunnerLease};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -143,55 +140,6 @@ pub struct Engine<F: BackendFactory> {
     data_dir: PathBuf,
     runners: Mutex<HashMap<String, Arc<RunControl>>>,
     counter: AtomicU64,
-}
-
-/// Owns the registration until the runner exits, even if its future is dropped.
-struct RunnerLease<F: BackendFactory> {
-    engine: Arc<Engine<F>>,
-    control: Arc<RunControl>,
-    id: String,
-    active: bool,
-}
-
-impl<F: BackendFactory> RunnerLease<F> {
-    async fn drive(&mut self) -> Result<()> {
-        loop {
-            let result = self.engine.run_inner(&self.id, &self.control).await;
-            let mut runners = self.engine.runners.lock().unwrap();
-            let result = match result {
-                Ok(()) if self.control.stop.is_cancelled() => Err(Error::Cancelled),
-                Ok(()) => match self.engine.store.has_work(&self.id) {
-                    Ok(true) => continue,
-                    Ok(false) => Ok(()),
-                    Err(error) => Err(error),
-                },
-                Err(error) => Err(error),
-            };
-            let status = if matches!(result, Ok(()) | Err(Error::Cancelled)) {
-                "idle"
-            } else {
-                "error"
-            };
-            let _ = self.engine.store.set_status(&self.id, status);
-            runners.remove(&self.id);
-            self.active = false;
-            return result;
-        }
-    }
-}
-
-impl<F: BackendFactory> Drop for RunnerLease<F> {
-    fn drop(&mut self) {
-        if self.active {
-            let mut runners = self
-                .engine
-                .runners
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let _ = self.engine.store.set_status(&self.id, "error");
-            runners.remove(&self.id);
-        }
-    }
 }
 
 impl<F: BackendFactory> Engine<F> {
@@ -484,11 +432,12 @@ impl<F: BackendFactory> Engine<F> {
             match inject {
                 Inject::Turn | Inject::Compact => self.start(agent_id)?,
                 Inject::Preempt => {
-                    let runners = self.runners.lock().unwrap();
-                    if let Some(control) = runners.get(agent_id)
-                        && self.store.is_pending(agent_id, &ack.delivery_id)?
-                    {
-                        control.preempt();
+                    let control = self.runners.lock().unwrap().get(agent_id).cloned();
+                    if let Some(control) = control {
+                        let _gate = control.steering.lock().unwrap();
+                        if self.store.is_pending(agent_id, &ack.delivery_id)? {
+                            control.preempt();
+                        }
                     }
                 }
                 Inject::Step => {}
@@ -594,16 +543,7 @@ impl<F: BackendFactory> Engine<F> {
                 "to_seq is not behind the journal head".into(),
             ));
         }
-        let kept: Vec<_> = journal
-            .entries()
-            .iter()
-            .filter(|entry| entry.seq <= to_seq)
-            .cloned()
-            .collect();
-        // Replaying the prefix is the cheapest honest test of "can the journal stand here?":
-        // every append-time invariant runs again, and `is_boundary` answers whether a run could
-        // start from it.
-        let truncated = Session::open(session_id, kept, self.limits.clone())?;
+        let truncated = journal.prefix(to_seq)?;
         if !truncated.state().is_rewind_boundary() {
             return Err(Error::InvalidArgument(format!(
                 "seq {to_seq} is not a configured run boundary"
@@ -642,8 +582,8 @@ impl<F: BackendFactory> Engine<F> {
     /// Does the session's model accept images? Unknown configuration counts as no.
     fn supports_images(&self, journal: &Session) -> bool {
         journal
-            .state()
-            .provider_model_id()
+            .request_config()
+            .provider_model
             .and_then(|id| self.store.get_provider_model(id).ok().flatten())
             .map(|row| ModelInfo::from_metadata(&row.metadata).capabilities.images)
             .unwrap_or(false)
@@ -686,12 +626,7 @@ impl<F: BackendFactory> Engine<F> {
         }
         let control = Arc::new(RunControl::default());
         runners.insert(id.to_owned(), control.clone());
-        Some(RunnerLease {
-            engine: self.clone(),
-            control,
-            id: id.to_owned(),
-            active: true,
-        })
+        Some(RunnerLease::new(self.clone(), id.to_owned(), control))
     }
 
     pub fn is_running(&self, agent_id: &str) -> bool {
@@ -766,7 +701,7 @@ impl<F: BackendFactory> Engine<F> {
             // Serialize choosing an injection point with signaling preemption. A
             // delivery already included in this request must not interrupt it.
             let operation = {
-                let _gate = self.runners.lock().unwrap();
+                let _gate = control.steering.lock().unwrap();
                 if control.stop.is_cancelled() {
                     return self.cancel_run(&mut journal, agent_id);
                 }
@@ -784,13 +719,7 @@ impl<F: BackendFactory> Engine<F> {
             })?;
             let (row, info) = self.model_row(&journal)?;
             let snapshot = info.snapshot(row.id);
-            let compiled = compile(
-                journal.entries(),
-                journal.state(),
-                info.capabilities,
-                snapshot.max_output_tokens,
-                &self.limits,
-            )?;
+            let compiled = compile(&journal, info.capabilities, snapshot.max_output_tokens)?;
             let backend = self.factory.build(&row)?;
             let run = journal.state().run().expect("run is open");
             let context = journal.last_seq();
@@ -835,39 +764,26 @@ impl<F: BackendFactory> Engine<F> {
                         })
                     });
                     let calls = completion.calls.clone();
-                    let end = self.commit(
+                    let end = journal.last_seq() + 1;
+                    let events = [Event::AssistantEnd {
+                        assistant,
+                        status,
+                        finish,
+                        calls: calls.clone(),
+                        response: completion.response.clone(),
+                        elapsed_ms: None,
+                    }];
+                    let usage = completion
+                        .usage
+                        .map(|report| usage_event(assistant, report, &info));
+                    let (usage, cost) = usage.unzip();
+                    self.persist(
                         &mut journal,
                         agent_id,
-                        Event::AssistantEnd {
-                            assistant,
-                            status,
-                            finish,
-                            calls: calls.clone(),
-                            response: completion.response.clone(),
-                            elapsed_ms: None,
-                        },
+                        events.into_iter().chain(usage),
+                        &[],
+                        cost,
                     )?;
-                    if let Some(usage) = completion.usage {
-                        self.commit(
-                            &mut journal,
-                            agent_id,
-                            Event::UsageReport {
-                                assistant,
-                                codec: "openai-completions".into(),
-                                report: usage,
-                                raw: Value::Null,
-                            },
-                        )?;
-                        let cost = info.cost(&usage);
-                        self.store.add_usage(
-                            agent_id,
-                            usage.input_tokens,
-                            usage.output_tokens,
-                            usage.cache_read_tokens,
-                            usage.cache_write_tokens,
-                            cost,
-                        )?;
-                    }
                     if !completion.text.trim().is_empty() {
                         let preview: String = completion.text.chars().take(280).collect();
                         self.store
@@ -889,8 +805,8 @@ impl<F: BackendFactory> Engine<F> {
                             break;
                         }
                         let declaration = journal
-                            .state()
-                            .tools()
+                            .request_config()
+                            .tools
                             .iter()
                             .find(|tool| tool.name == call.name)
                             .cloned();
@@ -959,7 +875,7 @@ impl<F: BackendFactory> Engine<F> {
                         } else {
                             tools::execute(
                                 &env,
-                                journal.state().tools(),
+                                journal.request_config().tools,
                                 &call.name,
                                 &call.arguments,
                                 &self.limits,
@@ -1124,13 +1040,7 @@ impl<F: BackendFactory> Engine<F> {
             reason: "configuration incomplete",
         })?;
         let context = journal.last_seq();
-        let compiled = session::compile_compaction(
-            journal.entries(),
-            journal.state(),
-            keep_from,
-            info.capabilities,
-            &self.limits,
-        )?;
+        let compiled = session::compile_compaction(journal, keep_from, info.capabilities)?;
         let backend = self.factory.build(row)?;
         let compaction = context + 1;
         let run = compaction + 1;
@@ -1177,11 +1087,16 @@ impl<F: BackendFactory> Engine<F> {
             (Err(Error::Cancelled), _) => Outcome::Interrupted,
             _ => Outcome::Failed,
         };
-        self.commit_batch(
-            journal,
-            agent_id,
-            [
-                assistant_end(assistant, outcome, result.as_ref().ok()),
+        let (usage, cost) = result
+            .as_ref()
+            .ok()
+            .and_then(|completion| completion.usage)
+            .map(|report| usage_event(assistant, report, info))
+            .unzip();
+        let events = [assistant_end(assistant, outcome, result.as_ref().ok())]
+            .into_iter()
+            .chain(usage)
+            .chain([
                 Event::RunEnd {
                     run,
                     status: outcome,
@@ -1193,38 +1108,15 @@ impl<F: BackendFactory> Engine<F> {
                     summary: summary.map(str::to_owned),
                     elapsed_ms: None,
                 },
-            ],
-            if outcome == Outcome::Interrupted {
-                &[]
-            } else {
-                deliveries
-            },
-        )?;
+            ]);
+        let deliveries = if outcome == Outcome::Interrupted {
+            &[]
+        } else {
+            deliveries
+        };
+        self.persist(journal, agent_id, events, deliveries, cost)?;
 
         match result {
-            Ok(completion) if outcome == Outcome::Completed => {
-                if let Some(usage) = completion.usage {
-                    self.commit(
-                        journal,
-                        agent_id,
-                        Event::UsageReport {
-                            assistant,
-                            codec: "openai-completions".into(),
-                            report: usage,
-                            raw: Value::Null,
-                        },
-                    )?;
-                    self.store.add_usage(
-                        agent_id,
-                        usage.input_tokens,
-                        usage.output_tokens,
-                        usage.cache_read_tokens,
-                        usage.cache_write_tokens,
-                        info.cost(&usage),
-                    )?;
-                }
-                Ok(())
-            }
             // Failing to compact is not a reason to fail the agent: the next request may
             // still fit, and if it does not, the provider says so with a specific error.
             Err(Error::Upstream(message)) => {
@@ -1245,9 +1137,20 @@ impl<F: BackendFactory> Engine<F> {
         events: impl IntoIterator<Item = Event>,
         deliveries: &[&str],
     ) -> Result<()> {
+        self.persist(journal, agent_id, events, deliveries, None)
+    }
+
+    fn persist(
+        &self,
+        journal: &mut Session,
+        agent_id: &str,
+        events: impl IntoIterator<Item = Event>,
+        deliveries: &[&str],
+        cost: Option<f64>,
+    ) -> Result<()> {
         let entries = journal.plan_batch(events, now())?;
         self.store
-            .append_transition(journal.id(), agent_id, &entries, deliveries)?;
+            .append_transition(journal.id(), agent_id, &entries, deliveries, cost)?;
         for entry in entries {
             journal.commit(entry)?;
         }
@@ -1289,7 +1192,7 @@ impl<F: BackendFactory> Engine<F> {
                 .await?;
         } else {
             self.store
-                .append_transition(journal.id(), agent_id, &[], &asked)?;
+                .append_transition(journal.id(), agent_id, &[], &asked, None)?;
         }
         Ok(())
     }
@@ -1607,6 +1510,19 @@ impl StreamState {
         }
         Ok(())
     }
+}
+
+fn usage_event(assistant: Seq, report: session::UsageReport, info: &ModelInfo) -> (Event, f64) {
+    let cost = info.cost(&report);
+    (
+        Event::UsageReport {
+            assistant,
+            codec: "openai-completions".into(),
+            report,
+            raw: Value::Null,
+        },
+        cost,
+    )
 }
 
 fn user_event(item: &StoredDelivery) -> Event {

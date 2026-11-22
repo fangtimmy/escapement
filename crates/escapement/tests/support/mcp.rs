@@ -302,6 +302,71 @@ async fn an_expired_mcp_session_does_not_retry_a_tool_call() {
 }
 
 #[tokio::test]
+async fn preempt_interrupts_mcp_and_settles_the_tool_before_steering() {
+    let fixture = Fixture::start("wait", Behavior::Wait).await;
+    let h = Harness::new(vec![scripted_call("first"), done()]).await;
+    attach(&h, &fixture).await;
+    h.engine
+        .deliver(
+            &h.agent,
+            Delivery {
+                id: None,
+                inject: Inject::Turn,
+                content: vec![Content::text("first")],
+                source: None,
+            },
+        )
+        .unwrap();
+    let deadline = std::time::Duration::from_secs(3);
+    tokio::time::timeout(deadline, fixture.server.called.notified())
+        .await
+        .unwrap();
+    h.engine
+        .deliver(
+            &h.agent,
+            Delivery {
+                id: None,
+                inject: Inject::Preempt,
+                content: vec![Content::text("skip lookup")],
+                source: None,
+            },
+        )
+        .unwrap();
+    tokio::time::timeout(deadline, async {
+        while h.engine.is_running(&h.agent) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let journal = h.journal();
+    assert_result(&journal, ToolOutcome::Interrupted, "may already have run");
+    let entries = journal.entries();
+    let tool_end = entries
+        .iter()
+        .find(|e| matches!(e.event, Event::ToolEnd { .. }))
+        .unwrap()
+        .seq;
+    let steer = entries.iter().find(|e| matches!(&e.event, Event::UserMessage { delivery: Some(delivery), .. } if delivery.inject == Inject::Preempt)).unwrap().seq;
+    assert!(tool_end < steer);
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|e| matches!(e.event, Event::RunStart { .. }))
+            .count(),
+        1
+    );
+    assert!(matches!(
+        entries.last().unwrap().event,
+        Event::RunEnd {
+            status: Outcome::Completed,
+            ..
+        }
+    ));
+    assert_eq!(fixture.server.calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn a_busy_session_rejects_configuration_changes_and_can_cancel_mcp() {
     let fixture = Fixture::start("wait", Behavior::Wait).await;
     let h = Harness::new(vec![scripted_call("a")]).await;

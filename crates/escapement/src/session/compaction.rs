@@ -11,7 +11,7 @@
 use serde_json::{Value, json};
 
 use super::compile::{check_request_size, project_messages};
-use super::{Capabilities, CompiledRequest, Content, Entry, Event, RequestConfig, Seq, State};
+use super::{Capabilities, CompiledRequest, Content, Entry, Event, Seq, Session};
 use crate::Result;
 use crate::limits::Limits;
 
@@ -57,20 +57,20 @@ const SUMMARY_TOOL_CHARS: usize = 2000;
 /// longer fits, so sending it again would fail the same way. An earlier summary is included
 /// by `compile`, which is what makes compaction chain instead of forgetting.
 pub fn compile_compaction(
-    entries: &[Entry],
-    state: &State,
+    journal: &Session,
     keep_from: Seq,
     capabilities: Capabilities,
-    limits: &Limits,
 ) -> Result<CompiledRequest> {
+    let entries = journal.entries();
+    let limits = journal.limits();
     let cut = entries
         .iter()
         .position(|entry| entry.seq >= keep_from)
         .unwrap_or(entries.len());
-    let config = RequestConfig::from_entries(entries);
+    let config = journal.request_config();
     let system =
         json!({ "role": "system", "content": config.compaction_prompt.unwrap_or(SUMMARIZER) });
-    let mut messages = project_messages(&entries[..cut], state, capabilities, system);
+    let mut messages = project_messages(&entries[..cut], journal.state(), capabilities, system);
     // Trim what the summariser reads so its own prompt fits: long tool dumps are the main
     // reason history stopped fitting in the first place.
     truncate_for_summary(&mut messages);

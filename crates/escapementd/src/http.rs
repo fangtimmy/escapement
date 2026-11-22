@@ -461,11 +461,9 @@ async fn list_messages(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiRes
         .ok_or(Error::NotFound)?;
     let info = ModelInfo::from_metadata(&row.metadata);
     let compiled = compile(
-        journal.entries(),
-        journal.state(),
+        &journal,
         info.capabilities,
         info.max_output_tokens.min(32_768),
-        ctx.engine.limits(),
     )?;
     let CompiledRequest {
         messages,

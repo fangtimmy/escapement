@@ -851,19 +851,18 @@ fn a_completed_compaction_moves_the_floor_and_hides_older_turns() {
         .unwrap();
 
     assert_eq!(session.state().floor(), keep_from);
-    let compiled = compile(
-        session.entries(),
-        session.state(),
-        caps(),
-        1024,
-        &Limits::default(),
-    )
-    .unwrap();
+    let compiled = compile(&session, caps(), 1024).unwrap();
     let rendered = serde_json::to_string(&compiled.messages).unwrap();
     assert!(rendered.contains("compacted into the following summary"));
     assert!(rendered.contains("finish the task"));
     assert!(!rendered.contains("old question"));
     assert!(rendered.contains("new question"));
+    let historical = session.prefix(compaction - 1).unwrap();
+    assert_eq!(historical.state().floor(), 0);
+    let before = compile(&historical, caps(), 1024).unwrap();
+    let before = serde_json::to_string(&before.messages).unwrap();
+    assert!(before.contains("old question"));
+    assert!(!before.contains("compacted into the following summary"));
 }
 
 #[test]
@@ -916,14 +915,7 @@ fn compile_maps_roles_and_tools() {
         )
         .unwrap();
 
-    let compiled = compile(
-        session.entries(),
-        session.state(),
-        caps(),
-        2048,
-        &Limits::default(),
-    )
-    .unwrap();
+    let compiled = compile(&session, caps(), 2048).unwrap();
     let roles: Vec<&str> = compiled
         .messages
         .iter()
@@ -1009,14 +1001,7 @@ fn an_interrupted_turn_keeps_text_and_drops_reasoning_and_calls() {
         )
         .unwrap();
 
-    let compiled = compile(
-        session.entries(),
-        session.state(),
-        caps(),
-        1024,
-        &Limits::default(),
-    )
-    .unwrap();
+    let compiled = compile(&session, caps(), 1024).unwrap();
     let message = &compiled.messages[2];
     assert_eq!(message["role"], "assistant");
     assert_eq!(message["content"][0]["text"], "partial answer");
@@ -1042,28 +1027,14 @@ fn images_are_placeholders_without_image_support() {
         )
         .unwrap();
 
-    let with_images = compile(
-        session.entries(),
-        session.state(),
-        caps(),
-        1024,
-        &Limits::default(),
-    )
-    .unwrap();
+    let with_images = compile(&session, caps(), 1024).unwrap();
     let part = &with_images.messages[1]["content"][0];
     assert_eq!(part["type"], "image_url");
     assert_eq!(part["image_url"]["url"], "data:image/png;base64,AAAA");
 
     let mut text_only = caps();
     text_only.images = false;
-    let without = compile(
-        session.entries(),
-        session.state(),
-        text_only,
-        1024,
-        &Limits::default(),
-    )
-    .unwrap();
+    let without = compile(&session, text_only, 1024).unwrap();
     let part = &without.messages[1]["content"][0];
     assert_eq!(part["type"], "text");
     assert!(part["text"].as_str().unwrap().contains("omitted"));
@@ -1144,14 +1115,7 @@ fn latest_changes_are_read_from_the_selected_prefix() {
     .unwrap();
     assert_eq!(prefix.request_config().provider_model, Some(1));
     assert_eq!(prefix.request_config().tools, &[external]);
-    let request = compile(
-        prefix.entries(),
-        prefix.state(),
-        caps(),
-        1024,
-        prefix.limits(),
-    )
-    .unwrap();
+    let request = compile(&prefix, caps(), 1024).unwrap();
     assert!(
         request.messages[0]["content"]
             .as_str()
@@ -1178,14 +1142,7 @@ fn compaction_uses_latest_prompt_even_if_changed_after_the_message_cut() {
             at(),
         )
         .unwrap();
-    let request = compile_compaction(
-        session.entries(),
-        session.state(),
-        keep_from,
-        caps(),
-        session.limits(),
-    )
-    .unwrap();
+    let request = compile_compaction(&session, keep_from, caps()).unwrap();
     assert_eq!(
         request.messages[0]["content"],
         "Extract only durable facts."
@@ -1200,14 +1157,7 @@ fn compaction_uses_latest_prompt_even_if_changed_after_the_message_cut() {
     session
         .append(Event::CompactionPromptChanged { text: None }, at())
         .unwrap();
-    let request = compile_compaction(
-        session.entries(),
-        session.state(),
-        keep_from,
-        caps(),
-        session.limits(),
-    )
-    .unwrap();
+    let request = compile_compaction(&session, keep_from, caps()).unwrap();
     assert!(
         request.messages[0]["content"]
             .as_str()
@@ -1240,8 +1190,11 @@ fn opening_a_session_reproduces_its_state() {
     let reopened = Session::open("s1", entries, Limits::default()).unwrap();
     assert_eq!(reopened.last_seq(), session.last_seq());
     assert!(reopened.state().is_boundary());
-    assert_eq!(reopened.state().instructions(), "You are a test agent.");
-    assert_eq!(reopened.state().tools().len(), 2);
+    assert_eq!(
+        reopened.request_config().instructions,
+        Some("You are a test agent.")
+    );
+    assert_eq!(reopened.request_config().tools.len(), 2);
 }
 
 #[test]

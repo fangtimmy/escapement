@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, HashSet};
 use crate::{Error, Limits, Result};
 
 use super::{
-    Call, CallRef, ConfigRefs, Content, DeliveryRef, Event, Outcome, Purpose, Seq, ToolDecl,
-    ToolOutcome, UsageReport,
+    Call, CallRef, ConfigRefs, Content, DeliveryRef, Event, Outcome, Purpose, Seq, ToolOutcome,
+    UsageReport,
 };
 
 /// A step boundary (the assistant turn and its tools have settled) admits new input.
@@ -65,16 +65,10 @@ pub struct State {
     format_version: u32,
 
     provider_model: Option<Seq>,
-    /// The row id that `provider_model` (a seq) points at. Kept separately because a
-    /// seq and a row id are different number spaces that must never be confused.
-    provider_model_id: Option<i64>,
     reasoning: Option<Seq>,
-    reasoning_effort: Option<String>,
     instructions: Option<Seq>,
     tools: Option<Seq>,
     compaction_prompt: Option<Seq>,
-    instructions_text: String,
-    tool_decls: Vec<ToolDecl>,
 
     run: Option<Seq>,
     run_progress: bool,
@@ -121,23 +115,6 @@ impl State {
             tools: self.tools?,
             compaction_prompt: self.compaction_prompt,
         })
-    }
-
-    pub fn instructions(&self) -> &str {
-        &self.instructions_text
-    }
-
-    /// The provider-model row this session is configured with, as an id (not a seq).
-    pub fn provider_model_id(&self) -> Option<i64> {
-        self.provider_model_id
-    }
-
-    pub fn reasoning_effort(&self) -> Option<String> {
-        self.reasoning_effort.clone()
-    }
-
-    pub fn tools(&self) -> &[ToolDecl] {
-        &self.tool_decls
     }
 
     pub fn run(&self) -> Option<Seq> {
@@ -273,7 +250,6 @@ impl State {
                 require(self.is_boundary(), seq, "configuration change inside a run")?;
                 require(*provider_model > 0, seq, "invalid provider model")?;
                 self.provider_model = Some(seq);
-                self.provider_model_id = Some(*provider_model);
             }
             Event::ReasoningChanged { effort } => {
                 require(self.is_boundary(), seq, "configuration change inside a run")?;
@@ -281,7 +257,6 @@ impl State {
                     require(!effort.trim().is_empty(), seq, "empty reasoning effort")?;
                 }
                 self.reasoning = Some(seq);
-                self.reasoning_effort = effort.clone();
             }
             Event::InstructionsChanged { text } => {
                 require(self.is_boundary(), seq, "configuration change inside a run")?;
@@ -292,14 +267,12 @@ impl State {
                     "instructions bytes",
                 )?;
                 self.instructions = Some(seq);
-                self.instructions_text = text.clone();
             }
             Event::ToolsChanged { mcp_servers, tools } => {
                 require(self.is_boundary(), seq, "configuration change inside a run")?;
                 super::config::validate_tools(mcp_servers, tools)
                     .map_err(|reason| Error::Invalid { seq, reason })?;
                 self.tools = Some(seq);
-                self.tool_decls = tools.clone();
             }
             Event::CompactionPromptChanged { text } => {
                 require(self.is_boundary(), seq, "configuration change inside a run")?;

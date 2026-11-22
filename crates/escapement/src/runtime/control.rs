@@ -1,13 +1,17 @@
 //! Runtime-only cancellation for one runner. A stop belongs to the whole runner;
 //! preemption belongs to just the current interruptible operation.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
+use super::{BackendFactory, Engine};
 use crate::provider::Cancel;
+use crate::{Error, Result};
 
 #[derive(Default)]
 pub(super) struct RunControl {
     pub(super) stop: Cancel,
+    /// Pairs selection of steering input with signaling an active operation.
+    pub(super) steering: Mutex<()>,
     current: Mutex<Option<Active>>,
 }
 
@@ -75,5 +79,63 @@ impl Operation<'_> {
 impl Drop for Operation<'_> {
     fn drop(&mut self) {
         self.control.current.lock().unwrap().take();
+    }
+}
+
+/// Owns the registration until the runner exits, even if its future is dropped.
+pub(super) struct RunnerLease<F: BackendFactory> {
+    engine: Arc<Engine<F>>,
+    control: Arc<RunControl>,
+    pub(super) id: String,
+    active: bool,
+}
+
+impl<F: BackendFactory> RunnerLease<F> {
+    pub(super) fn new(engine: Arc<Engine<F>>, id: String, control: Arc<RunControl>) -> Self {
+        Self {
+            engine,
+            control,
+            id,
+            active: true,
+        }
+    }
+
+    pub(super) async fn drive(&mut self) -> Result<()> {
+        loop {
+            let result = self.engine.run_inner(&self.id, &self.control).await;
+            let mut runners = self.engine.runners.lock().unwrap();
+            let result = match result {
+                Ok(()) if self.control.stop.is_cancelled() => Err(Error::Cancelled),
+                Ok(()) => match self.engine.store.has_work(&self.id) {
+                    Ok(true) => continue,
+                    Ok(false) => Ok(()),
+                    Err(error) => Err(error),
+                },
+                Err(error) => Err(error),
+            };
+            let status = if matches!(result, Ok(()) | Err(Error::Cancelled)) {
+                "idle"
+            } else {
+                "error"
+            };
+            let _ = self.engine.store.set_status(&self.id, status);
+            runners.remove(&self.id);
+            self.active = false;
+            return result;
+        }
+    }
+}
+
+impl<F: BackendFactory> Drop for RunnerLease<F> {
+    fn drop(&mut self) {
+        if self.active {
+            let mut runners = self
+                .engine
+                .runners
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let _ = self.engine.store.set_status(&self.id, "error");
+            runners.remove(&self.id);
+        }
     }
 }

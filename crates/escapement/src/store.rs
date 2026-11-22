@@ -15,7 +15,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::session::{Content, Entry, Event, Inject};
+use crate::session::{Content, Entry, Event, Inject, UsageReport};
 use crate::{Error, Result};
 
 const SCHEMA: &str = r#"
@@ -364,44 +364,6 @@ impl Store {
         Ok(())
     }
 
-    pub fn add_usage(
-        &self,
-        id: &str,
-        input: u64,
-        output: u64,
-        cache_read: u64,
-        cache_write: u64,
-        cost: f64,
-    ) -> Result<()> {
-        let conn = self.lock();
-        // Cost is money: keep it as a decimal string, never let SQLite's REAL formatting
-        // leak exponent notation into the record.
-        let current: String = conn.query_row(
-            "SELECT cost FROM agents WHERE id = ?1",
-            params![id],
-            |row| row.get(0),
-        )?;
-        let total = decimal(current.parse::<f64>().unwrap_or(0.0) + cost);
-        conn.execute(
-            "UPDATE agents SET
-                usage_input = usage_input + ?2,
-                usage_output = usage_output + ?3,
-                usage_cache_read = usage_cache_read + ?4,
-                usage_cache_write = usage_cache_write + ?5,
-                cost = ?6
-             WHERE id = ?1",
-            params![
-                id,
-                input as i64,
-                output as i64,
-                cache_read as i64,
-                cache_write as i64,
-                total
-            ],
-        )?;
-        Ok(())
-    }
-
     pub fn delete_agent(&self, id: &str) -> Result<()> {
         let conn = self.lock();
         conn.execute("DELETE FROM agents WHERE id = ?1", params![id])?;
@@ -480,6 +442,7 @@ impl Store {
             agent_id,
             std::slice::from_ref(entry),
             delivery_ids,
+            None,
         )
     }
 
@@ -491,10 +454,24 @@ impl Store {
         agent_id: &str,
         entries: &[Entry],
         delivery_ids: &[&str],
+        usage_cost: Option<f64>,
     ) -> Result<()> {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
         insert_entries(&tx, session_id, entries)?;
+        if let Some(cost) = usage_cost {
+            let mut reports = entries.iter().filter_map(|entry| match &entry.event {
+                Event::UsageReport { report, .. } => Some(report),
+                _ => None,
+            });
+            let report = reports
+                .next()
+                .filter(|_| reports.next().is_none())
+                .ok_or_else(|| {
+                    Error::Store("accounting requires exactly one usage event".into())
+                })?;
+            account_usage(&tx, agent_id, report, cost)?;
+        }
         let consumed_seq = entries.last().map_or(0, |entry| entry.seq);
         for delivery_id in delivery_ids {
             tx.execute(
@@ -781,6 +758,28 @@ fn parse_inject(value: &str) -> Result<Inject> {
     }
 }
 
+fn account_usage(conn: &Connection, agent_id: &str, report: &UsageReport, cost: f64) -> Result<()> {
+    let current: String =
+        conn.query_row("SELECT cost FROM agents WHERE id = ?1", [agent_id], |row| {
+            row.get(0)
+        })?;
+    let total = decimal(current.parse::<f64>().unwrap_or(0.0) + cost);
+    conn.execute(
+        "UPDATE agents SET usage_input = usage_input + ?2, usage_output = usage_output + ?3,
+         usage_cache_read = usage_cache_read + ?4, usage_cache_write = usage_cache_write + ?5,
+         cost = ?6 WHERE id = ?1",
+        params![
+            agent_id,
+            report.input_tokens as i64,
+            report.output_tokens as i64,
+            report.cache_read_tokens as i64,
+            report.cache_write_tokens as i64,
+            total
+        ],
+    )?;
+    Ok(())
+}
+
 fn insert_agent_row(conn: &Connection, agent: &AgentRow) -> Result<()> {
     conn.execute(
         "INSERT INTO agents (id, name, cwd, env, session_id, status, created_at, updated_at, cost)
@@ -892,20 +891,80 @@ pub fn decimal(value: f64) -> String {
 }
 
 /// What the runtime records when it appends a user message: the deliveries that produced
-/// it, so the inbox rows can be deleted in the same transaction.
-pub fn delivery_ids_of(event: &Event) -> Vec<String> {
-    match event {
-        Event::UserMessage { delivery, .. } => delivery
-            .as_ref()
-            .map(|d| vec![d.id.clone()])
-            .unwrap_or_default(),
-        _ => Vec::new(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::decimal;
+    use super::*;
+
+    #[test]
+    fn accounting_failure_rolls_back_events_and_rewind_does_not_refund() {
+        let store = Store::in_memory().unwrap();
+        let agent = AgentRow {
+            id: "agent".into(),
+            session_id: "session".into(),
+            name: "test".into(),
+            cwd: "/tmp".into(),
+            env: Value::Null,
+            status: "idle".into(),
+            created_at: "a".into(),
+            updated_at: "a".into(),
+            preview: None,
+            usage: UsageTotals::default(),
+        };
+        store.insert_agent(&agent).unwrap();
+        let report = UsageReport {
+            input_tokens: 10,
+            output_tokens: 3,
+            ..Default::default()
+        };
+        let entries = [
+            Entry {
+                seq: 0,
+                at: "b".into(),
+                event: Event::InstructionsChanged {
+                    text: "test".into(),
+                },
+            },
+            Entry {
+                seq: 1,
+                at: "b".into(),
+                event: Event::UsageReport {
+                    assistant: 0,
+                    codec: "test".into(),
+                    report,
+                    raw: Value::Null,
+                },
+            },
+        ];
+        store.lock().execute_batch("CREATE TRIGGER fail_usage BEFORE UPDATE OF usage_input ON agents BEGIN SELECT RAISE(ABORT, 'forced fault'); END;").unwrap();
+        assert!(
+            store
+                .append_transition("session", "agent", &entries, &[], Some(0.25))
+                .is_err()
+        );
+        assert!(store.all_entries("session").unwrap().is_empty());
+        assert_eq!(
+            store
+                .get_agent("agent")
+                .unwrap()
+                .unwrap()
+                .usage
+                .input_tokens,
+            0
+        );
+        store
+            .lock()
+            .execute_batch("DROP TRIGGER fail_usage")
+            .unwrap();
+        store
+            .append_transition("session", "agent", &entries, &[], Some(0.25))
+            .unwrap();
+        assert_eq!(store.all_entries("session").unwrap().len(), 2);
+        store.rewind_session("session", "agent", 0).unwrap();
+        let usage = store.get_agent("agent").unwrap().unwrap().usage;
+        assert_eq!(usage.input_tokens, 10);
+        assert_eq!(usage.output_tokens, 3);
+        assert_eq!(usage.cost, "0.25");
+    }
 
     #[test]
     fn money_is_written_as_plain_decimal_text() {

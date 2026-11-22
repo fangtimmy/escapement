@@ -18,9 +18,7 @@ use serde_json::{Map, Value, json};
 
 use crate::{Error, Limits, Result};
 
-use super::{
-    Call, Capabilities, Content, Entry, Event, Outcome, RequestConfig, Seq, State, ToolDecl,
-};
+use super::{Call, Capabilities, Content, Entry, Event, Outcome, Seq, Session, State, ToolDecl};
 
 /// Everything the provider layer needs except the model id and the API key, which
 /// live on the immutable `provider_models` row.
@@ -57,19 +55,17 @@ const COMPACTION_SUFFIX: &str = "\n</summary>";
 /// Compile a journal prefix and the state replayed from that same prefix. Pass a
 /// prefix ending at `assistant.start.context` to reconstruct a historical request.
 pub fn compile(
-    entries: &[Entry],
-    state: &State,
+    journal: &Session,
     capabilities: Capabilities,
     max_output_tokens: u32,
-    limits: &Limits,
 ) -> Result<CompiledRequest> {
-    let config = RequestConfig::from_entries(entries);
+    let config = journal.request_config();
     let request = CompiledRequest {
         messages: project_messages(
-            entries,
-            state,
+            journal.entries(),
+            journal.state(),
             capabilities,
-            system_message(state.cwd(), config.instructions),
+            system_message(journal.cwd(), config.instructions),
         ),
         tools: config
             .tools
@@ -83,7 +79,7 @@ pub fn compile(
         max_output_tokens,
         reasoning_effort: config.reasoning_effort.map(str::to_owned),
     };
-    check_request_size(&request, entries, limits)?;
+    check_request_size(&request, journal.entries(), journal.limits())?;
     Ok(request)
 }
 

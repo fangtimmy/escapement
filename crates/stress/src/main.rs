@@ -263,8 +263,8 @@ fn verify(engine: &Engine<HttpFactory>, agent: &str) -> Result<()> {
         ));
     }
     let provider_model = session
-        .state()
-        .provider_model_id()
+        .request_config()
+        .provider_model
         .ok_or_else(|| Error::InvalidArgument("session has no provider model".into()))?;
     let metadata = engine
         .store()
@@ -272,13 +272,7 @@ fn verify(engine: &Engine<HttpFactory>, agent: &str) -> Result<()> {
         .ok_or(Error::NotFound)?
         .metadata;
     let info = ModelInfo::from_metadata(&metadata);
-    compile(
-        session.entries(),
-        session.state(),
-        info.capabilities,
-        info.max_output_tokens,
-        &Limits::default(),
-    )?;
+    compile(&session, info.capabilities, info.max_output_tokens)?;
     Ok(())
 }
 

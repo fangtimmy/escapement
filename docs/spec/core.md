@@ -121,7 +121,8 @@ struct Entry {
 | `instructions.changed` | `text` | 边界 |
 | `tools.changed` | `tools: Vec<ToolDecl>, mcp_servers?`（全量快照，见 §7） | run 边界 |
 | `compaction_prompt.changed` | `text: string \| null`（`null` 恢复默认） | run 边界 |
-| `user.message` | `content, source?, delivery?` | 边界 |
+| `user.message` | `content, source?, delivery?` | step 边界 |
+| `delivery.rejected` | `delivery_id, reason`（处置旧库中已入队的坏输入，不投影给模型） | step 边界 |
 | `run.start` | `compact: bool = false` | 边界 |
 | `run.end` | `run: Seq, status: Outcome, elapsed_ms?` | 边界 |
 | `assistant.start` | `run, purpose, context: Seq, config: ConfigRefs, request: RequestSnapshot` | turn 开始 |
@@ -163,7 +164,7 @@ enum Effect { None, Applied, Unknown }   // 副作用语义，见 §7.3
 9. 上一个 turn 的 `calls` 必须全部出现对应的 `toolcall.end`，才允许下一个 `assistant.start`（v1 无异步工具，见 §13）。
 10. `run.end` 只在 step 边界允许；`status = completed` 要求该 run 至少有一个完成的 turn，且 `status != completed` 时可以把未完成的 assistant / thinking 记成 `interrupted`。
 11. `run.start` 必须存在至少一条未消费的 `user.message`，除非 `compact: true`。
-12. 压缩只在 run 边界开始；压缩期间存在且只存在一个 `compact: true` 的内层 run（其 `assistant.purpose = compaction`），该 run 正常结算后才允许 `context.compaction.end`。
+12. 压缩只在 run 边界开始，正常路径包含一个 `compact: true` 的内层 run。开始和结束各是一个原子批次；只有已完成的内部 run 才能提交摘要。旧版写到一半的压缩可按 `interrupted` 关闭，不改变 floor。
 13. `session.created.format_version` 必须等于当前版本，否则拒绝打开。
 
 ### 4.4 内容与限额
@@ -207,7 +208,7 @@ enum Effect { None, Applied, Unknown }   // 副作用语义，见 §7.3
 
 ### 5.1 投影
 
-`compile(session 投影, request 配置) → OpenAI-compatible `POST {base_url}/chat/completions``，是纯函数。
+编译输入是一个已校验的 `Session` 前缀；用同一份前缀推导消息、floor 和配置，产出 OpenAI-compatible 请求。
 
 投影按 seq 顺序产出消息：
 
@@ -349,9 +350,12 @@ enum Inject { Turn, Step, Preempt, Compact }
    - 工具声明 `interruptible: true` → 送达取消信号，`toolcall.end{status: interrupted, effect: Unknown}`，注入。
    - 声明 `interruptible: false` → **降级为 `Step`**，等到批次结算再注入。
 3. 若在**压缩**中收到 `Preempt` → 降级为 `Step`。
-4. 多条投递在同一边界生效时，按 `delivery.id` **接受顺序**合并成**一条** `user.message`（不拆成多条，避免模型把同一批指令当成多轮）。
+4. 多条投递在同一边界生效时按接受顺序合批；超出单条 journal 大小上限时拆成多条 `user.message`，仍在同一边界注入。
 
-v1 工具的 `interruptible`：`bash = true`（杀子进程，`effect: Unknown`），`read/write/edit = false`（本来就快）。
+core 管理 runner 唤醒和停止。`turn`、`compact` 或显式 `start` 可唤醒空闲会话；`step` / `preempt` 不单独唤醒。
+显式 `cancel` 不启动下一轮，未消费队列留给下一次唤醒。重启后不自动跑 backlog；下一次唤醒时先收尾旧 run，再处理待办。
+
+`bash` 和 MCP 调用可尝试中断；前者停止子进程，后者不能保证远端副作用被取消。`read/write/edit` 不被 `preempt` 打断。
 
 ### 6.3 幂等与顺序
 
@@ -361,7 +365,8 @@ v1 工具的 `interruptible`：`bash = true`（杀子进程，`effect: Unknown`�
 - 启动时对账：inbox 中「journal 里已消费」的行标为已消费；剩余行保持原顺序等待注入。
 - 启动时把残留的 `running` 状态归零（一个守护进程独占数据目录，它启动时不可能有别人在跑）；
   journal 里的开放 run 仍是事实，会在下次 run 时按 `interrupted` 收尾。
-- 顺序：同一 agent 内**严格 FIFO**；跨 agent 无顺序保证。
+- 同一注入点内保持 FIFO；跨注入点由边界规则决定（例如 `step` 可先于为下一次 run 投递的 `turn`）。
+- 新输入先校验归一化内容及单条 journal 上限，再入队；旧库中的无效输入写 `delivery.rejected` 并原子终结对应投递。
 
 ---
 
@@ -583,14 +588,12 @@ idle ──deliver(Turn)──> starting ──> running ──run.end──> id
 journal 是唯一真相，所以回滚不是「隐藏尾部」而是**删掉尾部**：截断后剩下的 journal 仍然是完整的真相，
 不存在指向已删除 seq 的引用。
 
-- **合法位置**：`GET /sessions/{id}/checkpoints` 给出的点，即 run 边界。实现会重放截断后的前缀，
-  复用全部 append-time 不变量，并要求 `is_boundary()`；落在半轮（assistant 没有 end、工具没有结果、
-  压缩没有 summary）上的 `to_seq` 一律 `400 invalid_argument`。
+- **合法位置**：配置齐全、没有开放的 run/压缩，也没有已注入但还没开 run 的输入。`checkpoints` 按同一判据列出初始配置、普通 run 结束及压缩结束的位置；不会列出内部压缩 run 的结束。
 - **配置不可丢**：截断到一个配置事件之前的点会让会话无法编译请求，因此最早的回滚点是「配置齐全、
   尚无 `user.message`」的位置（`kind: "empty"`），不是 seq 0。
 - **inbox 对账**：`consumed_seq > to_seq` 的投递行被删除——它的消息已经不存在了，业务必须能用同一
   `delivery.id` 重投。未消费（尚未进 journal）的投递不动，仍在队列里。
-- **不回退用量**：`usage` 记的是已经花掉的钱，回滚不能把钱退回来。
+- **不回退用量**：`usage.report` 与累计用量同事务落盘。累计值记已经花掉的钱，rewind 不退款。
 - **派生字段**：`preview` 按截断后的尾部重算。
 - **运行中禁止**：agent 在跑时 `409 conflict`，先 `cancel`。
 - **消费者影响**：`last_seq` 会变小。用 `Last-Event-ID` 续流的客户端若游标已越过新头部，不会收到任何

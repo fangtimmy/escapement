@@ -606,6 +606,18 @@ impl Session {
         &self.entries
     }
 
+    /// A validated journal prefix through the supplied seq, inclusive. Its configuration
+    /// and message floor are both derived from that same prefix.
+    pub fn prefix(&self, through: Seq) -> Result<Self> {
+        let end = usize::try_from(through)
+            .ok()
+            .and_then(|index| index.checked_add(1));
+        let entries = end.and_then(|end| self.entries.get(..end)).ok_or_else(|| {
+            Error::InvalidArgument(format!("seq {through} is not in the journal"))
+        })?;
+        Self::open(self.id(), entries.to_vec(), self.limits.clone())
+    }
+
     /// Advertise only prefixes that can actually be rewound to, never the inner
     /// run.end of a compaction. Keep one initial checkpoint, then conversation boundaries.
     pub(crate) fn rewind_points(&self) -> Result<Vec<(&Entry, &'static str)>> {
