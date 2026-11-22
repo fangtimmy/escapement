@@ -10,3 +10,17 @@ rust-version = "1.90"
 
 [workspace.dependencies]
 escapement = { path = "crates/escapement" }
+
+# Keep the target directory small: line tables are enough to read a backtrace, and full
+# DWARF for every dependency is what turns a workspace like this into several gigabytes.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.test]
+debug = "line-tables-only"
+
+[profile.test.package."*"]
+debug = false

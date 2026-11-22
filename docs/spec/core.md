@@ -187,16 +187,17 @@ enum Effect { None, Applied, Unknown }   // 副作用语义，见 §7.3
 
 ### 4.5 图片归一化（入口变换）
 
-图片在**入口**归一化，journal 存归一化后的字节；`compile` 不碰像素。入口有三处：delivery 注入、工具结果（`read` 或远端插件返回的 image 块）、将来的附件。
+图片在**入口**归一化，journal 存归一化后的字节；`compile` 不碰像素。入口有三处：delivery 注入、工具结果（`read` 或远端插件返回的 image 块）、将来的附件。实现：`crates/escapement/src/ingress.rs`。
 
-1. 允许的 mime：`png / jpeg / webp / gif`。其它（如 `bmp`）能转则转 png，不能转则**用文本占位符顶替**，不让整轮失败。
+1. 允许的 mime：`png / jpeg / webp / gif`（以及可解码的 `bmp`）。其它能转则转 png，不能转则**用文本占位符顶替**，不让整轮失败。
 2. 尺寸：长边 ≤ 2000px 且编码后 ≤ 4 MiB，jpeg 质量 80。超限缩放；缩放失败同样用占位符。
 3. 模型不支持图片（`provider_models.metadata.modalities.input` 不含 `image`）⇒ 存**文本占位符**而不是图片块。误发会让网关 400，宁可在入口丢。
 4. 占位符是可读文本，进 journal，例如 `[Image omitted: could not be converted to a supported inline image format]`、`[Image resized 4032x3024 to 2000x1500]`、`[Image converted from image/bmp to image/png]`。这样事后能解释「模型当时看到的是什么」。
 5. `Content::Image` 带可选 `detail`（`low/high/auto`），原样透传给网关。
 6. 归一化失败只降级、不重试；进入请求的任何图片都必须是已归一化的。
+7. 一个入口解码上限 32 MiB：更大的解码任务是拒绝服务风险，直接用占位符拒绝。
 
-理由：pi 在 prompt 输入、`read`、任意工具的 image 结果三处做同一件事（`utils/image-process.js`、`utils/tool-result-images.js`），默认 `autoResize: true`，上限 2000×2000 / 4.5 MiB / jpeg q80，且**每个模型的 `inputLimits.images.resize` 可以不同**。我们不引入模型级差异，用一组固定值；不归一化的后果是 12MP 截图吃满上下文或直接 400。
+理由：pi 在 prompt 输入、`read`、任意工具的 image 结果三处做同一件事（`utils/image-process.js`、`utils/tool-result-images.js`），默认 `autoResize: true`，上限 2000×2000 / 4.5 MiB / jpeg q80，且**每个模型的 `inputLimits.images.resize` 可以不同**。我们不引入模型级差异，用一组固定值；不归一化的后果是 12MP 截图吃满上下文或直接 400。取舍见 `docs/decisions.md` §2。
 
 ---
 
@@ -243,7 +244,22 @@ enum Effect { None, Applied, Unknown }   // 副作用语义，见 §7.3
 
 - 结构化段落，固定顺序：Goal / State / Decisions / Open items / Next step。要求引用路径、标识符、数字与错误原文，而不是转述。
 - **累进**：请求里带上一份旧摘要（即投影里的 `<summary>` 框架），所以是「保留旧内容 + 合并新信息」；否则每压一次就丢掉更早的历史。
-- 摘要输入是 `[floor, keep_from)` 的常规投影：**不含保留下来的近期轮**（它们不是溢出的原因，再发一遍只会同样超窗），不含工具（`tools` 清空，摘要轮不可能产生副作用）。
+- 摘要输入是 `[floor, keep_from)` 的常规投影，并做两处裁剪：
+
+  - **不含保留下来的近期轮**（它们不是溢出的原因，再发一遍只会同样超窗）。
+  - **工具结果截到 2000 字符**（尾部注明截掉多少）；长工具输出是溢出的主因，摘要只需要头部里的路径与报错。
+  - 不含工具（`tools` 清空，摘要轮不可能产生副作用）。
+
+- 摘要尾部附上**本段实际碰过的文件**，从 journal 里的 `read` / `write` / `edit` 调用推导（不靠模型记忆）：
+
+  ```text
+  <read-files>
+  - path
+  </read-files>
+  <modified-files>
+  - path
+  </modified-files>
+  ```
 - 投影时摘要带固定框架出现：
 
   ```text
@@ -407,9 +423,16 @@ trait Environment {
 | 实现 | 形态 | 参考 |
 |---|---|---|
 | `local` | 直接一个工作目录 + 子进程 | cinnamon 现状 |
-| `docker` | 长驻工具箱容器（`sleep infinity`），bash 走 `exec`（hijack + demux），文件走 `putArchive` | aegisx `run/container` |
+| `docker` | 长驻工具箱容器（`while :; do sleep 3600; done`），bash 走 `exec`，工作目录 bind mount 到 `/workspace` | aegisx `run/container` |
 
-`remote` 延后（§13），`Environment` 的形状要能容纳它：所有方法都返回 `Result`，不假设同机、不假设零拷贝。
+`remote` 延后（§13），环境的形状要能容纳它：所有操作都返回 `Result`，不假设同机、不假设零拷贝。
+
+**`docker` 的具体行为**（实现见 `environment/docker.rs`，取舍见 `docs/decisions.md` §1）：
+
+- 容器名由工作目录哈希推导（`escapement-<hash>`）；容器丢了就从磁盘上的工作目录重建。
+- 文件读写走 bind mount，不走 archive API（同一份字节、少一次 tar 往返）。
+- 取消或超时 ⇒ 杀掉容器（Docker 无法单杀一个 exec），标记该环境失效，下一次 `exec` 自动重建。
+- `agent.env` 在创建时定，之后不可改：中途换执行位置会让 journal 无法解释。
 
 ### 8.3 生命周期
 
@@ -446,7 +469,7 @@ trait Environment {
 | `GET` | `/agents` | 列表，游标；`?status=&include=preview&limit=&cursor=` |
 | `GET` | `/agents/{id}` | 单个 agent（含 status / session_id / last_seq / usage） |
 | `PATCH` | `/agents/{id}` | 改配置：`{instructions?, provider_model?, reasoning?, tools?}`。**仅在空闲时允许**，否则 `409 conflict`，先 `cancel` |
-| `DELETE` | `/agents/{id}` | 停止 agent，session 保留可读（`purge_session` 见 §13） |
+| `DELETE` | `/agents/{id}` | 停止 agent 并 `settle` 环境；session 默认保留可读，`?purge_session=true` 才删（不可逆） |
 | `POST` | `/agents/{id}/start` | 若 inbox 有 `Turn` 投递则开 run（幂等） |
 
 **输入**
@@ -658,8 +681,8 @@ relay：    POST /agents/{id}/deliver（带同一个 delivery_id）
 2. `instructions` 只注入 `cwd`，工具清单与时间不注入（由业务写进 instructions）。
 3. ~~压缩阈值与切点~~ → 已定：reserve 16384 / keep_recent 20000，按整轮切（§5.3）。
 4. agent `error` 的恢复入口：`PATCH /agents/{id}` 重新绑定 `provider_model` 即视为重试，不单开 `/retry`。
-5. 图片归一化是否留在核心（需要 `image` crate 解码 png/jpeg/webp/gif）还是要求投递方预缩放——**当前选前者**，因为它同时覆盖 `read` 工作区图片这条核心路径。
-6. spill 文件保留期（建议跟随 session 保留策略，默认 30 天）。
+5. ~~图片归一化是否留在核心~~ → 已定且在核心实现（`ingress.rs`）：它同时覆盖 `read` 工作区图片这条核心路径。
+6. ~~spill 文件保留期~~ → 已定：默认 30 天，`ESCAPEMENT_SPILL_RETENTION_DAYS` 可调，`0` 表示永久；启动时与每日各扫一次。
 
 ---
 
