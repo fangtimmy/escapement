@@ -1,0 +1,755 @@
+//! Validated state derived from the journal.
+//!
+//! `apply` is the only writer. Every branch checks every condition before its first
+//! mutation, so a rejected append leaves the state exactly as it was.
+
+use std::collections::{BTreeMap, HashSet};
+
+use crate::{Error, Limits, Result};
+
+use super::{
+    schema, Call, CallRef, ConfigRefs, Content, DeliveryRef, Event, Outcome, Purpose, Seq, ToolDecl,
+    ToolOutcome, UsageReport,
+};
+
+/// Two levels of boundary. A *turn* boundary is the only place new input may enter
+/// the conversation; a *run* boundary additionally requires the run to be closed, and
+/// gates configuration changes and compaction.
+fn require(condition: bool, seq: Seq, reason: &'static str) -> Result<()> {
+    if condition {
+        Ok(())
+    } else {
+        Err(Error::Invalid { seq, reason })
+    }
+}
+
+/// Size violations are `limit_exceeded`, not malformed input: the caller can act on
+/// them (shrink the payload) and the HTTP layer reports a different code.
+fn require_limit(condition: bool, seq: Seq, which: &'static str) -> Result<()> {
+    if condition {
+        Ok(())
+    } else {
+        Err(Error::Limit { seq, which })
+    }
+}
+
+#[derive(Clone, Debug)]
+struct AssistantTurn {
+    purpose: Purpose,
+    status: Option<Outcome>,
+    generated: usize,
+    incomplete_thinking: bool,
+    calls: Vec<Call>,
+}
+
+/// One assistant turn's calls between `assistant.end` and the last `toolcall.end`.
+#[derive(Clone, Debug)]
+struct ToolBatch {
+    assistant: Seq,
+    calls: Vec<Call>,
+    settled: Vec<bool>,
+    active: Option<usize>,
+}
+
+/// A completed compaction checkpoint.
+#[derive(Clone, Debug)]
+pub struct CompactionInfo {
+    pub end: Seq,
+    pub summary: String,
+    pub keep_from: Option<Seq>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct State {
+    session_id: String,
+    cwd: String,
+    format_version: u32,
+
+    provider_model: Option<Seq>,
+    reasoning: Option<Seq>,
+    reasoning_effort: Option<String>,
+    instructions: Option<Seq>,
+    tools: Option<Seq>,
+    instructions_text: String,
+    tool_decls: Vec<ToolDecl>,
+
+    run: Option<Seq>,
+    run_progress: bool,
+    has_input: bool,
+
+    assistant: Option<Seq>,
+    thinking: Option<Seq>,
+    assistants: BTreeMap<Seq, AssistantTurn>,
+    batch: Option<ToolBatch>,
+
+    compaction: Option<Seq>,
+    compaction_keep_from: Option<Seq>,
+    latest_compaction: Option<CompactionInfo>,
+    floor: Seq,
+
+    deliveries: HashSet<String>,
+    usage_entries: HashSet<Seq>,
+    usage: UsageReport,
+}
+
+impl State {
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub fn cwd(&self) -> &str {
+        &self.cwd
+    }
+
+    pub fn format_version(&self) -> u32 {
+        self.format_version
+    }
+
+    pub fn config(&self) -> Option<ConfigRefs> {
+        Some(ConfigRefs {
+            provider_model: self.provider_model?,
+            reasoning: self.reasoning?,
+            instructions: self.instructions?,
+            tools: self.tools?,
+        })
+    }
+
+    pub fn instructions(&self) -> &str {
+        &self.instructions_text
+    }
+
+    pub fn reasoning_effort(&self) -> Option<String> {
+        self.reasoning_effort.clone()
+    }
+
+    pub fn tools(&self) -> &[ToolDecl] {
+        &self.tool_decls
+    }
+
+    pub fn run(&self) -> Option<Seq> {
+        self.run
+    }
+
+    /// True once the current run has produced at least one completed assistant turn.
+    pub fn run_progress(&self) -> bool {
+        self.run_progress
+    }
+
+    pub fn has_input(&self) -> bool {
+        self.has_input
+    }
+
+    pub fn active_assistant(&self) -> Option<Seq> {
+        self.assistant
+    }
+
+    pub fn active_thinking(&self) -> Option<Seq> {
+        self.thinking
+    }
+
+    pub fn compaction(&self) -> Option<Seq> {
+        self.compaction
+    }
+
+    pub fn latest_compaction(&self) -> Option<&CompactionInfo> {
+        self.latest_compaction.as_ref()
+    }
+
+    /// First entry still projected into requests. 0 means "everything".
+    pub fn floor(&self) -> Seq {
+        self.floor
+    }
+
+    pub fn usage(&self) -> UsageReport {
+        self.usage
+    }
+
+    pub fn assistant_status(&self, assistant: Seq) -> Option<Outcome> {
+        self.assistants.get(&assistant).and_then(|turn| turn.status)
+    }
+
+    pub fn delivered(&self, id: &str) -> bool {
+        self.deliveries.contains(id)
+    }
+
+    pub fn is_turn_boundary(&self) -> bool {
+        self.assistant.is_none()
+            && self.thinking.is_none()
+            && self
+                .batch
+                .as_ref()
+                .is_none_or(|batch| batch.active.is_none() && batch.settled.iter().all(|s| *s))
+    }
+
+    pub fn is_boundary(&self) -> bool {
+        self.is_turn_boundary() && self.run.is_none() && self.compaction.is_none()
+    }
+
+    fn open_run(&self, seq: Seq) -> Result<Seq> {
+        self.run.ok_or(Error::Invalid {
+            seq,
+            reason: "no open run",
+        })
+    }
+
+    fn settle(&self, seq: Seq, call: CallRef) -> Result<&ToolBatch> {
+        let batch = self.batch.as_ref().ok_or(Error::Invalid {
+            seq,
+            reason: "no tool batch",
+        })?;
+        require(
+            batch.assistant == call.assistant,
+            seq,
+            "tool call belongs to another assistant",
+        )?;
+        require(
+            call.index < batch.calls.len(),
+            seq,
+            "tool call index out of range",
+        )?;
+        require(!batch.settled[call.index], seq, "tool call already settled")?;
+        Ok(batch)
+    }
+
+    fn batch_call(&self, seq: Seq, call: CallRef) -> Result<&Call> {
+        let batch = self.settle(seq, call)?;
+        Ok(&batch.calls[call.index])
+    }
+
+    /// Add one entry. All validation happens before any mutation.
+    pub(super) fn apply(&mut self, entry: &super::Entry, limits: &Limits) -> Result<()> {
+        let seq = entry.seq;
+
+        if seq == 0 {
+            let Event::SessionCreated {
+                format_version,
+                id,
+                cwd,
+            } = &entry.event
+            else {
+                return Err(Error::Invalid {
+                    seq,
+                    reason: "first event must create session",
+                });
+            };
+            require(
+                *format_version == super::FORMAT_VERSION,
+                seq,
+                "unsupported session format version",
+            )?;
+            require(!id.trim().is_empty(), seq, "empty session id")?;
+            require(!cwd.trim().is_empty(), seq, "empty cwd")?;
+            self.session_id = id.clone();
+            self.cwd = cwd.clone();
+            self.format_version = *format_version;
+            return Ok(());
+        }
+
+        if self.session_id.is_empty() {
+            return Err(Error::Invalid {
+                seq,
+                reason: "journal does not start with session.created",
+            });
+        }
+
+        match &entry.event {
+            Event::SessionCreated { .. } => {
+                return Err(Error::Invalid {
+                    seq,
+                    reason: "duplicate session header",
+                });
+            }
+
+            Event::ProviderModelChanged { provider_model } => {
+                require(self.is_boundary(), seq, "configuration change inside a run")?;
+                require(*provider_model > 0, seq, "invalid provider model")?;
+                self.provider_model = Some(seq);
+            }
+            Event::ReasoningChanged { effort } => {
+                require(self.is_boundary(), seq, "configuration change inside a run")?;
+                if let Some(effort) = effort {
+                    require(!effort.trim().is_empty(), seq, "empty reasoning effort")?;
+                }
+                self.reasoning = Some(seq);
+                self.reasoning_effort = effort.clone();
+            }
+            Event::InstructionsChanged { text } => {
+                require(self.is_boundary(), seq, "configuration change inside a run")?;
+                require(!text.trim().is_empty(), seq, "empty instructions")?;
+                require_limit(
+                    text.len() <= limits.max_entry_bytes,
+                    seq,
+                    "instructions bytes",
+                )?;
+                self.instructions = Some(seq);
+                self.instructions_text = text.clone();
+            }
+            Event::ToolsChanged { tools } => {
+                require(self.is_boundary(), seq, "configuration change inside a run")?;
+                let mut seen = HashSet::new();
+                for tool in tools {
+                    require(!tool.name.trim().is_empty(), seq, "empty tool name")?;
+                    require(seen.insert(tool.name.as_str()), seq, "duplicate tool name")?;
+                    schema::validate_declaration(&tool.parameters).map_err(|reason| {
+                        Error::Invalid { seq, reason }
+                    })?;
+                }
+                self.tools = Some(seq);
+                self.tool_decls = tools.clone();
+            }
+
+            Event::UserMessage {
+                content,
+                source: _,
+                delivery,
+            } => {
+                require(self.is_turn_boundary(), seq, "input inside a turn")?;
+                require(!content.is_empty(), seq, "empty message")?;
+                validate_content(content, seq, limits)?;
+                if let Some(DeliveryRef { id, .. }) = delivery {
+                    require(!id.trim().is_empty(), seq, "empty delivery id")?;
+                    require(
+                        !self.deliveries.contains(id),
+                        seq,
+                        "delivery already consumed",
+                    )?;
+                }
+                if let Some(DeliveryRef { id, .. }) = delivery {
+                    self.deliveries.insert(id.clone());
+                }
+                self.has_input = true;
+            }
+
+            Event::RunStart { compact } => {
+                require(self.run.is_none(), seq, "run already open")?;
+                require(self.is_turn_boundary(), seq, "run starts inside a turn")?;
+                require(
+                    self.compaction.is_none() || *compact,
+                    seq,
+                    "run starts inside a compaction",
+                )?;
+                require(
+                    *compact || self.has_input,
+                    seq,
+                    "run starts without input",
+                )?;
+                self.run = Some(seq);
+                self.run_progress = false;
+                self.has_input = false;
+            }
+            Event::RunEnd {
+                run,
+                status,
+                elapsed_ms: _,
+            } => {
+                require(self.open_run(seq)? == *run, seq, "wrong run")?;
+                require(self.is_turn_boundary(), seq, "run ends inside a turn")?;
+                if *status == Outcome::Completed {
+                    require(self.run_progress, seq, "completed run without a completed turn")?;
+                }
+                self.run = None;
+                self.run_progress = false;
+            }
+
+            Event::AssistantStart {
+                run,
+                purpose,
+                context,
+                config,
+                request,
+            } => {
+                require(self.open_run(seq)? == *run, seq, "wrong run")?;
+                require(self.assistant.is_none(), seq, "assistant already active")?;
+                require(self.thinking.is_none(), seq, "thinking already active")?;
+                require(self.is_turn_boundary(), seq, "turn starts before tools settle")?;
+                require(*context < seq, seq, "context must reference an earlier entry")?;
+                let current = self.config().ok_or(Error::Invalid {
+                    seq,
+                    reason: "configuration incomplete",
+                })?;
+                require(*config == current, seq, "config drift")?;
+                require(
+                    request.compile_version <= super::COMPILE_VERSION,
+                    seq,
+                    "unsupported compile version",
+                )?;
+                require(
+                    request.provider_model > 0,
+                    seq,
+                    "invalid provider model in request snapshot",
+                )?;
+                require(
+                    request.max_output_tokens > 0 && request.context_window > 0,
+                    seq,
+                    "invalid request budget",
+                )?;
+                match purpose {
+                    Purpose::Reply => require(
+                        self.compaction.is_none(),
+                        seq,
+                        "reply turn inside a compaction",
+                    )?,
+                    Purpose::Compaction => require(
+                        self.compaction.is_some(),
+                        seq,
+                        "compaction turn without compaction",
+                    )?,
+                }
+                self.assistants.insert(
+                    seq,
+                    AssistantTurn {
+                        purpose: *purpose,
+                        status: None,
+                        generated: 0,
+                        incomplete_thinking: false,
+                        calls: Vec::new(),
+                    },
+                );
+                self.assistant = Some(seq);
+                self.batch = None;
+            }
+            Event::AssistantDelta { assistant, text } => {
+                require(
+                    self.assistant == Some(*assistant),
+                    seq,
+                    "wrong active assistant",
+                )?;
+                require(!text.is_empty(), seq, "empty delta")?;
+                require_limit(
+                    text.len() <= limits.max_delta_bytes,
+                    seq,
+                    "delta bytes",
+                )?;
+                let turn = self
+                    .assistants
+                    .get(assistant)
+                    .ok_or(Error::Invalid {
+                        seq,
+                        reason: "unknown assistant",
+                    })?;
+                require_limit(
+                    turn.generated + text.len() <= limits.max_assistant_bytes,
+                    seq,
+                    "assistant bytes",
+                )?;
+                self.assistants
+                    .get_mut(assistant)
+                    .expect("checked above")
+                    .generated += text.len();
+            }
+            Event::AssistantEnd {
+                assistant,
+                status,
+                finish,
+                calls,
+                response: _,
+                elapsed_ms: _,
+            } => {
+                require(
+                    self.assistant == Some(*assistant),
+                    seq,
+                    "wrong active assistant",
+                )?;
+                require(self.thinking.is_none(), seq, "thinking must end first")?;
+                let incomplete = self
+                    .assistants
+                    .get(assistant)
+                    .map(|turn| turn.incomplete_thinking)
+                    .unwrap_or(false);
+                let mut wire_ids = Vec::with_capacity(calls.len());
+                for call in calls {
+                    require(
+                        !call.name.trim().is_empty(),
+                        seq,
+                        "empty tool name in call",
+                    )?;
+                    require(
+                        call.arguments.is_object(),
+                        seq,
+                        "tool arguments must be an object",
+                    )?;
+                    require(!call.wire_id.trim().is_empty(), seq, "empty wire id")?;
+                    require(
+                        !self.wire_ids_contains(&call.wire_id),
+                        seq,
+                        "duplicate wire id",
+                    )?;
+                    require(
+                        !wire_ids.contains(&call.wire_id),
+                        seq,
+                        "duplicate wire id in one turn",
+                    )?;
+                    validate_arguments_size(&call.arguments, seq, limits)?;
+                    wire_ids.push(call.wire_id.clone());
+                }
+                if *status == Outcome::Completed {
+                    require(
+                        !incomplete,
+                        seq,
+                        "completed assistant has interrupted thinking",
+                    )?;
+                    let expected = if calls.is_empty() {
+                        super::Finish::Stop
+                    } else {
+                        super::Finish::ToolCalls
+                    };
+                    require(*finish == Some(expected), seq, "inconsistent finish")?;
+                    require(
+                        self.assistants
+                            .get(assistant)
+                            .is_some_and(|turn| turn.generated > 0 || !calls.is_empty()),
+                        seq,
+                        "completed assistant has no content",
+                    )?;
+                }
+                if let Some(turn) = self.assistants.get_mut(assistant) {
+                    turn.status = Some(*status);
+                    turn.calls = calls.clone();
+                }
+                self.assistant = None;
+                if *status == Outcome::Completed {
+                    self.run_progress = true;
+                    self.batch = Some(ToolBatch {
+                        assistant: *assistant,
+                        calls: calls.clone(),
+                        settled: vec![false; calls.len()],
+                        active: None,
+                    });
+                }
+            }
+            Event::ThinkingStart {
+                assistant,
+                source: _,
+            } => {
+                require(
+                    self.assistant == Some(*assistant),
+                    seq,
+                    "thinking without active assistant",
+                )?;
+                require(self.thinking.is_none(), seq, "thinking already active")?;
+                self.thinking = Some(seq);
+            }
+            Event::ThinkingDelta { thinking, text } => {
+                require(self.thinking == Some(*thinking), seq, "wrong active thinking")?;
+                require(!text.is_empty(), seq, "empty thinking delta")?;
+                require_limit(text.len() <= limits.max_delta_bytes, seq, "delta bytes")?;
+                let assistant = self.assistant.ok_or(Error::Invalid {
+                    seq,
+                    reason: "thinking without active assistant",
+                })?;
+                let turn = self.assistants.get(&assistant).ok_or(Error::Invalid {
+                    seq,
+                    reason: "unknown assistant",
+                })?;
+                require_limit(
+                    turn.generated + text.len() <= limits.max_assistant_bytes,
+                    seq,
+                    "assistant bytes",
+                )?;
+                self.assistants
+                    .get_mut(&assistant)
+                    .expect("checked above")
+                    .generated += text.len();
+            }
+            Event::ThinkingEnd {
+                thinking,
+                status,
+                elapsed_ms: _,
+            } => {
+                require(self.thinking == Some(*thinking), seq, "wrong active thinking")?;
+                if *status != Outcome::Completed {
+                    let assistant = self.assistant.ok_or(Error::Invalid {
+                        seq,
+                        reason: "thinking without active assistant",
+                    })?;
+                    if let Some(turn) = self.assistants.get_mut(&assistant) {
+                        turn.incomplete_thinking = true;
+                    }
+                }
+                self.thinking = None;
+            }
+            Event::UsageReport {
+                assistant,
+                codec: _,
+                report,
+                raw: _,
+            } => {
+                require(
+                    self.assistants.contains_key(assistant) || self.assistant == Some(*assistant),
+                    seq,
+                    "usage for unknown assistant",
+                )?;
+                require(
+                    self.usage_entries.insert(*assistant),
+                    seq,
+                    "duplicate usage report",
+                )?;
+                self.usage.input_tokens += report.input_tokens;
+                self.usage.output_tokens += report.output_tokens;
+                self.usage.cache_read_tokens += report.cache_read_tokens;
+                self.usage.cache_write_tokens += report.cache_write_tokens;
+            }
+
+            Event::ToolStart { call } => {
+                require(self.assistant.is_none(), seq, "tool starts inside a turn")?;
+                let batch = self.settle(seq, *call)?;
+                require(batch.active.is_none(), seq, "another tool is active")?;
+                let batch = self.batch.as_mut().expect("checked above");
+                batch.active = Some(call.index);
+            }
+            Event::ToolOutput { call, text } => {
+                let batch = self.settle(seq, *call)?;
+                require(
+                    batch.active == Some(call.index),
+                    seq,
+                    "tool output without active call",
+                )?;
+                require(!text.is_empty(), seq, "empty tool output")?;
+            }
+            Event::ToolEnd {
+                call,
+                status,
+                effect,
+                content,
+                elapsed_ms: _,
+            } => {
+                require(self.assistant.is_none(), seq, "tool ends inside a turn")?;
+                let batch = self.settle(seq, *call)?;
+                require(
+                    batch.active.is_none() || batch.active == Some(call.index),
+                    seq,
+                    "another tool is active",
+                )?;
+                if *status == ToolOutcome::Rejected {
+                    require(
+                        *effect == super::Effect::None,
+                        seq,
+                        "rejected tool call cannot have effects",
+                    )?;
+                }
+                validate_content(content, seq, limits)?;
+                let batch = self.batch.as_mut().expect("checked above");
+                batch.settled[call.index] = true;
+                if batch.active == Some(call.index) {
+                    batch.active = None;
+                }
+            }
+
+            Event::CompactionStart { context, keep_from } => {
+                require(self.is_boundary(), seq, "compaction starts mid-run")?;
+                require(*context < seq, seq, "context must reference an earlier entry")?;
+                if let Some(keep_from) = keep_from {
+                    require(*keep_from < seq, seq, "keep_from must be earlier")?;
+                }
+                self.compaction = Some(seq);
+                self.compaction_keep_from = *keep_from;
+            }
+            Event::CompactionEnd {
+                compaction,
+                status,
+                summary,
+                elapsed_ms: _,
+            } => {
+                require(self.compaction == Some(*compaction), seq, "no compaction open")?;
+                require(self.run.is_none(), seq, "compaction ends inside a run")?;
+                require(self.is_turn_boundary(), seq, "compaction ends inside a turn")?;
+                require(
+                    *status == Outcome::Completed || summary.is_none(),
+                    seq,
+                    "failed compaction cannot carry a summary",
+                )?;
+                if *status == Outcome::Completed {
+                    let summary = summary.as_ref().ok_or(Error::Invalid {
+                        seq,
+                        reason: "completed compaction without summary",
+                    })?;
+                    require(!summary.trim().is_empty(), seq, "empty summary")?;
+                    require_limit(
+                        summary.len() <= limits.max_summary_bytes,
+                        seq,
+                        "summary bytes",
+                    )?;
+                    self.floor = self.compaction_keep_from.unwrap_or(seq + 1);
+                    self.latest_compaction = Some(CompactionInfo {
+                        end: seq,
+                        summary: summary.clone(),
+                        keep_from: self.compaction_keep_from,
+                    });
+                }
+                self.compaction = None;
+                self.compaction_keep_from = None;
+            }
+        }
+
+        Ok(())
+    }
+
+    fn wire_ids_contains(&self, id: &str) -> bool {
+        self.assistants
+            .values()
+            .any(|turn| turn.calls.iter().any(|call| call.wire_id == id))
+    }
+
+    /// Assistant turn purpose, for the runtime's bookkeeping.
+    pub fn purpose_of(&self, assistant: Seq) -> Option<Purpose> {
+        self.assistants.get(&assistant).map(|turn| turn.purpose)
+    }
+
+    /// Calls of the current batch, in order.
+    pub fn batch_calls(&self) -> Option<(Seq, Vec<Call>, Vec<bool>)> {
+        self.batch.as_ref().map(|batch| {
+            (
+                batch.assistant,
+                batch.calls.clone(),
+                batch.settled.clone(),
+            )
+        })
+    }
+
+    pub fn active_tool(&self) -> Option<usize> {
+        self.batch.as_ref().and_then(|batch| batch.active)
+    }
+
+    /// Resolve one call by reference, with the same guarantees `apply` enforces.
+    pub fn call(&self, seq: Seq, call: CallRef) -> Result<Call> {
+        self.batch_call(seq, call).cloned()
+    }
+}
+
+fn validate_content(content: &[Content], seq: Seq, limits: &Limits) -> Result<()> {
+    let mut total = 0usize;
+    for part in content {
+        match part {
+            Content::Text { text } => {
+                require(!text.is_empty(), seq, "empty text part")?;
+                total += text.len();
+            }
+            Content::Image {
+                mime_type, data, ..
+            } => {
+                require(
+                    matches!(
+                        mime_type.as_str(),
+                        "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+                    ),
+                    seq,
+                    "unsupported image mime type",
+                )?;
+                require(!data.is_empty(), seq, "empty image data")?;
+                require_limit(
+                    data.len() <= limits.max_image_bytes * 2,
+                    seq,
+                    "image bytes",
+                )?;
+                total += data.len();
+            }
+        }
+    }
+    require(total > 0, seq, "empty content")?;
+    Ok(())
+}
+
+fn validate_arguments_size(arguments: &serde_json::Value, seq: Seq, limits: &Limits) -> Result<()> {
+    let len = serde_json::to_vec(arguments).map(|v| v.len()).unwrap_or(usize::MAX);
+    require_limit(len <= limits.max_delta_bytes * 4, seq, "arguments bytes")
+}

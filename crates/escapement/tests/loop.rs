@@ -1,0 +1,652 @@
+//! End-to-end loop behaviour with a scripted backend: no network, no model, no sleep.
+//! These tests assert on journal facts, because that is the only thing a caller can
+//! trust (accepted ≠ completed).
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+use escapement::provider::{Cancel, ChatBackend, Completion, Delta, StreamSink};
+use escapement::runtime::{
+    BackendFactory, CreateAgent, Delivery, Engine, now, resolve_provider_model,
+};
+use escapement::session::{
+    Call, Content, Effect, Event, Finish, Inject, Outcome, ToolOutcome,
+};
+use escapement::store::{ProviderModelRow, Store};
+use escapement::{Error, Limits};
+use serde_json::json;
+
+#[derive(Clone, Debug, Default)]
+struct Scripted {
+    text: String,
+    calls: Vec<Call>,
+    /// Simulate a preemption: cancel the run from inside the stream.
+    cancel: bool,
+    /// Simulate a provider failure.
+    fail: bool,
+}
+
+type Hook = Arc<dyn Fn(u32) + Send + Sync>;
+
+struct FakeFactory {
+    script: Arc<Mutex<VecDeque<Scripted>>>,
+    requests: Arc<Mutex<Vec<serde_json::Value>>>,
+    hook: Arc<Mutex<Option<Hook>>>,
+}
+
+struct FakeBackend {
+    script: Arc<Mutex<VecDeque<Scripted>>>,
+    requests: Arc<Mutex<Vec<serde_json::Value>>>,
+    hook: Arc<Mutex<Option<Hook>>>,
+}
+
+impl BackendFactory for FakeFactory {
+    type Backend = FakeBackend;
+
+    fn build(&self, _row: &ProviderModelRow) -> escapement::Result<FakeBackend> {
+        Ok(FakeBackend {
+            script: self.script.clone(),
+            requests: self.requests.clone(),
+            hook: self.hook.clone(),
+        })
+    }
+}
+
+impl ChatBackend for FakeBackend {
+    fn stream<'a>(
+        &'a self,
+        request: escapement::session::CompiledRequest,
+        mut sink: StreamSink<'a>,
+        cancel: Cancel,
+    ) -> impl std::future::Future<Output = escapement::Result<Completion>> + Send + 'a {
+        async move {
+            let body = request.to_body("fake", true);
+            self.requests.lock().unwrap().push(body);
+            let turn = self.script.lock().unwrap().pop_front().unwrap_or_default();
+            let hook = self.hook.lock().unwrap().clone();
+            if let Some(hook) = hook {
+                hook(self.requests.lock().unwrap().len() as u32 - 1);
+            }
+            if turn.cancel {
+                cancel.cancel();
+                return Err(Error::Cancelled);
+            }
+            if turn.fail {
+                return Err(Error::Upstream("scripted failure".into()));
+            }
+            for chunk in split(&turn.text) {
+                (sink.on_delta)(Delta::Text(chunk.to_string()));
+            }
+            Ok(Completion {
+                text: turn.text,
+                reasoning: String::new(),
+                calls: turn.calls,
+                finish: Some(Finish::Stop),
+                usage: Some(Default::default()),
+                response: Default::default(),
+            })
+            .map(|completion| Completion {
+                finish: Some(if completion.calls.is_empty() {
+                    Finish::Stop
+                } else {
+                    Finish::ToolCalls
+                }),
+                ..completion
+            })
+        }
+    }
+}
+
+fn split(text: &str) -> Vec<&str> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let mid = text.len() / 2;
+    let mut parts = Vec::new();
+    let mut index = 0;
+    for part in text.split_inclusive(char::is_whitespace) {
+        if parts.is_empty() && index + part.len() >= mid {
+            parts.push(&text[..index + part.len()]);
+            parts.push(&text[index + part.len()..]);
+            return parts;
+        }
+        index += part.len();
+    }
+    vec![text]
+}
+
+fn store_with_model(store: &Store) -> i64 {
+    store
+        .upsert_provider_model(
+            "http://fake/v1",
+            "key",
+            "fake-model",
+            &json!({
+                "id": "fake-model",
+                "context_window": 100_000,
+                "max_output_tokens": 4096,
+                "reasoning": false,
+                "tool_call": true,
+                "modalities": { "input": ["text"] },
+                "pricing": { "prompt": "0.000001", "completion": "0.000002" }
+            }),
+            "hash-fake",
+            &now(),
+        )
+        .unwrap()
+}
+
+struct Harness {
+    store: Arc<Store>,
+    engine: Arc<Engine<FakeFactory>>,
+    requests: Arc<Mutex<Vec<serde_json::Value>>>,
+    hook: Arc<Mutex<Option<Hook>>>,
+    agent: String,
+    dir: std::path::PathBuf,
+}
+
+impl Harness {
+    fn new(script: Vec<Scripted>) -> Harness {
+        let dir = std::env::temp_dir().join(format!(
+            "escapement-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(Store::in_memory().unwrap());
+        let provider_model = store_with_model(&store);
+        let script = Arc::new(Mutex::new(VecDeque::from(script)));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let hook: Arc<Mutex<Option<Hook>>> = Arc::new(Mutex::new(None));
+        let engine = Arc::new(Engine::with_store(
+            store.clone(),
+            FakeFactory {
+                script,
+                requests: requests.clone(),
+                hook: hook.clone(),
+            },
+            Limits::default(),
+            &dir,
+        ));
+        let agent = engine
+            .create_agent(CreateAgent {
+                name: "test".into(),
+                instructions: "You are a test agent.".into(),
+                provider_model,
+                reasoning: None,
+                tools: None,
+                cwd: Some(dir.join("workspace").display().to_string()),
+            })
+            .unwrap();
+        Harness {
+            store,
+            engine,
+            requests,
+            hook,
+            agent: agent.id,
+            dir,
+        }
+    }
+
+    /// Install a callback that runs at the start of each request, before the scripted
+    /// response is produced. Used to inject deliveries mid-run without sleeping.
+    fn on_turn(&self, hook: impl Fn(u32) + Send + Sync + 'static) {
+        *self.hook.lock().unwrap() = Some(Arc::new(hook));
+    }
+
+    async fn run(&self) {
+        self.engine.run(&self.agent).await.unwrap();
+    }
+
+    fn deliver(&self, inject: Inject, text: &str) -> String {
+        self.engine
+            .deliver(
+                &self.agent,
+                Delivery {
+                    id: None,
+                    inject,
+                    content: vec![Content::text(text)],
+                    source: Some("test".into()),
+                },
+            )
+            .unwrap()
+            .delivery_id
+    }
+
+    fn journal(&self) -> escapement::Session {
+        self.engine.load(&self.agent).unwrap()
+    }
+
+    fn kinds(&self) -> Vec<&'static str> {
+        self.journal()
+            .entries()
+            .iter()
+            .map(|entry| entry.event.kind())
+            .collect()
+    }
+
+    fn agent_row(&self) -> escapement::store::AgentRow {
+        self.engine.agent(&self.agent).unwrap()
+    }
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[tokio::test]
+async fn a_single_turn_reply_is_journalled_end_to_end() {
+    let harness = Harness::new(vec![Scripted {
+        text: "hello there".into(),
+        ..Default::default()
+    }]);
+    harness.deliver(Inject::Turn, "hi");
+    harness.run().await;
+
+    let journal = harness.journal();
+    assert!(journal.state().is_boundary());
+    assert_eq!(journal.state().run(), None);
+    let kinds = harness.kinds();
+    assert!(kinds.contains(&"user.message"));
+    assert!(kinds.contains(&"run.start"));
+    assert!(kinds.contains(&"assistant.start"));
+    assert!(kinds.contains(&"assistant.end"));
+    assert!(kinds.contains(&"run.end"));
+
+    // The tail of the journal is a completed run with a completed turn.
+    let last = journal.entries().last().unwrap();
+    assert!(matches!(
+        last.event,
+        Event::RunEnd {
+            status: Outcome::Completed,
+            ..
+        }
+    ));
+
+    let agent = harness.agent_row();
+    assert_eq!(agent.status, "idle");
+    assert_eq!(agent.preview.unwrap().text, "hello there");
+    // The inbox was consumed by the journal write.
+    assert!(harness.store.pending(&harness.agent, None).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn dependencies_are_never_duplicated() {
+    let harness = Harness::new(vec![Scripted {
+        text: "ok".into(),
+        ..Default::default()
+    }]);
+    let id = harness.deliver(Inject::Turn, "hi");
+    let ack = harness
+        .engine
+        .deliver(
+            &harness.agent,
+            Delivery {
+                id: Some(id.clone()),
+                inject: Inject::Turn,
+                content: vec![Content::text("hi")],
+                source: None,
+            },
+        )
+        .unwrap();
+    assert!(ack.duplicate);
+    assert_eq!(harness.store.pending(&harness.agent, None).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn tool_calls_run_inside_the_workspace_and_land_in_the_journal() {
+    let harness = Harness::new(vec![
+        Scripted {
+            text: String::new(),
+            calls: vec![Call {
+                name: "bash".into(),
+                arguments: json!({ "command": "echo hi > out.txt && cat out.txt" }),
+                wire_id: "w1".into(),
+            }],
+            ..Default::default()
+        },
+        Scripted {
+            text: "done".into(),
+            ..Default::default()
+        },
+    ]);
+    harness.deliver(Inject::Turn, "run it");
+    harness.run().await;
+
+    let journal = harness.journal();
+    let mut tool_text = None;
+    for entry in journal.entries() {
+        if let Event::ToolEnd {
+            status, content, ..
+        } = &entry.event
+        {
+            assert_eq!(*status, ToolOutcome::Completed);
+            tool_text = content.first().and_then(|part| part.as_text()).map(str::to_string);
+        }
+    }
+    assert!(tool_text.unwrap().contains("hi"));
+
+    // Two requests: the second one carries the tool result.
+    let requests = harness.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let second = serde_json::to_string(&requests[1]["messages"]).unwrap();
+    assert!(second.contains("\"role\":\"tool\""));
+    assert!(second.contains("hi"));
+}
+
+#[tokio::test]
+async fn a_step_delivery_lands_at_the_next_turn_boundary() {
+    let harness = Harness::new(vec![
+        Scripted {
+            text: "first".into(),
+            calls: vec![Call {
+                name: "bash".into(),
+                arguments: json!({ "command": "true" }),
+                wire_id: "w1".into(),
+            }],
+            ..Default::default()
+        },
+        Scripted {
+            text: "second".into(),
+            ..Default::default()
+        },
+    ]);
+
+    // Queue a `Step` while the first request is in flight: it must not touch that
+    // request, and must land before the second one.
+    let store = harness.store.clone();
+    let agent = harness.agent.clone();
+    harness.on_turn(move |turn| {
+        if turn == 0 {
+            store
+                .enqueue(
+                    &agent,
+                    &escapement::store::StoredDelivery {
+                        id: "step-1".into(),
+                        inject: Inject::Step,
+                        content: vec![Content::text("steer")],
+                        source: None,
+                        accepted_at: now(),
+                    },
+                )
+                .unwrap();
+        }
+    });
+
+    harness.deliver(Inject::Turn, "go");
+    harness.run().await;
+
+    let requests = harness.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let first = serde_json::to_string(&requests[0]["messages"]).unwrap();
+    let second = serde_json::to_string(&requests[1]["messages"]).unwrap();
+    assert!(first.contains("go"));
+    assert!(!first.contains("steer"), "step injected into the in-flight request");
+    assert!(second.contains("steer"), "step lost at the turn boundary");
+}
+
+#[tokio::test]
+async fn a_preempted_turn_ends_interrupted_and_keeps_the_delivery() {
+    let harness = Harness::new(vec![Scripted {
+        text: "thinking".into(),
+        cancel: true,
+        ..Default::default()
+    }]);
+    let delivery = harness.deliver(Inject::Turn, "hi");
+    harness.run().await;
+
+    let journal = harness.journal();
+    assert!(journal.state().is_boundary());
+    let mut interrupted_assistant = false;
+    let mut interrupted_run = false;
+    for entry in journal.entries() {
+        match &entry.event {
+            Event::AssistantEnd { status, .. } if *status == Outcome::Interrupted => {
+                interrupted_assistant = true;
+            }
+            Event::RunEnd { status, .. } if *status == Outcome::Interrupted => {
+                interrupted_run = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(interrupted_assistant && interrupted_run);
+    // The delivery was consumed (it produced the turn); a *second* preempt delivery
+    // would still be waiting. Nothing is left over here.
+    assert!(harness.store.pending(&harness.agent, None).unwrap().is_empty());
+    assert_eq!(journal.state().run(), None);
+    let _ = delivery;
+}
+
+#[tokio::test]
+async fn a_provider_failure_is_recorded_not_hidden() {
+    let harness = Harness::new(vec![Scripted {
+        fail: true,
+        ..Default::default()
+    }]);
+    harness.deliver(Inject::Turn, "hi");
+    let error = harness.engine.run(&harness.agent).await.unwrap_err();
+    assert!(matches!(error, Error::Upstream(_)));
+    let journal = harness.journal();
+    assert!(journal.state().is_boundary());
+    assert_eq!(harness.agent_row().status, "error");
+}
+
+#[tokio::test]
+async fn unknown_tools_are_rejected_without_a_start_event() {
+    let harness = Harness::new(vec![
+        Scripted {
+            text: String::new(),
+            calls: vec![Call {
+                name: "nope".into(),
+                arguments: json!({}),
+                wire_id: "w1".into(),
+            }],
+            ..Default::default()
+        },
+        Scripted {
+            text: "recovered".into(),
+            ..Default::default()
+        },
+    ]);
+    harness.deliver(Inject::Turn, "try it");
+    harness.run().await;
+
+    let kinds = harness.kinds();
+    assert!(kinds.contains(&"toolcall.end"));
+    assert!(!kinds.contains(&"toolcall.start"));
+    let journal = harness.journal();
+    let rejected = journal.entries().iter().any(|entry| {
+        matches!(
+            &entry.event,
+            Event::ToolEnd {
+                status: ToolOutcome::Rejected,
+                effect: Effect::None,
+                ..
+            }
+        )
+    });
+    assert!(rejected);
+}
+
+#[tokio::test]
+async fn a_crashed_journal_is_recovered_at_the_next_run() {
+    // Build a journal that stops mid-turn, as a killed process would leave it.
+    let harness = Harness::new(vec![Scripted {
+        text: "after recovery".into(),
+        ..Default::default()
+    }]);
+    let agent = harness.agent_row();
+    let session_id = "se_crash".to_string();
+    let mut session = escapement::Session::create(
+        &session_id,
+        &agent.cwd,
+        &now(),
+        Limits::default(),
+    )
+    .unwrap();
+    use escapement::session::{Purpose, RequestSnapshot};
+    use escapement::session::Capabilities;
+    session
+        .append(
+            Event::ProviderModelChanged {
+                provider_model: 1,
+            },
+            now(),
+        )
+        .unwrap();
+    session
+        .append(Event::ReasoningChanged { effort: None }, now())
+        .unwrap();
+    session
+        .append(
+            Event::InstructionsChanged {
+                text: "You are a test agent.".into(),
+            },
+            now(),
+        )
+        .unwrap();
+    session
+        .append(
+            Event::ToolsChanged {
+                tools: escapement::tools::builtin_tools(&Limits::default()),
+            },
+            now(),
+        )
+        .unwrap();
+    session
+        .append(
+            Event::UserMessage {
+                content: vec![Content::text("hi")],
+                source: None,
+                delivery: None,
+            },
+            now(),
+        )
+        .unwrap();
+    let run = session
+        .append(Event::RunStart { compact: false }, now())
+        .unwrap();
+    session
+        .append(
+            Event::AssistantStart {
+                run,
+                purpose: Purpose::Reply,
+                context: session.last_seq(),
+                config: session.state().config().unwrap(),
+                request: RequestSnapshot {
+                    compile_version: escapement::session::COMPILE_VERSION,
+                    provider_model: 1,
+                    max_output_tokens: 1024,
+                    context_window: 100_000,
+                    capabilities: Capabilities {
+                        tools: true,
+                        images: false,
+                        reasoning: false,
+                    },
+                },
+            },
+            now(),
+        )
+        .unwrap();
+    session
+        .append(
+            Event::AssistantDelta {
+                assistant: session.last_seq(),
+                text: "half an answer".into(),
+            },
+            now(),
+        )
+        .unwrap();
+    // Persist it under a fresh agent.
+    let row = escapement::store::AgentRow {
+        id: "ag_crash".into(),
+        name: "crash".into(),
+        cwd: agent.cwd.clone(),
+        env: json!({ "kind": "local" }),
+        session_id: session_id.clone(),
+        status: "running".into(),
+        created_at: now(),
+        updated_at: now(),
+        preview: None,
+        usage: Default::default(),
+    };
+    harness
+        .store
+        .insert_session(&row.session_id, &row.id, 1, &now())
+        .unwrap();
+    for entry in session.entries() {
+        harness.store.append_entry(&row.session_id, entry).unwrap();
+    }
+    harness.store.insert_agent(&row).unwrap();
+    harness
+        .engine
+        .deliver(
+            "ag_crash",
+            Delivery {
+                id: None,
+                inject: Inject::Turn,
+                content: vec![Content::text("continue")],
+                source: None,
+            },
+        )
+        .unwrap();
+    harness.engine.run("ag_crash").await.unwrap();
+
+    let journal = harness.engine.load("ag_crash").unwrap();
+    assert!(journal.state().is_boundary());
+    // The half answer was recorded as interrupted, not completed.
+    let interrupted = journal.entries().iter().any(|entry| {
+        matches!(
+            &entry.event,
+            Event::AssistantEnd {
+                status: Outcome::Interrupted,
+                ..
+            }
+        )
+    });
+    assert!(interrupted);
+    assert_eq!(journal.state().run(), None);
+    // And the recovered run still produced the scripted reply.
+    let completed = journal.entries().iter().any(|entry| {
+        matches!(
+            &entry.event,
+            Event::AssistantEnd {
+                status: Outcome::Completed,
+                ..
+            }
+        )
+    });
+    assert!(completed);
+}
+
+#[tokio::test]
+async fn provider_metadata_is_resolved_once_and_reused() {
+    let store = Store::in_memory().unwrap();
+    let id = store_with_model(&store);
+    let again = store
+        .upsert_provider_model(
+            "http://fake/v1",
+            "key",
+            "fake-model",
+            &json!({ "id": "fake-model" }),
+            "hash-fake",
+            &now(),
+        )
+        .unwrap();
+    assert_eq!(id, again);
+    let row = store.get_provider_model(id).unwrap().unwrap();
+    assert_eq!(row.model, "fake-model");
+    let _ = resolve_provider_model; // network path is exercised against a real gateway
+}
+
+#[test]
+fn a_scripted_finish_is_irrelevant_but_the_type_checks() {
+    // Keeps `Finish` imported for the fake backend above without pretending to assert.
+    let _ = [Finish::Stop, Finish::ToolCalls, Finish::Length, Finish::Error];
+}

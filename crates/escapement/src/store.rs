@@ -1,0 +1,680 @@
+//! Storage: one SQLite file holding agents, sessions, journal entries, the inbox and
+//! provider-model snapshots.
+//!
+//! The journal is the source of truth; the other tables are either runtime bookkeeping
+//! (agent status, preview, usage totals) or queue state (inbox). `append_consuming`
+//! keeps "entry written" and "delivery consumed" in one transaction, which is the only
+//! place two tables must agree.
+
+use std::path::Path;
+use std::sync::Mutex;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::session::{Content, Entry, Event, Inject};
+use crate::{Error, Result};
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS provider_models (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  base_url     TEXT NOT NULL,
+  api_key      TEXT NOT NULL,
+  model        TEXT NOT NULL,
+  metadata     TEXT NOT NULL,
+  content_hash TEXT NOT NULL UNIQUE,
+  created_at   TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS agents (
+  id              TEXT PRIMARY KEY,
+  name            TEXT NOT NULL,
+  cwd             TEXT NOT NULL,
+  env             TEXT NOT NULL,
+  session_id      TEXT NOT NULL UNIQUE,
+  status          TEXT NOT NULL,
+  created_at      TEXT NOT NULL,
+  updated_at      TEXT NOT NULL,
+  preview_seq     INTEGER,
+  preview_text    TEXT,
+  usage_input     INTEGER NOT NULL DEFAULT 0,
+  usage_output    INTEGER NOT NULL DEFAULT 0,
+  usage_cache_read  INTEGER NOT NULL DEFAULT 0,
+  usage_cache_write INTEGER NOT NULL DEFAULT 0,
+  cost            TEXT NOT NULL DEFAULT '0'
+);
+CREATE INDEX IF NOT EXISTS agents_updated ON agents (updated_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS sessions (
+  id             TEXT PRIMARY KEY,
+  agent_id       TEXT NOT NULL,
+  format_version INTEGER NOT NULL,
+  created_at     TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS entries (
+  session_id TEXT NOT NULL,
+  seq        INTEGER NOT NULL,
+  at         TEXT NOT NULL,
+  kind       TEXT NOT NULL,
+  body       TEXT NOT NULL,
+  PRIMARY KEY (session_id, seq)
+);
+
+CREATE TABLE IF NOT EXISTS inbox (
+  agent_id    TEXT NOT NULL,
+  delivery_id TEXT NOT NULL,
+  inject      TEXT NOT NULL,
+  content     TEXT NOT NULL,
+  source      TEXT,
+  accepted_at TEXT NOT NULL,
+  PRIMARY KEY (agent_id, delivery_id)
+);
+"#;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AgentRow {
+    pub id: String,
+    pub name: String,
+    pub cwd: String,
+    pub env: Value,
+    pub session_id: String,
+    pub status: String,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview: Option<Preview>,
+    pub usage: UsageTotals,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Preview {
+    pub seq: u64,
+    pub role: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct UsageTotals {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    /// Decimal string; cost depends on the provider row that served each turn.
+    pub cost: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct ProviderModelRow {
+    pub id: i64,
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    pub metadata: Value,
+    pub content_hash: String,
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StoredDelivery {
+    pub id: String,
+    pub inject: Inject,
+    pub content: Vec<Content>,
+    pub source: Option<String>,
+    pub accepted_at: String,
+}
+
+/// Keyset cursor over `(updated_at, id)`. Opaque to clients on purpose: the sort key is
+/// an implementation detail, and changing it must not break pagination contracts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cursor {
+    pub updated_at: String,
+    pub id: String,
+}
+
+impl Cursor {
+    pub fn encode(&self) -> String {
+        URL_SAFE_NO_PAD.encode(format!("{}\u{1f}{}", self.updated_at, self.id))
+    }
+
+    pub fn decode(value: &str) -> Result<Self> {
+        let raw = URL_SAFE_NO_PAD
+            .decode(value)
+            .map_err(|_| Error::InvalidArgument("malformed cursor".into()))?;
+        let text = String::from_utf8(raw)
+            .map_err(|_| Error::InvalidArgument("malformed cursor".into()))?;
+        let (updated_at, id) = text
+            .split_once('\u{1f}')
+            .ok_or_else(|| Error::InvalidArgument("malformed cursor".into()))?;
+        Ok(Cursor {
+            updated_at: updated_at.to_string(),
+            id: id.to_string(),
+        })
+    }
+}
+
+pub struct Store {
+    conn: Mutex<Connection>,
+}
+
+impl Store {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let conn = Connection::open(path)?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;\nPRAGMA synchronous = NORMAL;\nPRAGMA foreign_keys = ON;",
+        )?;
+        conn.execute_batch(SCHEMA)?;
+        Ok(Store {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    pub fn in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(SCHEMA)?;
+        Ok(Store {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    // ---------------------------------------------------------------- agents
+
+    pub fn insert_agent(&self, agent: &AgentRow) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO agents (id, name, cwd, env, session_id, status, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                agent.id,
+                agent.name,
+                agent.cwd,
+                serde_json::to_string(&agent.env)?,
+                agent.session_id,
+                agent.status,
+                agent.created_at,
+                agent.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn insert_session(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        format_version: u32,
+        created_at: &str,
+    ) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO sessions (id, agent_id, format_version, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![session_id, agent_id, format_version as i64, created_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_agent(&self, id: &str) -> Result<Option<AgentRow>> {
+        let conn = self.lock();
+        let row = conn
+            .query_row(
+                "SELECT id, name, cwd, env, session_id, status, created_at, updated_at,
+                        preview_seq, preview_text,
+                        usage_input, usage_output, usage_cache_read, usage_cache_write, cost
+                 FROM agents WHERE id = ?1",
+                params![id],
+                row_to_agent,
+            )
+            .optional()?;
+        row.transpose()
+    }
+
+    pub fn list_agents(
+        &self,
+        cursor: Option<&Cursor>,
+        limit: usize,
+        status: Option<&str>,
+    ) -> Result<(Vec<AgentRow>, Option<Cursor>)> {
+        let limit = limit.clamp(1, 200);
+        let conn = self.lock();
+        // Keyset pagination: never OFFSET, so inserts and deletes cannot shift a page.
+        let mut stmt = conn.prepare(
+            "SELECT id, name, cwd, env, session_id, status, created_at, updated_at,
+                    preview_seq, preview_text,
+                    usage_input, usage_output, usage_cache_read, usage_cache_write, cost
+             FROM agents
+             WHERE (?1 IS NULL OR status = ?1)
+               AND (?2 IS NULL OR updated_at < ?2 OR (updated_at = ?2 AND id < ?3))
+             ORDER BY updated_at DESC, id DESC
+             LIMIT ?4",
+        )?;
+        let rows = stmt
+            .query_map(
+                params![
+                    status,
+                    cursor.map(|c| c.updated_at.clone()),
+                    cursor.map(|c| c.id.clone()),
+                    (limit + 1) as i64
+                ],
+                row_to_agent,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut agents = rows.into_iter().collect::<Result<Vec<_>>>()?;
+        let next = if agents.len() > limit {
+            agents.truncate(limit);
+            agents.last().map(|agent| Cursor {
+                updated_at: agent.updated_at.clone(),
+                id: agent.id.clone(),
+            })
+        } else {
+            None
+        };
+        Ok((agents, next))
+    }
+
+    pub fn set_status(&self, id: &str, status: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE agents SET status = ?2 WHERE id = ?1",
+            params![id, status],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_preview(&self, id: &str, seq: u64, role: &str, text: &str) -> Result<()> {
+        let preview = Preview {
+            seq,
+            role: role.to_string(),
+            text: text.to_string(),
+        };
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE agents SET preview_seq = ?2, preview_text = ?3 WHERE id = ?1",
+            params![id, seq as i64, serde_json::to_string(&preview)?],
+        )?;
+        Ok(())
+    }
+
+    pub fn add_usage(
+        &self,
+        id: &str,
+        input: u64,
+        output: u64,
+        cache_read: u64,
+        cache_write: u64,
+        cost: f64,
+    ) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE agents SET
+                usage_input = usage_input + ?2,
+                usage_output = usage_output + ?3,
+                usage_cache_read = usage_cache_read + ?4,
+                usage_cache_write = usage_cache_write + ?5,
+                cost = CAST(CAST(cost AS REAL) + ?6 AS TEXT)
+             WHERE id = ?1",
+            params![id, input as i64, output as i64, cache_read as i64, cache_write as i64, cost],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_agent(&self, id: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute("DELETE FROM agents WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    // --------------------------------------------------------------- entries
+
+    /// Append one entry. `seq` must be the next one, which is what makes replay and
+    /// range reads safe.
+    pub fn append_entry(&self, session_id: &str, entry: &Entry) -> Result<()> {
+        let conn = self.lock();
+        let next: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(seq), -1) + 1 FROM entries WHERE session_id = ?1",
+            params![session_id],
+            |row| row.get(0),
+        )?;
+        if entry.seq as i64 != next {
+            return Err(Error::Gap {
+                session: session_id.to_string(),
+                seq: entry.seq,
+            });
+        }
+        conn.execute(
+            "INSERT INTO entries (session_id, seq, at, kind, body) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                session_id,
+                entry.seq as i64,
+                entry.at,
+                entry.event.kind(),
+                serde_json::to_string(entry)?,
+            ],
+        )?;
+        conn.execute(
+            "UPDATE agents SET updated_at = ?2
+             WHERE session_id = ?1 AND updated_at < ?2",
+            params![session_id, entry.at],
+        )?;
+        Ok(())
+    }
+
+    /// Append an entry and consume its deliveries in one transaction: a crash can either
+    /// lose a delivery (retried by the business outbox) or record it, never both.
+    pub fn append_consuming(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        entry: &Entry,
+        delivery_ids: &[&str],
+    ) -> Result<()> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let next: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(seq), -1) + 1 FROM entries WHERE session_id = ?1",
+            params![session_id],
+            |row| row.get(0),
+        )?;
+        if entry.seq as i64 != next {
+            return Err(Error::Gap {
+                session: session_id.to_string(),
+                seq: entry.seq,
+            });
+        }
+        tx.execute(
+            "INSERT INTO entries (session_id, seq, at, kind, body) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                session_id,
+                entry.seq as i64,
+                entry.at,
+                entry.event.kind(),
+                serde_json::to_string(entry)?,
+            ],
+        )?;
+        for delivery_id in delivery_ids {
+            tx.execute(
+                "DELETE FROM inbox WHERE agent_id = ?1 AND delivery_id = ?2",
+                params![agent_id, delivery_id],
+            )?;
+        }
+        tx.execute(
+            "UPDATE agents SET updated_at = ?2
+             WHERE session_id = ?1 AND updated_at < ?2",
+            params![session_id, entry.at],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn entries(
+        &self,
+        session_id: &str,
+        from: u64,
+        until: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<Entry>> {
+        let limit = limit.clamp(1, 1000);
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT body FROM entries
+             WHERE session_id = ?1 AND seq >= ?2 AND (?3 IS NULL OR seq <= ?3)
+             ORDER BY seq ASC LIMIT ?4",
+        )?;
+        let bodies = stmt
+            .query_map(
+                params![session_id, from as i64, until.map(|u| u as i64), limit as i64],
+                |row| row.get::<_, String>(0),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        bodies
+            .into_iter()
+            .map(|body| Ok(serde_json::from_str::<Entry>(&body)?))
+            .collect()
+    }
+
+    pub fn all_entries(&self, session_id: &str) -> Result<Vec<Entry>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT body FROM entries WHERE session_id = ?1 ORDER BY seq ASC",
+        )?;
+        let bodies = stmt
+            .query_map(params![session_id], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        bodies
+            .into_iter()
+            .map(|body| Ok(serde_json::from_str::<Entry>(&body)?))
+            .collect()
+    }
+
+    pub fn last_seq(&self, session_id: &str) -> Result<u64> {
+        let conn = self.lock();
+        let seq: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM entries WHERE session_id = ?1",
+            params![session_id],
+            |row| row.get(0),
+        )?;
+        Ok(seq as u64)
+    }
+
+    pub fn agent_of_session(&self, session_id: &str) -> Result<Option<String>> {
+        let conn = self.lock();
+        Ok(conn
+            .query_row(
+                "SELECT agent_id FROM sessions WHERE id = ?1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    // ---------------------------------------------------------------- inbox
+
+    /// Enqueue a delivery. Returns false when the id was already queued (idempotent).
+    pub fn enqueue(&self, agent_id: &str, delivery: &StoredDelivery) -> Result<bool> {
+        let conn = self.lock();
+        let inserted = conn.execute(
+            "INSERT OR IGNORE INTO inbox (agent_id, delivery_id, inject, content, source, accepted_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                agent_id,
+                delivery.id,
+                inject_str(delivery.inject),
+                serde_json::to_string(&delivery.content)?,
+                delivery.source,
+                delivery.accepted_at,
+            ],
+        )?;
+        Ok(inserted > 0)
+    }
+
+    pub fn pending(&self, agent_id: &str, inject: Option<&[Inject]>) -> Result<Vec<StoredDelivery>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT delivery_id, inject, content, source, accepted_at
+             FROM inbox WHERE agent_id = ?1 ORDER BY rowid ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![agent_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut deliveries = Vec::new();
+        for (id, inject_name, content, source, accepted_at) in rows {
+            let kind = parse_inject(&inject_name)?;
+            if let Some(allowed) = inject
+                && !allowed.contains(&kind)
+            {
+                continue;
+            }
+            deliveries.push(StoredDelivery {
+                id,
+                inject: kind,
+                content: serde_json::from_str(&content)?,
+                source,
+                accepted_at,
+            });
+        }
+        Ok(deliveries)
+    }
+
+    pub fn consume(&self, agent_id: &str, delivery_id: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "DELETE FROM inbox WHERE agent_id = ?1 AND delivery_id = ?2",
+            params![agent_id, delivery_id],
+        )?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------- provider models
+
+    /// Insert an immutable provider-model snapshot, or reuse the identical one.
+    pub fn upsert_provider_model(
+        &self,
+        base_url: &str,
+        api_key: &str,
+        model: &str,
+        metadata: &Value,
+        content_hash: &str,
+        created_at: &str,
+    ) -> Result<i64> {
+        let conn = self.lock();
+        if let Some(id) = conn
+            .query_row(
+                "SELECT id FROM provider_models WHERE content_hash = ?1",
+                params![content_hash],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+        {
+            return Ok(id);
+        }
+        conn.execute(
+            "INSERT INTO provider_models (base_url, api_key, model, metadata, content_hash, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                base_url,
+                api_key,
+                model,
+                serde_json::to_string(metadata)?,
+                content_hash,
+                created_at
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn get_provider_model(&self, id: i64) -> Result<Option<ProviderModelRow>> {
+        let conn = self.lock();
+        Ok(conn
+            .query_row(
+                "SELECT id, base_url, api_key, model, metadata, content_hash, created_at
+                 FROM provider_models WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok(ProviderModelRow {
+                        id: row.get(0)?,
+                        base_url: row.get(1)?,
+                        api_key: row.get(2)?,
+                        model: row.get(3)?,
+                        metadata: serde_json::from_str(&row.get::<_, String>(4)?)
+                            .unwrap_or(Value::Null),
+                        content_hash: row.get(5)?,
+                        created_at: row.get(6)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn list_provider_models(&self, after: i64, limit: usize) -> Result<Vec<ProviderModelRow>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, base_url, api_key, model, metadata, content_hash, created_at
+             FROM provider_models WHERE id > ?1 ORDER BY id ASC LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![after, limit.clamp(1, 200) as i64], |row| {
+                Ok(ProviderModelRow {
+                    id: row.get(0)?,
+                    base_url: row.get(1)?,
+                    api_key: row.get(2)?,
+                    model: row.get(3)?,
+                    metadata: serde_json::from_str(&row.get::<_, String>(4)?)
+                        .unwrap_or(Value::Null),
+                    content_hash: row.get(5)?,
+                    created_at: row.get(6)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+}
+
+fn inject_str(inject: Inject) -> &'static str {
+    match inject {
+        Inject::Turn => "turn",
+        Inject::Step => "step",
+        Inject::Preempt => "preempt",
+    }
+}
+
+fn parse_inject(value: &str) -> Result<Inject> {
+    match value {
+        "turn" => Ok(Inject::Turn),
+        "step" => Ok(Inject::Step),
+        "preempt" => Ok(Inject::Preempt),
+        other => Err(Error::Store(format!("unknown inject value {other}"))),
+    }
+}
+
+fn row_to_agent(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<AgentRow>> {
+    let preview: Option<String> = row.get(9)?;
+    Ok(Ok(AgentRow {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        cwd: row.get(2)?,
+        env: serde_json::from_str(&row.get::<_, String>(3)?).unwrap_or(Value::Null),
+        session_id: row.get(4)?,
+        status: row.get(5)?,
+        created_at: row.get(6)?,
+        updated_at: row.get(7)?,
+        preview: preview.and_then(|text| serde_json::from_str(&text).ok()),
+        usage: UsageTotals {
+            input_tokens: row.get::<_, i64>(10)? as u64,
+            output_tokens: row.get::<_, i64>(11)? as u64,
+            cache_read_tokens: row.get::<_, i64>(12)? as u64,
+            cache_write_tokens: row.get::<_, i64>(13)? as u64,
+            cost: row.get(14)?,
+        },
+    }))
+}
+
+/// Convenience for tests and the runtime: the `seq` an entry appended now would get.
+pub fn next_seq(session: &crate::session::Session) -> u64 {
+    session.last_seq() + 1
+}
+
+/// What the runtime records when it appends a user message: the deliveries that produced
+/// it, so the inbox rows can be deleted in the same transaction.
+pub fn delivery_ids_of(event: &Event) -> Vec<String> {
+    match event {
+        Event::UserMessage { delivery, .. } => delivery
+            .as_ref()
+            .map(|d| vec![d.id.clone()])
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}

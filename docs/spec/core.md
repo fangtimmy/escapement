@@ -130,8 +130,8 @@ struct Entry {
 | `thinking.end` | `thinking, status: Outcome, elapsed_ms?` | 流式 |
 | `usage.report` | `assistant, codec, report, raw` | turn 结束前后 |
 | `toolcall.start` | `call: CallRef {assistant, index}` | 工具批次 |
-| `toolcall.output` | `toolcall: Seq, text` | 工具执行中（可选） |
-| `toolcall.end` | `toolcall, status: ToolOutcome, effect: Effect, content: Vec<Content>, elapsed_ms?` | 工具结束 |
+| `toolcall.output` | `call: CallRef, text` | 工具执行中（可选） |
+| `toolcall.end` | `call: CallRef, status: ToolOutcome, effect: Effect, content: Vec<Content>, elapsed_ms?` | 工具结束（被拒绝的调用可无 start） |
 | `context.compaction.start` | `context: Seq, keep_from: Option<Seq>`（`keep_from` 是 turn 边界的 `user.message` seq） | 边界 |
 | `context.compaction.end` | `compaction: Seq, status: Outcome, summary: Option<String>, elapsed_ms?` | 边界 |
 
@@ -145,21 +145,24 @@ enum Effect { None, Applied, Unknown }   // 副作用语义，见 §7.3
 
 追加必须**先完整校验、后写入**，被拒的追加不改变状态。
 
+两个边界，后续不变量都指向它们：
+
+- **turn 边界**：没有打开的 assistant / thinking / 未结算的工具调用 / 压缩。
+- **run 边界**：turn 边界 + 没有打开的 run。
+
 1. `seq == 0` ⇒ 事件必须是 `session.created`，其余一切拒绝。
 2. `seq` 连续；不匹配即拒。
-3. 配置类事件（`provider_model.*`、`reasoning.*`、`instructions.*`、`tools.*`）只在**边界**允许（无打开的 run 之外的组件；见 9）。
-4. `user.message` 只在边界允许。这条是 step 注入合法性的来源。
+3. 配置类事件（`provider_model.*`、`reasoning.*`、`instructions.*`、`tools.*`）只在 **run 边界** 允许。
+4. `user.message` 只在 **turn 边界** 允许；run 可以开着（这就是 step 注入）。
 5. 同一时刻最多一个 `assistant`、一个 `thinking`、一个 `toolcall` 处于打开状态。
 6. `assistant.delta` 的 `assistant` 必须是当前打开者；累计 `generated_bytes` 不超上限。
 7. `thinking.end` 必须先于同 turn 的 `assistant.end`。
 8. `assistant.end{calls}` 里 `index` 从 0 连续，`wire_id` 在全 session 唯一。
 9. 上一个 turn 的 `calls` 必须全部出现对应的 `toolcall.end`，才允许下一个 `assistant.start`（v1 无异步工具，见 §13）。
-10. `run.end` 只在边界允许，且 `status != completed` 时允许存在未完成的 assistant/thinking（记 `interrupted`）。
+10. `run.end` 只在 turn 边界允许；`status = completed` 要求该 run 至少有一个完成的 turn，且 `status != completed` 时可以把未完成的 assistant / thinking 记成 `interrupted`。
 11. `run.start` 必须存在至少一条未消费的 `user.message`，除非 `compact: true`。
-12. 压缩只在边界进行；`keep_from` 必须是已完成 turn 的边界 seq。
+12. 压缩只在 run 边界开始；压缩期间存在且只存在一个 `compact: true` 的内层 run（其 `assistant.purpose = compaction`），该 run 正常结算后才允许 `context.compaction.end`。
 13. `session.created.format_version` 必须等于当前版本，否则拒绝打开。
-
-边界（boundary）定义：没有打开的 assistant / thinking / toolcall / compaction。
 
 ### 4.4 内容与限额
 

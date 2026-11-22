@@ -1,0 +1,540 @@
+//! Journal format: the append-only event log for one agent loop.
+//!
+//! Everything an agent is, was, or is about to do is reconstructible from these
+//! entries. The format is strict on purpose: unknown event types and unknown fields
+//! are refused, and `State` enforces a state machine at append time so a session can
+//! never reach a shape the runtime cannot explain.
+
+pub mod compile;
+pub mod schema;
+mod state;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::{Error, Limits, Result};
+
+pub use compile::{compile, CompiledRequest};
+pub use state::{CompactionInfo, State};
+
+/// Validate one call's arguments against a declared tool's schema subset.
+pub fn validate_arguments(
+    decl: &ToolDecl,
+    arguments: &serde_json::Value,
+) -> std::result::Result<(), &'static str> {
+    schema::validate_arguments(&decl.parameters, arguments)
+}
+
+/// Position of an entry in a session journal. Starts at 0 and never reuses a value.
+pub type Seq = u64;
+
+/// Journal format version. Bump when an event shape changes incompatibly.
+pub const FORMAT_VERSION: u32 = 1;
+
+/// Projection rules version. Bump when `compile` output for the same journal changes.
+pub const COMPILE_VERSION: u32 = 1;
+
+/// One journal row.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Entry {
+    pub seq: Seq,
+    pub at: String,
+    pub event: Event,
+}
+
+/// A piece of model-visible content.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Content {
+    Text {
+        text: String,
+    },
+    /// Inline image, already normalized at ingress (see docs/spec/core.md §4.5).
+    Image {
+        mime_type: String,
+        /// Base64, no data URL prefix.
+        data: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<ImageDetail>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageDetail {
+    Low,
+    High,
+    Auto,
+}
+
+impl Content {
+    pub fn text(text: impl Into<String>) -> Self {
+        Content::Text { text: text.into() }
+    }
+
+    /// Approximate serialized size, used for journal limits.
+    pub fn encoded_len(&self) -> usize {
+        match self {
+            Content::Text { text } => text.len(),
+            Content::Image { data, .. } => data.len(),
+        }
+    }
+
+    pub fn as_text(&self) -> Option<&str> {
+        match self {
+            Content::Text { text } => Some(text),
+            Content::Image { .. } => None,
+        }
+    }
+
+    pub fn is_image(&self) -> bool {
+        matches!(self, Content::Image { .. })
+    }
+}
+
+/// A tool the model may call. `parameters` must stay inside the supported JSON Schema
+/// subset, otherwise the declaration is refused.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolDecl {
+    pub name: String,
+    pub description: String,
+    pub parameters: Value,
+}
+
+/// One tool call requested by the model.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Call {
+    pub name: String,
+    pub arguments: Value,
+    /// Provider-assigned id echoed back on the tool result.
+    pub wire_id: String,
+}
+
+/// A reference to one call inside an assistant turn. This is the identity of a tool
+/// call everywhere else in the journal, so a rejected call needs no synthetic id.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(deny_unknown_fields)]
+pub struct CallRef {
+    pub assistant: Seq,
+    pub index: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Completed,
+    Interrupted,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolOutcome {
+    Completed,
+    Rejected,
+    Interrupted,
+    Failed,
+}
+
+/// Side-effect classification. `Unknown` is never retried automatically.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Effect {
+    None,
+    Applied,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Finish {
+    Stop,
+    ToolCalls,
+    Length,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Purpose {
+    Reply,
+    /// Summarizing context inside a compaction run.
+    Compaction,
+}
+
+/// Where a delivery enters the loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Inject {
+    /// After the run ends: the message opens a new run.
+    Turn,
+    /// After the current turn's tool batch settles, before the next request.
+    Step,
+    /// Interrupt the current stream or an interruptible tool, then inject.
+    Preempt,
+}
+
+/// Provenance of an injected `user.message`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeliveryRef {
+    pub id: String,
+    pub inject: Inject,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigRefs {
+    pub provider_model: Seq,
+    pub reasoning: Seq,
+    pub instructions: Seq,
+    pub tools: Seq,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Capabilities {
+    pub tools: bool,
+    pub images: bool,
+    pub reasoning: bool,
+}
+
+/// How the request behind one assistant turn was built.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RequestSnapshot {
+    pub compile_version: u32,
+    /// Row id in `provider_models` (immutable snapshot of base_url/key/metadata).
+    pub provider_model: i64,
+    pub max_output_tokens: u32,
+    pub context_window: u32,
+    pub capabilities: Capabilities,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsageReport {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+}
+
+impl UsageReport {
+    pub fn total(&self) -> u64 {
+        self.input_tokens + self.output_tokens + self.cache_read_tokens + self.cache_write_tokens
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResponseMeta {
+    /// Provider response id, when it gives one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub model: String,
+}
+
+/// Journal events. `deny_unknown_fields` keeps a newer writer from silently feeding
+/// an older reader a meaning it does not understand.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Event {
+    SessionCreated {
+        format_version: u32,
+        id: String,
+        cwd: String,
+    },
+    ProviderModelChanged {
+        /// Row id in `provider_models`. Never a credential.
+        provider_model: i64,
+    },
+    ReasoningChanged {
+        effort: Option<String>,
+    },
+    InstructionsChanged {
+        text: String,
+    },
+    ToolsChanged {
+        tools: Vec<ToolDecl>,
+    },
+    UserMessage {
+        content: Vec<Content>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delivery: Option<DeliveryRef>,
+    },
+    RunStart {
+        #[serde(default)]
+        compact: bool,
+    },
+    RunEnd {
+        run: Seq,
+        status: Outcome,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        elapsed_ms: Option<u64>,
+    },
+    AssistantStart {
+        run: Seq,
+        purpose: Purpose,
+        context: Seq,
+        config: ConfigRefs,
+        request: RequestSnapshot,
+    },
+    AssistantDelta {
+        assistant: Seq,
+        text: String,
+    },
+    AssistantEnd {
+        assistant: Seq,
+        status: Outcome,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        finish: Option<Finish>,
+        calls: Vec<Call>,
+        #[serde(default)]
+        response: ResponseMeta,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        elapsed_ms: Option<u64>,
+    },
+    ThinkingStart {
+        assistant: Seq,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
+    },
+    ThinkingDelta {
+        thinking: Seq,
+        text: String,
+    },
+    ThinkingEnd {
+        thinking: Seq,
+        status: Outcome,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        elapsed_ms: Option<u64>,
+    },
+    UsageReport {
+        assistant: Seq,
+        codec: String,
+        report: UsageReport,
+        #[serde(default)]
+        raw: Value,
+    },
+    ToolStart {
+        call: CallRef,
+    },
+    ToolOutput {
+        call: CallRef,
+        text: String,
+    },
+    ToolEnd {
+        call: CallRef,
+        status: ToolOutcome,
+        effect: Effect,
+        content: Vec<Content>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        elapsed_ms: Option<u64>,
+    },
+    CompactionStart {
+        context: Seq,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keep_from: Option<Seq>,
+    },
+    CompactionEnd {
+        compaction: Seq,
+        status: Outcome,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        elapsed_ms: Option<u64>,
+    },
+}
+
+impl Event {
+    /// Stable tag, used for the storage index and for read-side filtering.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Event::SessionCreated { .. } => "session.created",
+            Event::ProviderModelChanged { .. } => "provider_model.changed",
+            Event::ReasoningChanged { .. } => "reasoning.changed",
+            Event::InstructionsChanged { .. } => "instructions.changed",
+            Event::ToolsChanged { .. } => "tools.changed",
+            Event::UserMessage { .. } => "user.message",
+            Event::RunStart { .. } => "run.start",
+            Event::RunEnd { .. } => "run.end",
+            Event::AssistantStart { .. } => "assistant.start",
+            Event::AssistantDelta { .. } => "assistant.delta",
+            Event::AssistantEnd { .. } => "assistant.end",
+            Event::ThinkingStart { .. } => "thinking.start",
+            Event::ThinkingDelta { .. } => "thinking.delta",
+            Event::ThinkingEnd { .. } => "thinking.end",
+            Event::UsageReport { .. } => "usage.report",
+            Event::ToolStart { .. } => "toolcall.start",
+            Event::ToolOutput { .. } => "toolcall.output",
+            Event::ToolEnd { .. } => "toolcall.end",
+            Event::CompactionStart { .. } => "context.compaction.start",
+            Event::CompactionEnd { .. } => "context.compaction.end",
+        }
+    }
+}
+
+/// One session: its journal plus the validated state derived from it.
+///
+/// The journal is authoritative; `state` is a cache that `append` keeps in sync only
+/// after the whole entry validates.
+pub struct Session {
+    id: String,
+    cwd: String,
+    limits: Limits,
+    entries: Vec<Entry>,
+    state: State,
+}
+
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("id", &self.id)
+            .field("cwd", &self.cwd)
+            .field("entries", &self.entries.len())
+            .finish()
+    }
+}
+
+impl Session {
+    /// Create a brand-new session journal: `session.created` followed by nothing else.
+    pub fn create(id: &str, cwd: &str, at: &str, limits: Limits) -> Result<Self> {
+        let entries = Vec::new();
+        let mut session = Session {
+            id: id.to_string(),
+            cwd: cwd.to_string(),
+            limits,
+            entries,
+            state: State::default(),
+        };
+        session.append(
+            Event::SessionCreated {
+                format_version: FORMAT_VERSION,
+                id: id.to_string(),
+                cwd: cwd.to_string(),
+            },
+            at.to_string(),
+        )?;
+        Ok(session)
+    }
+
+    /// Replay a stored journal. Refuses gaps, a bad header and an unknown version.
+    pub fn open(id: &str, entries: Vec<Entry>, limits: Limits) -> Result<Self> {
+        let first = entries
+            .first()
+            .ok_or_else(|| Error::EmptySession(id.to_string()))?;
+        let Event::SessionCreated {
+            format_version,
+            cwd,
+            ..
+        } = &first.event
+        else {
+            return Err(Error::Invalid {
+                seq: first.seq,
+                reason: "first event must create session",
+            });
+        };
+        if *format_version != FORMAT_VERSION {
+            return Err(Error::FormatVersion {
+                found: *format_version,
+                expected: FORMAT_VERSION,
+            });
+        }
+        let cwd = cwd.clone();
+        let mut session = Session {
+            id: id.to_string(),
+            cwd,
+            limits,
+            entries: Vec::with_capacity(entries.len()),
+            state: State::default(),
+        };
+        for entry in entries {
+            if entry.seq != session.entries.len() as Seq {
+                return Err(Error::Gap {
+                    session: id.to_string(),
+                    seq: entry.seq,
+                });
+            }
+            session.append(entry.event, entry.at)?;
+        }
+        Ok(session)
+    }
+
+    /// Validate an event and build its entry without touching the journal. The caller
+    /// persists it first and then calls [`Session::commit`], so a failed write cannot
+    /// leave the in-memory journal ahead of storage.
+    pub fn plan(&self, event: Event, at: String) -> Result<Entry> {
+        let seq = self.entries.len() as Seq;
+        let entry = Entry { seq, at, event };
+        let encoded = serde_json::to_vec(&entry)?;
+        if encoded.len() > self.limits.max_entry_bytes {
+            return Err(Error::Limit {
+                seq,
+                which: "entry bytes",
+            });
+        }
+        let mut probe = self.state.clone();
+        probe.apply(&entry, &self.limits)?;
+        Ok(entry)
+    }
+
+    /// Apply a previously planned entry. Must follow the matching `plan`.
+    pub fn commit(&mut self, entry: Entry) -> Result<Seq> {
+        let seq = entry.seq;
+        if seq != self.entries.len() as Seq {
+            return Err(Error::Gap {
+                session: self.id.clone(),
+                seq,
+            });
+        }
+        self.state.apply(&entry, &self.limits)?;
+        if seq == 0 {
+            if let Event::SessionCreated { id, cwd, .. } = &entry.event {
+                self.id = id.clone();
+                self.cwd = cwd.clone();
+            }
+        }
+        self.entries.push(entry);
+        Ok(seq)
+    }
+
+    /// Validate and append. A rejected append changes nothing.
+    pub fn append(&mut self, event: Event, at: String) -> Result<Seq> {
+        let entry = self.plan(event, at)?;
+        self.commit(entry)
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn cwd(&self) -> &str {
+        &self.cwd
+    }
+
+    pub fn limits(&self) -> &Limits {
+        &self.limits
+    }
+
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
+    pub fn state(&self) -> &State {
+        &self.state
+    }
+
+    pub fn last_seq(&self) -> Seq {
+        self.entries.len().saturating_sub(1) as Seq
+    }
+}
