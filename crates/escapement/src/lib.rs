@@ -6,6 +6,8 @@
 
 pub mod environment;
 pub mod error;
+#[cfg(feature = "http")]
+pub mod http;
 pub mod ingress;
 pub mod limits;
 pub mod mcp;

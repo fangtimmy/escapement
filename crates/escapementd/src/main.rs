@@ -9,12 +9,11 @@
 //! tool-output/<session>/   spilled full tool output (never a source of truth)
 //! ```
 
-mod http;
-
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use escapement::http::{self, Auth};
 use escapement::runtime::{Engine, HttpFactory, now, workspace_root};
 use escapement::{Limits, Store};
 
@@ -179,11 +178,7 @@ async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
         Limits::default(),
         &data_dir,
     ));
-    let ctx = http::Ctx {
-        engine,
-        token: Arc::new(token),
-    };
-    let app = http::router(ctx);
+    let app = http::router(engine, Auth::Bearer(token));
 
     // Spilled tool output is convenience, not truth: sweep it on start and then daily.
     spawn_sweeper(data_dir.clone(), spill_retention_days);

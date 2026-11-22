@@ -9,6 +9,13 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::Error;
+use crate::provider::ModelInfo;
+use crate::runtime::{
+    CreateAgent, Delivery, Engine, HttpFactory, PatchAgent, now, resolve_provider_model,
+};
+use crate::session::{CompiledRequest, Entry, Event, Seq, compile};
+use crate::store::Cursor;
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
@@ -16,27 +23,28 @@ use axum::response::sse::{Event as Sse, KeepAlive, Sse as SseResponse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use escapement::Error;
-use escapement::provider::ModelInfo;
-use escapement::runtime::{
-    CreateAgent, Delivery, Engine, HttpFactory, PatchAgent, now, resolve_provider_model,
-};
-use escapement::session::{CompiledRequest, compile};
-use escapement::store::Cursor;
 use futures_util::stream::{self, Stream};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 pub const API_VERSION: u32 = 1;
 
-/// Every request carries the bearer token; the token file is the only credential.
-#[derive(Clone)]
-pub struct Ctx {
-    pub engine: Arc<Engine<HttpFactory>>,
-    pub token: Arc<String>,
+type Ctx = Arc<Engine<HttpFactory>>;
+
+/// Authentication for the mounted API. The health route is always public within the mount.
+pub enum Auth {
+    /// Require the given Bearer token, as in the standalone daemon.
+    Bearer(String),
+    /// No internal auth. The host must protect the mounted routes before exposing them.
+    HostManaged,
 }
 
-pub fn router(ctx: Ctx) -> Router {
+/// Build a fully initialized router; nest it anywhere in an Axum 0.8 application.
+/// The caller owns the engine and data directory, listener, and shutdown.
+pub fn router<S>(engine: Arc<Engine<HttpFactory>>, auth_mode: Auth) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
     let api = Router::new()
         .route(
             "/provider-models",
@@ -58,16 +66,22 @@ pub fn router(ctx: Ctx) -> Router {
         .route("/sessions/{id}/rewind", post(rewind_session))
         .route("/sessions/{id}/usage", get(get_usage))
         .route("/sessions/{id}/stream", get(stream))
-        .route_layer(middleware::from_fn_with_state(ctx.clone(), auth))
         // axum's default body limit is 2 MB, which would reject the images the spec allows
         // (4 MiB each) before the core ever sees them. The core still enforces its own
         // limits; this one only has to be at least as large as `Limits::max_request_bytes`.
         .layer(DefaultBodyLimit::max(32 * 1024 * 1024));
 
+    let api = match auth_mode {
+        Auth::Bearer(token) => api.route_layer(middleware::from_fn_with_state(
+            Arc::<str>::from(token),
+            auth,
+        )),
+        Auth::HostManaged => api,
+    };
     Router::new()
         .route("/health", get(health))
         .merge(api)
-        .with_state(ctx)
+        .with_state(engine)
 }
 
 // ------------------------------------------------------------------ plumbing
@@ -105,14 +119,13 @@ impl IntoResponse for Api {
 
 type ApiResult<T> = std::result::Result<T, Api>;
 
-async fn auth(State(ctx): State<Ctx>, request: Request, next: Next) -> Response {
+async fn auth(State(token): State<Arc<str>>, request: Request, next: Next) -> Response {
     let presented = request
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .unwrap_or("");
-    if !constant_time_eq(presented, &ctx.token) {
+        .and_then(|value| value.strip_prefix("Bearer "));
+    if !presented.is_some_and(|value| !value.is_empty() && constant_time_eq(value, &token)) {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": { "code": "unauthorized", "message": "bad token" } })),
@@ -159,8 +172,8 @@ async fn health() -> Json<Value> {
     Json(json!({
         "ok": true,
         "api_version": API_VERSION,
-        "format_version": escapement::session::FORMAT_VERSION,
-        "compile_version": escapement::session::COMPILE_VERSION,
+        "format_version": crate::session::FORMAT_VERSION,
+        "compile_version": crate::session::COMPILE_VERSION,
         "time": now(),
     }))
 }
@@ -180,22 +193,13 @@ async fn create_provider_model(
     State(ctx): State<Ctx>,
     Json(body): Json<NewProviderModel>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    let id = resolve_provider_model(
-        ctx.engine.store(),
-        &body.base_url,
-        &body.api_key,
-        &body.model,
-    )
-    .await?;
-    let row = ctx
-        .engine
-        .store()
-        .get_provider_model(id)?
-        .ok_or(Error::NotFound)?;
+    let id =
+        resolve_provider_model(ctx.store(), &body.base_url, &body.api_key, &body.model).await?;
+    let row = ctx.store().get_provider_model(id)?.ok_or(Error::NotFound)?;
     Ok((StatusCode::CREATED, Json(provider_json(&row))))
 }
 
-fn provider_json(row: &escapement::store::ProviderModelRow) -> Value {
+fn provider_json(row: &crate::store::ProviderModelRow) -> Value {
     json!({
         "id": row.id,
         "base_url": row.base_url,
@@ -220,7 +224,6 @@ async fn list_provider_models(
     Query(query): Query<AfterQuery>,
 ) -> ApiResult<Json<Value>> {
     let rows = ctx
-        .engine
         .store()
         .list_provider_models(query.after, query.limit.unwrap_or(50))?;
     let next = rows.last().map(|row| row.id);
@@ -231,11 +234,7 @@ async fn list_provider_models(
 }
 
 async fn get_provider_model(State(ctx): State<Ctx>, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
-    let row = ctx
-        .engine
-        .store()
-        .get_provider_model(id)?
-        .ok_or(Error::NotFound)?;
+    let row = ctx.store().get_provider_model(id)?.ok_or(Error::NotFound)?;
     Ok(Json(provider_json(&row)))
 }
 
@@ -245,7 +244,7 @@ async fn create_agent(
     State(ctx): State<Ctx>,
     Json(body): Json<CreateAgent>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    let agent = ctx.engine.create_agent(body).await?;
+    let agent = ctx.create_agent(body).await?;
     let view = agent_json(&ctx, &agent, true)?;
     Ok((StatusCode::CREATED, Json(view)))
 }
@@ -267,9 +266,7 @@ async fn list_agents(
         limit: query.limit,
     };
     let cursor = page.cursor()?;
-    let (agents, next) =
-        ctx.engine
-            .agents(cursor.as_ref(), page.limit(), query.status.as_deref())?;
+    let (agents, next) = ctx.agents(cursor.as_ref(), page.limit(), query.status.as_deref())?;
     let preview = query.include.as_deref() == Some("preview");
     let items = agents
         .iter()
@@ -284,12 +281,12 @@ async fn list_agents(
 /// The read view of an agent: `status` and `usage` are projections, `session.last_seq`
 /// is the resume point a business layer polls from.
 async fn get_agent(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
-    let agent = ctx.engine.agent(&id)?;
+    let agent = ctx.agent(&id)?;
     Ok(Json(agent_json(&ctx, &agent, true)?))
 }
 
-fn agent_json(ctx: &Ctx, agent: &escapement::store::AgentRow, preview: bool) -> ApiResult<Value> {
-    let last_seq = ctx.engine.store().last_seq(&agent.session_id)?;
+fn agent_json(ctx: &Ctx, agent: &crate::store::AgentRow, preview: bool) -> ApiResult<Value> {
+    let last_seq = ctx.store().last_seq(&agent.session_id)?;
     let mut value = json!({
         "id": agent.id,
         "name": agent.name,
@@ -317,7 +314,7 @@ async fn patch_agent(
     Path(id): Path<String>,
     Json(body): Json<PatchAgent>,
 ) -> ApiResult<Json<Value>> {
-    let agent = ctx.engine.patch_agent(&id, body).await?;
+    let agent = ctx.patch_agent(&id, body).await?;
     Ok(Json(agent_json(&ctx, &agent, true)?))
 }
 
@@ -326,27 +323,26 @@ async fn delete_agent(
     Path(id): Path<String>,
     Query(query): Query<PurgeQuery>,
 ) -> ApiResult<StatusCode> {
-    let agent = ctx.engine.store().get_agent(&id)?;
+    let agent = ctx.store().get_agent(&id)?;
     // Stop it first: a run that keeps appending after the row is gone leaves entries nothing
     // can reach, and a purge would make its next append fail with a gap.
-    if ctx.engine.is_running(&id) {
-        ctx.engine.cancel(&id);
+    if ctx.is_running(&id) {
+        ctx.cancel(&id);
         let mut waited = 0;
-        while ctx.engine.is_running(&id) && waited < 50 {
+        while ctx.is_running(&id) && waited < 50 {
             tokio::time::sleep(Duration::from_millis(100)).await;
             waited += 1;
         }
-        if ctx.engine.is_running(&id) {
+        if ctx.is_running(&id) {
             return Err(Api(Error::Conflict(
                 "agent is still running; cancel and retry".into(),
             )));
         }
     }
     let agent = agent.ok_or(Error::NotFound)?;
-    ctx.engine
-        .delete_agent_with_purge(&id, query.purge_session)?;
+    ctx.delete_agent_with_purge(&id, query.purge_session)?;
     // Best effort: a container that cannot be removed must not resurrect a deleted agent.
-    if let Err(error) = ctx.engine.settle(&agent).await {
+    if let Err(error) = ctx.settle(&agent).await {
         eprintln!("settle {id}: {error}");
     }
     Ok(StatusCode::NO_CONTENT)
@@ -365,7 +361,7 @@ async fn deliver(
     Path(id): Path<String>,
     Json(body): Json<Delivery>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    let ack = ctx.engine.deliver(&id, body)?;
+    let ack = ctx.deliver(&id, body)?;
     Ok((
         StatusCode::ACCEPTED,
         Json(json!({
@@ -377,13 +373,13 @@ async fn deliver(
 }
 
 async fn start(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult<StatusCode> {
-    ctx.engine.start(&id)?;
+    ctx.start(&id)?;
     Ok(StatusCode::ACCEPTED)
 }
 
 async fn cancel(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult<StatusCode> {
-    ctx.engine.agent(&id)?;
-    ctx.engine.cancel(&id);
+    ctx.agent(&id)?;
+    ctx.cancel(&id);
     Ok(StatusCode::ACCEPTED)
 }
 
@@ -392,21 +388,20 @@ async fn cancel(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult<Sta
 async fn get_session(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
     // Deliberately not resolved through the agent: a deleted agent's journal stays readable
     // (spec §9), and the session row is the durable link.
-    let agent_id = ctx.engine.session_of(&id)?.ok_or(Error::NotFound)?;
+    let agent_id = ctx.session_of(&id)?.ok_or(Error::NotFound)?;
     let status = ctx
-        .engine
         .store()
         .get_agent(&agent_id)?
         .map(|agent| agent.status)
         .unwrap_or_else(|| "deleted".into());
-    let head = ctx.engine.store().last_seq(&id)?;
+    let head = ctx.store().last_seq(&id)?;
     Ok(Json(json!({
         "id": id,
         "agent_id": agent_id,
         "status": status,
         "first_seq": 0,
         "last_seq": head,
-        "format_version": escapement::session::FORMAT_VERSION,
+        "format_version": crate::session::FORMAT_VERSION,
     })))
 }
 
@@ -422,40 +417,31 @@ async fn list_events(
     State(ctx): State<Ctx>,
     Path(id): Path<String>,
     Query(query): Query<EventQuery>,
-) -> ApiResult<Json<Value>> {
-    ctx.engine.session_of(&id)?.ok_or(Error::NotFound)?;
-    let entries = ctx.engine.entries(
+) -> ApiResult<Json<EventPage>> {
+    ctx.session_of(&id)?.ok_or(Error::NotFound)?;
+    let entries = ctx.entries(
         &id,
         query.from_seq,
         query.until_seq,
         query.limit.unwrap_or(200),
     )?;
-    let items = entries
-        .iter()
-        .map(|entry| {
-            json!({
-                "seq": entry.seq,
-                "at": entry.at,
-                "kind": entry.event.kind(),
-                "event": entry.event,
-            })
-        })
-        .collect::<Vec<_>>();
     let next_seq = entries.last().map(|entry| entry.seq + 1);
-    Ok(Json(json!({ "items": items, "next_seq": next_seq })))
+    Ok(Json(EventPage {
+        items: entries.into_iter().map(EventEntry::from).collect(),
+        next_seq,
+    }))
 }
 
 async fn list_messages(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
     // Session-first: history stays readable after the agent is deleted, and the projection uses
     // the engine's limits rather than a second copy of the defaults.
-    ctx.engine.session_of(&id)?.ok_or(Error::NotFound)?;
-    let journal = ctx.engine.session(&id)?;
+    ctx.session_of(&id)?.ok_or(Error::NotFound)?;
+    let journal = ctx.session(&id)?;
     let provider_model = journal
         .request_config()
         .provider_model
         .ok_or(Error::NotFound)?;
     let row = ctx
-        .engine
         .store()
         .get_provider_model(provider_model)?
         .ok_or(Error::NotFound)?;
@@ -491,7 +477,7 @@ async fn list_checkpoints(
     State(ctx): State<Ctx>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    let points = ctx.engine.checkpoints(&id)?;
+    let points = ctx.checkpoints(&id)?;
     Ok(Json(json!({ "items": points })))
 }
 
@@ -502,13 +488,13 @@ async fn rewind_session(
     Path(id): Path<String>,
     Json(body): Json<RewindBody>,
 ) -> ApiResult<Json<Value>> {
-    let ack = ctx.engine.rewind(&id, body.to_seq)?;
+    let ack = ctx.rewind(&id, body.to_seq)?;
     Ok(Json(serde_json::to_value(ack)?))
 }
 
 async fn get_usage(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
-    let agent_id = ctx.engine.session_of(&id)?.ok_or(Error::NotFound)?;
-    let agent = ctx.engine.agent(&agent_id)?;
+    let agent_id = ctx.session_of(&id)?.ok_or(Error::NotFound)?;
+    let agent = ctx.agent(&agent_id)?;
     Ok(Json(serde_json::to_value(agent.usage)?))
 }
 
@@ -522,7 +508,7 @@ async fn stream(
     Query(query): Query<EventQuery>,
     headers: HeaderMap,
 ) -> ApiResult<SseResponse<impl Stream<Item = std::result::Result<Sse, Infallible>>>> {
-    ctx.engine.session_of(&id)?.ok_or(Error::NotFound)?;
+    ctx.session_of(&id)?.ok_or(Error::NotFound)?;
     let resume = headers
         .get("last-event-id")
         .and_then(|value| value.to_str().ok())
@@ -533,11 +519,11 @@ async fn stream(
         engine: Arc<Engine<HttpFactory>>,
         session: String,
         cursor: u64,
-        buffer: std::collections::VecDeque<escapement::session::Entry>,
+        buffer: std::collections::VecDeque<Entry>,
     }
 
     let tail = Tail {
-        engine: ctx.engine.clone(),
+        engine: ctx.clone(),
         session: id,
         cursor,
         buffer: Default::default(),
@@ -545,10 +531,11 @@ async fn stream(
     let frames = stream::unfold(tail, |mut tail| async move {
         loop {
             if let Some(entry) = tail.buffer.pop_front() {
+                let entry = EventEntry::from(entry);
                 let frame = Sse::default()
                     .id(entry.seq.to_string())
-                    .event(entry.event.kind())
-                    .json_data(entry_json(&entry))
+                    .event(entry.kind)
+                    .json_data(entry)
                     .ok()?;
                 return Some((Ok(frame), tail));
             }
@@ -569,11 +556,30 @@ async fn stream(
     Ok(SseResponse::new(frames).keep_alive(KeepAlive::default()))
 }
 
-fn entry_json(entry: &escapement::session::Entry) -> Value {
-    json!({
-        "seq": entry.seq,
-        "at": entry.at,
-        "kind": entry.event.kind(),
-        "event": entry.event,
-    })
+/// The journal entry as sent on both the range-read API and the SSE stream.
+#[derive(Debug, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct EventEntry {
+    pub seq: Seq,
+    pub at: String,
+    /// Stable dotted label for filtering and SSE event names. Use event.type for narrowing.
+    pub kind: &'static str,
+    pub event: Event,
+}
+
+impl From<Entry> for EventEntry {
+    fn from(entry: Entry) -> Self {
+        Self {
+            seq: entry.seq,
+            at: entry.at,
+            kind: entry.event.kind(),
+            event: entry.event,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct EventPage {
+    items: Vec<EventEntry>,
+    next_seq: Option<Seq>,
 }
