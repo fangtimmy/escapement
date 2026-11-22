@@ -10,9 +10,11 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "smoke": "bun run scripts/smoke.ts"
+    "smoke": "bun run scripts/smoke.ts",
+    "generate:events": "bun run scripts/generate-events.mjs"
   },
   "devDependencies": {
+    "json-schema-to-typescript": "16.0.0",
     "typescript": "^5.9.0"
   }
 }

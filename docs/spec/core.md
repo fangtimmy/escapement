@@ -490,7 +490,7 @@ trait Environment {
 ### 9.1 通用约定
 
 - 全部 `application/json`；请求/响应字段一律 `snake_case`。
-- 鉴权：`Authorization: Bearer <token>`；token 来自数据目录 `token` 文件。
+- 独立 daemon 使用 `Authorization: Bearer <token>`（`/health` 除外），token 来自数据目录 `token` 文件。嵌入式宿主可用 `escapement::http::router` 挂载同一路由，并明确选择 Bearer 或宿主鉴权。
 - 错误：HTTP 状态 + `{"error":{"code","message","details"}}`。`code` 固定集合：`not_found, invalid_argument, conflict, limit_exceeded, upstream_error, internal`。`details` 可选。
 - 分页：所有列表用 **keyset 游标**，不用 offset。响应 `{items, next_cursor}`；`next_cursor: null` 到底。
 - 流：`text/event-stream`，每帧 `id: <seq>`、`event: <类型>`、`data: <JSON>`；客户端用 `Last-Event-ID` 续流；服务端每 15s 发注释心跳。
@@ -527,12 +527,14 @@ trait Environment {
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | `GET` | `/sessions/{id}` | `{id, agent_id, format_version, first_seq, last_seq, status}` |
-| `GET` | `/sessions/{id}/events` | `?from_seq=&until_seq=&limit=` → `{items: [Entry], next_seq}` |
-| `GET` | `/sessions/{id}/stream` | SSE；`?from_seq=` 或 `Last-Event-ID` 续流 |
+| `GET` | `/sessions/{id}/events` | `?from_seq=&until_seq=&limit=` → `{items: [EventEntry], next_seq}` |
+| `GET` | `/sessions/{id}/stream` | SSE；每帧 data 为 `EventEntry`；`?from_seq=` 或 `Last-Event-ID` 续流 |
 | `GET` | `/sessions/{id}/checkpoints` | `{items: [{seq, at, kind}]}`；`kind` 为 `empty`（配置齐全、尚无消息）或 `turn`（某个 run 结束处）。现场从 journal 推导，不落库 |
 | `POST` | `/sessions/{id}/rewind` | `{to_seq}` → `{session_id, last_seq, removed}`；把 journal 截断到 `to_seq`，删除其后的所有条目（见 §9.5） |
 | `GET` | `/sessions/{id}/messages` | 投影后的消息视图（只读便利接口，等价于 compile 的消息数组） |
 | `GET` | `/sessions/{id}/usage` | 累计用量与成本 |
+
+`EventEntry` 为 `{seq, at, kind, event}`：`kind` 是事件的点分标签（也是 SSE 的 `event:`），`event.type` 是事件负载的判别字段。JSON Schema 和 TypeScript 类型从序列化的 Rust 类型生成；journal 本身不增加 `kind` 字段。
 
 **供应商与模型**
 

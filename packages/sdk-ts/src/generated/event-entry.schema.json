@@ -1,0 +1,1064 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "EventEntry",
+  "description": "The journal entry as sent on both the range-read API and the SSE stream.",
+  "type": "object",
+  "properties": {
+    "at": {
+      "type": "string"
+    },
+    "event": {
+      "$ref": "#/definitions/Event"
+    },
+    "kind": {
+      "description": "Stable dotted label for filtering and SSE event names. Use event.type for narrowing.",
+      "type": "string"
+    },
+    "seq": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    }
+  },
+  "required": [
+    "seq",
+    "at",
+    "kind",
+    "event"
+  ],
+  "definitions": {
+    "Call": {
+      "description": "One tool call requested by the model.",
+      "type": "object",
+      "properties": {
+        "arguments": true,
+        "name": {
+          "type": "string"
+        },
+        "wire_id": {
+          "description": "Provider-assigned id echoed back on the tool result.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "arguments",
+        "wire_id"
+      ]
+    },
+    "CallRef": {
+      "description": "A reference to one call inside an assistant turn. This is the identity of a tool\ncall everywhere else in the journal, so a rejected call needs no synthetic id.",
+      "type": "object",
+      "properties": {
+        "assistant": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "index": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "assistant",
+        "index"
+      ]
+    },
+    "Capabilities": {
+      "type": "object",
+      "properties": {
+        "images": {
+          "type": "boolean"
+        },
+        "reasoning": {
+          "type": "boolean"
+        },
+        "tools": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "tools",
+        "images",
+        "reasoning"
+      ]
+    },
+    "ConfigRefs": {
+      "type": "object",
+      "properties": {
+        "compaction_prompt": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "instructions": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "provider_model": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "reasoning": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "tools": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "provider_model",
+        "reasoning",
+        "instructions",
+        "tools"
+      ]
+    },
+    "Content": {
+      "description": "A piece of model-visible content.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "text"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "text"
+          ]
+        },
+        {
+          "description": "Inline image, already normalized at ingress (see docs/spec/core.md §4.5).",
+          "type": "object",
+          "properties": {
+            "data": {
+              "description": "Base64, no data URL prefix.",
+              "type": "string"
+            },
+            "detail": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/ImageDetail"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "mime_type": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "image"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "mime_type",
+            "data"
+          ]
+        }
+      ]
+    },
+    "DeliveryRef": {
+      "description": "Provenance of an injected `user.message`.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "inject": {
+          "$ref": "#/definitions/Inject"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "inject"
+      ]
+    },
+    "Effect": {
+      "description": "Side-effect classification. `Unknown` is never retried automatically.",
+      "type": "string",
+      "enum": [
+        "none",
+        "applied",
+        "unknown"
+      ]
+    },
+    "Event": {
+      "description": "Journal events. `deny_unknown_fields` keeps a newer writer from silently feeding\nan older reader a meaning it does not understand.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "cwd": {
+              "type": "string"
+            },
+            "format_version": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "id": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "session_created"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "format_version",
+            "id",
+            "cwd"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "provider_model": {
+              "description": "Row id in `provider_models`. Never a credential.",
+              "type": "integer",
+              "format": "int64"
+            },
+            "type": {
+              "type": "string",
+              "const": "provider_model_changed"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "provider_model"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "effort": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "type": "string",
+              "const": "reasoning_changed"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "effort"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "instructions_changed"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "text"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "mcp_servers": {
+              "type": "object",
+              "additionalProperties": {
+                "$ref": "#/definitions/McpServer"
+              }
+            },
+            "tools": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/ToolDecl"
+              }
+            },
+            "type": {
+              "type": "string",
+              "const": "tools_changed"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "tools"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "text": {
+              "description": "An explicit null resets the default; it does not fall back to an older change.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "type": "string",
+              "const": "compaction_prompt_changed"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "text"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "content": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/Content"
+              }
+            },
+            "delivery": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/DeliveryRef"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "source": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "type": "string",
+              "const": "user_message"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "content"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "delivery_id": {
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "delivery_rejected"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "delivery_id",
+            "reason"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "compact": {
+              "type": "boolean"
+            },
+            "type": {
+              "type": "string",
+              "const": "run_start"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "compact"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "elapsed_ms": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "run": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "status": {
+              "$ref": "#/definitions/Outcome"
+            },
+            "type": {
+              "type": "string",
+              "const": "run_end"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "run",
+            "status"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "config": {
+              "$ref": "#/definitions/ConfigRefs"
+            },
+            "context": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "purpose": {
+              "$ref": "#/definitions/Purpose"
+            },
+            "request": {
+              "$ref": "#/definitions/RequestSnapshot"
+            },
+            "run": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "assistant_start"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "run",
+            "purpose",
+            "context",
+            "config",
+            "request"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "assistant": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "assistant_delta"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "assistant",
+            "text"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "assistant": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "calls": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/Call"
+              }
+            },
+            "elapsed_ms": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "finish": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/Finish"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "response": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/ResponseMeta"
+                }
+              ]
+            },
+            "status": {
+              "$ref": "#/definitions/Outcome"
+            },
+            "type": {
+              "type": "string",
+              "const": "assistant_end"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "assistant",
+            "status",
+            "calls",
+            "response"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "assistant": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "source": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "type": "string",
+              "const": "thinking_start"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "assistant"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "text": {
+              "type": "string"
+            },
+            "thinking": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "thinking_delta"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "thinking",
+            "text"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "elapsed_ms": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "status": {
+              "$ref": "#/definitions/Outcome"
+            },
+            "thinking": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "thinking_end"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "thinking",
+            "status"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "assistant": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "codec": {
+              "type": "string"
+            },
+            "raw": {},
+            "report": {
+              "$ref": "#/definitions/UsageReport"
+            },
+            "type": {
+              "type": "string",
+              "const": "usage_report"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "assistant",
+            "codec",
+            "report",
+            "raw"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "call": {
+              "$ref": "#/definitions/CallRef"
+            },
+            "idempotency_key": {
+              "description": "Persisted before sending an external call; not reused after rewind.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "type": "string",
+              "const": "tool_start"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "call"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "call": {
+              "$ref": "#/definitions/CallRef"
+            },
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "tool_output"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "call",
+            "text"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "call": {
+              "$ref": "#/definitions/CallRef"
+            },
+            "content": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/Content"
+              }
+            },
+            "effect": {
+              "$ref": "#/definitions/Effect"
+            },
+            "elapsed_ms": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "status": {
+              "$ref": "#/definitions/ToolOutcome"
+            },
+            "type": {
+              "type": "string",
+              "const": "tool_end"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "call",
+            "status",
+            "effect",
+            "content"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "context": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "keep_from": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "compaction_start"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "context"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "compaction": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "elapsed_ms": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "status": {
+              "$ref": "#/definitions/Outcome"
+            },
+            "summary": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "type": "string",
+              "const": "compaction_end"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "compaction",
+            "status"
+          ]
+        }
+      ]
+    },
+    "Finish": {
+      "type": "string",
+      "enum": [
+        "stop",
+        "tool_calls",
+        "length",
+        "error"
+      ]
+    },
+    "ImageDetail": {
+      "type": "string",
+      "enum": [
+        "low",
+        "high",
+        "auto"
+      ]
+    },
+    "Inject": {
+      "description": "Where a delivery enters the loop.",
+      "oneOf": [
+        {
+          "description": "After the run ends: the message opens a new run.",
+          "type": "string",
+          "const": "turn"
+        },
+        {
+          "description": "After the current turn's tool batch settles, before the next request.",
+          "type": "string",
+          "const": "step"
+        },
+        {
+          "description": "Interrupt the current stream or an interruptible tool, then inject.",
+          "type": "string",
+          "const": "preempt"
+        },
+        {
+          "description": "No message: the next run boundary is spent on a compaction instead of a turn.\nCarries no content, because a summary is written by the model, not the caller.",
+          "type": "string",
+          "const": "compact"
+        }
+      ]
+    },
+    "McpBinding": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "Original name passed to MCP tools/call, independent of the model-facing alias.",
+          "type": "string"
+        },
+        "server": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "server",
+        "name"
+      ]
+    },
+    "McpServer": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "bearer_token_env": {
+              "description": "Name of an operator-provisioned environment variable, never a token value.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "transport": {
+              "type": "string",
+              "const": "streamable_http"
+            },
+            "url": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "transport",
+            "url"
+          ]
+        }
+      ]
+    },
+    "Outcome": {
+      "type": "string",
+      "enum": [
+        "completed",
+        "interrupted",
+        "failed",
+        "cancelled"
+      ]
+    },
+    "Purpose": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "reply"
+          ]
+        },
+        {
+          "description": "Summarizing context inside a compaction run.",
+          "type": "string",
+          "const": "compaction"
+        }
+      ]
+    },
+    "RequestSnapshot": {
+      "description": "How the request behind one assistant turn was built.",
+      "type": "object",
+      "properties": {
+        "capabilities": {
+          "$ref": "#/definitions/Capabilities"
+        },
+        "compile_version": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "context_window": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "max_output_tokens": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "provider_model": {
+          "description": "Row id in `provider_models` (immutable snapshot of base_url/key/metadata).",
+          "type": "integer",
+          "format": "int64"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "compile_version",
+        "provider_model",
+        "max_output_tokens",
+        "context_window",
+        "capabilities"
+      ]
+    },
+    "ResponseMeta": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "description": "Provider response id, when it gives one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "model"
+      ]
+    },
+    "ToolDecl": {
+      "description": "A tool the model may call. `parameters` must stay inside the supported JSON Schema\nsubset, otherwise the declaration is refused.",
+      "type": "object",
+      "properties": {
+        "description": {
+          "type": "string"
+        },
+        "mcp": {
+          "description": "Routing is a journal fact, not part of the model-facing declaration.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/McpBinding"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "parameters": true
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "description",
+        "parameters"
+      ]
+    },
+    "ToolOutcome": {
+      "type": "string",
+      "enum": [
+        "completed",
+        "rejected",
+        "interrupted",
+        "failed"
+      ]
+    },
+    "UsageReport": {
+      "type": "object",
+      "properties": {
+        "cache_read_tokens": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "cache_write_tokens": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "input_tokens": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "output_tokens": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "input_tokens",
+        "output_tokens",
+        "cache_read_tokens",
+        "cache_write_tokens"
+      ]
+    }
+  }
+}

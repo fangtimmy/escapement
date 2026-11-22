@@ -6,6 +6,11 @@
  * journal, or decides when to run.
  */
 
+import type { EventEntry } from "./generated/events.ts";
+
+export type { Event, EventEntry } from "./generated/events.ts";
+export type Entry = EventEntry;
+
 export type ApiError = {
   code: string;
   message: string;
@@ -54,13 +59,6 @@ export type Agent = {
     cost: string;
   };
   preview?: { seq: number; role: string; text: string };
-};
-
-export type Entry = {
-  seq: number;
-  at: string;
-  kind: string;
-  event: Record<string, unknown>;
 };
 
 export type ProviderModel = {

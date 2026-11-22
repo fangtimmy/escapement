@@ -25,8 +25,8 @@ Everything else follows from that:
 ## Shape
 
 ```text
-crates/escapement    library: session, journal, compile, store, tools, environment, engine
-crates/escapementd   daemon: HTTP + SSE over the engine
+crates/escapement    library: journal, compile, engine, and optional HTTP + SSE
+crates/escapementd   standalone startup for the same HTTP + SSE router
 crates/stress        load and stability harness (in-process; drives a real gateway)
 docs/spec/core.md    the contract (boundaries, events, invariants, endpoints)
 docs/decisions.md    every choice the spec left open, and what it costs
@@ -100,6 +100,24 @@ the same run. `cancel` stops the run and leaves queued work for the next wake.
 After daemon restart, `start` or a new run-opening delivery recovers the journal
 before processing the backlog; tool calls are never replayed.
 
+## Embed the HTTP API
+
+Enable the `http` feature on the `escapement` dependency and use Axum 0.8.
+Pass an initialized `Arc<Engine<HttpFactory>>` to the same router `escapementd` uses:
+
+```rust
+use escapement::http::{Auth, router};
+
+let app = host_router.nest("/escapement", router(engine, Auth::Bearer(token)));
+```
+
+Routes are relative to the mount point (for example `/escapement/health`). The router
+opens no listener and does not manage the database directory or shutdown. The host
+must ensure exclusive ownership of the data directory before clearing stale running
+statuses after a restart, as `escapementd` does. Use `Auth::HostManaged` only when the
+host protects the mounted API itself; `Auth::Bearer` leaves only health public within
+the mount.
+
 ## TypeScript client
 
 `packages/sdk-ts` is a dependency-free client: agents, delivery, journal reads, and an SSE
@@ -122,12 +140,21 @@ const { value } = await client.waitFor(agent.session.id, agent.session.last_seq 
 );
 
 for await (const entry of client.stream(agent.session.id, { fromSeq: 0 })) {
-  console.log(entry.seq, entry.kind);
+  if (entry.event.type === "tool_end") {
+    console.log(entry.event.call, entry.event.status);
+  }
 }
 ```
 
 `bun run typecheck` checks it; `bun run smoke` exercises it against a running daemon
 (`ESCAPEMENT_TOKEN`, optional `ESCAPEMENT_SMOKE_DELIVER=1` to deliver a real turn).
+
+The SDK exports `EventEntry` (also named `Entry`) and `Event` from the generated
+contract for both `/events` and SSE frames. Narrow on `entry.event.type`; `entry.kind`
+remains the dotted label used to filter events. After changing Rust event types, run
+`bun install --frozen-lockfile` and `bun run generate:events` in `packages/sdk-ts`.
+Commit both the generated JSON Schema and TypeScript. CI runs
+`bun run generate:events --check` to detect drift.
 
 ### Session tools and prompts
 

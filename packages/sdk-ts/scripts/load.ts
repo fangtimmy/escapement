@@ -187,9 +187,9 @@ const started = await Promise.all(stops);
 const polling = started.map(async (agent) => {
   const from = agent.session.last_seq;
   const { value } = await client.waitFor(agent.session.id, from, (entry) =>
-    entry.kind === "run.end" ? entry : undefined,
+    entry.event.type === "run_end" ? entry.event : undefined,
   );
-  const outcome = (value.event as { status?: string }).status;
+  const outcome = value.status;
   if (outcome !== "completed") failures.push(`run on ${agent.id} ended ${outcome}`);
 });
 await Promise.all(polling);
