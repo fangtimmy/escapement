@@ -212,6 +212,38 @@
 
 ---
 
+### 4.11 取消以 `cancelled` 结束，并且不再继续循环 `[语义]`
+
+- **选择**：`cancel` 让当前 turn 记 `interrupted`、当前 run 记 `cancelled`，然后 `run()` 直接返回
+  `Err(Cancelled)`，不把队列里剩下的投递再跑一遍。
+- **为什么**：规格 §9 写的就是 `run.end{status: cancelled}`，而实现曾经写 `interrupted`；更糟的是
+  取消后循环会接着开新 run，新 run 拿到同一个已取消的 token 立刻又取消——只要队列不空就能
+  无限快速循环（每圈写 4 条事件）。
+- **代价**：被取消时排队中的投递会留到下次 `deliver`/`start`，这是规格本来就写的语义。
+
+### 4.12 读路径不经过 agent 行 `[结构]`
+
+- **选择**：`Engine::session(session_id)` 直接从 `entries` 重放；`GET /sessions/{id}` 在 agent
+  已删除时返回 `status: "deleted"`。
+- **为什么**：规格说「session 默认保留可读」，但实现先 `engine.agent()` 再取 session，删除 agent
+  后历史全部 404；同时这少一次 join，读路径也不再依赖 agent 行存在。
+- **代价**：`/usage` 仍走 agent 表（删后 404）。
+
+### 4.13 数据目录单实例锁 `[运行]`
+
+- **选择**：启动时锁住 `$DATA_DIR/escapement.lock`（`File::try_lock`），拿不到就退出。
+- **为什么**：两个守护进程共用一个库时，`clear_running_status` 会抹掉对方的 running，双方还能
+  同时跑同一个 agent——journal 只会以 `Gap` 报错。锁文件不删：删了再加锁等于允许两个进程
+  同时认为自己独占。
+- **代价**：手工并发测试需要两个数据目录。
+
+### 4.14 请求体上限放到 32 MiB `[工程]`
+
+- **选择**：router 层 `DefaultBodyLimit::max(32 MiB)`。
+- **为什么**：axum 默认 2 MiB，而规格允许单图 4 MiB / 单 entry 24 MiB，默认值会在核心看到请求
+  之前就用裸 413 拒掉，与「限额由核心定义」相矛盾。
+- **代价**：网关层能收到的最大请求由核心 `Limits` 决定，两者必须同步。
+
 ## 5. 工程
 
 ### 5.1 不加 `-fuse-ld=lld` 的 rustflags `[工程]`
@@ -270,3 +302,10 @@
 
 - **现状**：所有读写串行。并发 24 时读 p50 12.8 ms，写路径是每 delta 一次事务。
 - **为什么不修**：Postgres 已列入延后项；单机业务层的量级用不上更复杂的方案。
+
+### 6.4 WAL + `synchronous = NORMAL` 不押注断电 `[运行]`
+
+- **现状**：进程崩溃不丢已提交事务，但内核崩溃/断电可能丢掉最后几个已提交的 seq。
+- **为什么不改成 FULL**：逐 delta 一次事务，FULL 会把每个 token 换成一次 fsync。
+- **代价**：极端情况下客户端见过的 seq 会消失（`Last-Event-ID` 游标会越过头部，不会重复）。若
+  要对外承诺「已确认即持久」，先把 delta 批量提交，再开 FULL。

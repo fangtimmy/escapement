@@ -130,7 +130,7 @@ for await (const entry of client.stream(agent.session.id, { fromSeq: 0 })) {
 Done: journal + invariants, compile, SQLite store, run loop, steering, cancellation,
 crash recovery, compaction, image normalization at ingress, the four tools
 (`read/write/edit/bash`, pi parameter names), the local and docker environments,
-HTTP + SSE, spill retention and `purge_session`, 66 tests (including docker ones that
+HTTP + SSE, spill retention and `purge_session`, 69 tests (including docker ones that
 skip when no image is available), and an end-to-end run against a real gateway.
 
 Under load ([`docs/stress.md`](docs/stress.md)): 24 concurrent agents, 240 turns, zero
@@ -139,6 +139,13 @@ one id collapse to one; and a 300k-context session that read a real 22 MB source
 it compacted at 299k and came back down to 34k. Four real bugs were found that way (a
 quadratic replay, a runner spin that starved the daemon, a non-atomic idempotency gate, and
 a compaction trigger that lagged a turn) — all fixed, with regression tests.
+
+Audited by four independent read-only reviewers (invariants, concurrency, simplicity,
+contract, security) at the end: that pass added the compaction-shape invariants (a summary
+must be produced by a real `compact` run, a floor may only land on a `user.message`), made
+`cancel` stick instead of re-running the queue, repaired the crash window between `inject`
+and `run.start`, kept history readable after `DELETE /agents/{id}`, added a single-instance
+lock on the data directory, and removed ~130 lines of unreachable API.
 
 Not done, on purpose: async tools, blobs, agent-to-agent messaging, remote environments,
 Postgres, prompt caching — see spec §13 for the trigger that would un-defer each one.

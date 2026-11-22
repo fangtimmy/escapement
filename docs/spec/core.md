@@ -240,6 +240,10 @@ enum Effect { None, Applied, Unknown }   // 副作用语义，见 §7.3
 
 **保留窗口**：`keep_recent_tokens` 默认 20000。最新一轮永远保留，再往旧逐轮扩展直到超预算。**切点必须落在 turn 边界**（某条 `user.message`），所以永远整轮保留——不做 pi 的「turn 内切分 + 前缀摘要」。
 
+**压缩自身的形状（代码强制，规格 §6.2）**：`context.compaction.start` 与 `...end` 之间必须恰好有一个
+`compact:true` 的 run，且该 run 以完成收尾——否则一条手写的摘要就能把历史从投影里永久抹掉；
+`keep_from` 必须落在一条 `user.message` 的 seq 上，否则 floor 落在半轮里，此后每个请求结构都不合法。
+
 **摘要**：一次独立 `Purpose::Compaction` 的 turn，结果写进 `context.compaction.end{summary}`。
 
 - 结构化段落，固定顺序：Goal / State / Decisions / Open items / Next step。要求引用路径、标识符、数字与错误原文，而不是转述。
@@ -472,7 +476,7 @@ trait Environment {
 | `GET` | `/agents` | 列表，游标；`?status=&include=preview&limit=&cursor=` |
 | `GET` | `/agents/{id}` | 单个 agent（含 status / session_id / last_seq / usage） |
 | `PATCH` | `/agents/{id}` | 改配置：`{instructions?, provider_model?, reasoning?, tools?}`。**仅在空闲时允许**，否则 `409 conflict`，先 `cancel` |
-| `DELETE` | `/agents/{id}` | 停止 agent 并 `settle` 环境；session 默认保留可读，`?purge_session=true` 才删（不可逆） |
+| `DELETE` | `/agents/{id}` | 先 `cancel` 并等 run 退出（2s 内未停则 `409 conflict`），再 `settle` 环境；session 默认保留可读（读路径不经过 agent 行），`?purge_session=true` 才删（不可逆） |
 | `POST` | `/agents/{id}/start` | 若 inbox 有 `Turn` 投递则开 run（幂等） |
 
 **输入**
