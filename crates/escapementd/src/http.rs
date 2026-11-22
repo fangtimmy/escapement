@@ -122,7 +122,10 @@ fn constant_time_eq(left: &str, right: &str) -> bool {
     if left.len() != right.len() {
         return false;
     }
-    left.iter().zip(right).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+    left.iter()
+        .zip(right)
+        .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+        == 0
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -171,8 +174,13 @@ async fn create_provider_model(
     State(ctx): State<Ctx>,
     Json(body): Json<NewProviderModel>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    let id = resolve_provider_model(&ctx.engine.store(), &body.base_url, &body.api_key, &body.model)
-        .await?;
+    let id = resolve_provider_model(
+        ctx.engine.store(),
+        &body.base_url,
+        &body.api_key,
+        &body.model,
+    )
+    .await?;
     let row = ctx
         .engine
         .store()
@@ -216,10 +224,7 @@ async fn list_provider_models(
     })))
 }
 
-async fn get_provider_model(
-    State(ctx): State<Ctx>,
-    Path(id): Path<i64>,
-) -> ApiResult<Json<Value>> {
+async fn get_provider_model(State(ctx): State<Ctx>, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
     let row = ctx
         .engine
         .store()
@@ -256,9 +261,9 @@ async fn list_agents(
         limit: query.limit,
     };
     let cursor = page.cursor()?;
-    let (agents, next) = ctx
-        .engine
-        .agents(cursor.as_ref(), page.limit(), query.status.as_deref())?;
+    let (agents, next) =
+        ctx.engine
+            .agents(cursor.as_ref(), page.limit(), query.status.as_deref())?;
     let preview = query.include.as_deref() == Some("preview");
     let items = agents
         .iter()
@@ -310,9 +315,28 @@ async fn patch_agent(
     Ok(Json(agent_json(&ctx, &agent, true)?))
 }
 
-async fn delete_agent(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult<StatusCode> {
+async fn delete_agent(
+    State(ctx): State<Ctx>,
+    Path(id): Path<String>,
+    Query(query): Query<PurgeQuery>,
+) -> ApiResult<StatusCode> {
+    let agent = ctx.engine.agent(&id)?;
+    // Purge before the agent row goes away: the queue is keyed by agent id.
+    if query.purge_session {
+        escapement::retention::purge_session(ctx.engine.store(), &id, &agent.session_id)?;
+    }
     ctx.engine.delete_agent(&id)?;
+    // Best effort: a container that cannot be removed must not resurrect a deleted agent.
+    if let Err(error) = ctx.engine.settle(&agent).await {
+        eprintln!("settle {id}: {error}");
+    }
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PurgeQuery {
+    #[serde(default)]
+    purge_session: bool,
 }
 
 // ----------------------------------------------------------------- delivery
@@ -422,10 +446,7 @@ async fn list_events(
     Ok(Json(json!({ "items": items, "next_seq": next_seq })))
 }
 
-async fn list_messages(
-    State(ctx): State<Ctx>,
-    Path(id): Path<String>,
-) -> ApiResult<Json<Value>> {
+async fn list_messages(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
     let agent_id = ctx.engine.session_of(&id)?.ok_or(Error::NotFound)?;
     let journal = ctx.engine.load(&agent_id)?;
     let provider_model = journal.state().provider_model_id().ok_or(Error::NotFound)?;
@@ -503,7 +524,10 @@ async fn stream(
             }
             match tail.engine.entries(&tail.session, tail.cursor, None, 64) {
                 Ok(entries) if !entries.is_empty() => {
-                    tail.cursor = entries.last().map(|entry| entry.seq + 1).unwrap_or(tail.cursor);
+                    tail.cursor = entries
+                        .last()
+                        .map(|entry| entry.seq + 1)
+                        .unwrap_or(tail.cursor);
                     tail.buffer = entries.into();
                 }
                 Ok(_) => tokio::time::sleep(Duration::from_millis(300)).await,

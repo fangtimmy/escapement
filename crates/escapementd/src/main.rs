@@ -32,6 +32,8 @@ struct Config {
     data_dir: PathBuf,
     listen: SocketAddr,
     token: String,
+    /// Days to keep spilled tool output. `0` keeps it forever.
+    spill_retention_days: u64,
 }
 
 impl Config {
@@ -58,10 +60,15 @@ impl Config {
         std::fs::create_dir_all(&data_dir)?;
         std::fs::create_dir_all(workspace_root(&data_dir))?;
         let token = load_or_create_token(&data_dir)?;
+        let spill_retention_days = std::env::var("ESCAPEMENT_SPILL_RETENTION_DAYS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(30);
         Ok(Config {
             data_dir,
             listen: listen.parse()?,
             token,
+            spill_retention_days,
         })
     }
 }
@@ -130,6 +137,7 @@ async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
         data_dir,
         listen,
         token,
+        spill_retention_days,
     } = config;
     let store = Store::open(data_dir.join("escapement.db"))?;
     let engine = Arc::new(Engine::new(
@@ -144,6 +152,9 @@ async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
     };
     let app = http::router(ctx);
 
+    // Spilled tool output is convenience, not truth: sweep it on start and then daily.
+    spawn_sweeper(data_dir.clone(), spill_retention_days);
+
     let listener = tokio::net::TcpListener::bind(listen).await?;
     println!("escapementd listening on http://{}", listener.local_addr()?);
     println!("data dir: {}", data_dir.display());
@@ -154,6 +165,25 @@ async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
         .with_graceful_shutdown(shutdown())
         .await?;
     Ok(())
+}
+
+/// Sweep spilled tool output now, then once a day.
+fn spawn_sweeper(data_dir: PathBuf, retention_days: u64) {
+    if retention_days == 0 {
+        return;
+    }
+    tokio::spawn(async move {
+        loop {
+            let (removed, errors) = escapement::retention::sweep_spills(&data_dir, retention_days);
+            if removed > 0 {
+                println!("swept {removed} spill file(s) older than {retention_days}d");
+            }
+            for error in errors {
+                eprintln!("spill sweep: {error}");
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(24 * 60 * 60)).await;
+        }
+    });
 }
 
 /// Ctrl-C stops accepting requests; in-flight runs are journalled as interrupted on the
