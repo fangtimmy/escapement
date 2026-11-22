@@ -9,20 +9,20 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event as Sse, KeepAlive, Sse as SseResponse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use escapement::Error;
 use escapement::provider::ModelInfo;
 use escapement::runtime::{
     CreateAgent, Delivery, Engine, HttpFactory, PatchAgent, now, resolve_provider_model,
 };
 use escapement::session::{CompiledRequest, Inject, compile};
 use escapement::store::Cursor;
-use escapement::{Error, Limits};
 use futures_util::stream::{self, Stream};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -56,7 +56,11 @@ pub fn router(ctx: Ctx) -> Router {
         .route("/sessions/{id}/messages", get(list_messages))
         .route("/sessions/{id}/usage", get(get_usage))
         .route("/sessions/{id}/stream", get(stream))
-        .route_layer(middleware::from_fn_with_state(ctx.clone(), auth));
+        .route_layer(middleware::from_fn_with_state(ctx.clone(), auth))
+        // axum's default body limit is 2 MB, which would reject the images the spec allows
+        // (4 MiB each) before the core ever sees them. The core still enforces its own
+        // limits; this one only has to be at least as large as `Limits::max_request_bytes`.
+        .layer(DefaultBodyLimit::max(32 * 1024 * 1024));
 
     Router::new()
         .route("/health", get(health))
@@ -320,7 +324,23 @@ async fn delete_agent(
     Path(id): Path<String>,
     Query(query): Query<PurgeQuery>,
 ) -> ApiResult<StatusCode> {
-    let agent = ctx.engine.agent(&id)?;
+    let agent = ctx.engine.store().get_agent(&id)?;
+    // Stop it first: a run that keeps appending after the row is gone leaves entries nothing
+    // can reach, and a purge would make its next append fail with a gap.
+    if ctx.engine.is_running(&id) {
+        ctx.engine.cancel(&id);
+        let mut waited = 0;
+        while ctx.engine.is_running(&id) && waited < 50 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            waited += 1;
+        }
+        if ctx.engine.is_running(&id) {
+            return Err(Api(Error::Conflict(
+                "agent is still running; cancel and retry".into(),
+            )));
+        }
+    }
+    let agent = agent.ok_or(Error::NotFound)?;
     // Purge before the agent row goes away: the queue is keyed by agent id.
     if query.purge_session {
         escapement::retention::purge_session(ctx.engine.store(), &id, &agent.session_id)?;
@@ -375,28 +395,16 @@ async fn cancel(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult<Sta
 
 /// Drive an agent until its inbox has no unconsumed turns left.
 ///
-/// A new turn can be delivered between the loop's last check and the `running` flag
-/// being cleared; re-checking here is what keeps that delivery from sitting idle.
-///
-/// One runner per agent: `conflict` means another task already owns this agent, and that
-/// task re-checks the queue before it exits, so returning loses nothing. Retrying here would
-/// burn a core fighting the owner for the store lock — under a burst of deliveries it starved
-/// every other request in the process.
+/// `Engine::run` re-checks the queue before releasing the "one runner per agent" flag, so a
+/// delivery that lands during the run is picked up by the run that owns the agent. A
+/// `conflict` here therefore means someone else owns it and will do that work — retrying would
+/// only burn a core fighting it for the store lock.
 fn spawn_run(engine: Arc<Engine<HttpFactory>>, agent: String) {
     tokio::spawn(async move {
-        loop {
-            match engine.run(&agent).await {
-                Ok(()) => {}
-                Err(Error::Conflict(_)) => return,
-                Err(error) => {
-                    eprintln!("run {agent}: {error}");
-                    return;
-                }
-            }
-            match engine.store().pending(&agent, Some(&[Inject::Turn])) {
-                Ok(pending) if !pending.is_empty() => continue,
-                _ => return,
-            }
+        if let Err(error) = engine.run(&agent).await
+            && !matches!(error, Error::Conflict(_))
+        {
+            eprintln!("run {agent}: {error}");
         }
     });
 }
@@ -404,13 +412,20 @@ fn spawn_run(engine: Arc<Engine<HttpFactory>>, agent: String) {
 // ------------------------------------------------------------------ sessions
 
 async fn get_session(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    // Deliberately not resolved through the agent: a deleted agent's journal stays readable
+    // (spec §9), and the session row is the durable link.
     let agent_id = ctx.engine.session_of(&id)?.ok_or(Error::NotFound)?;
-    let agent = ctx.engine.agent(&agent_id)?;
+    let status = ctx
+        .engine
+        .store()
+        .get_agent(&agent_id)?
+        .map(|agent| agent.status)
+        .unwrap_or_else(|| "deleted".into());
     let head = ctx.engine.store().last_seq(&id)?;
     Ok(Json(json!({
         "id": id,
         "agent_id": agent_id,
-        "status": agent.status,
+        "status": status,
         "first_seq": 0,
         "last_seq": head,
         "format_version": escapement::session::FORMAT_VERSION,
@@ -453,8 +468,10 @@ async fn list_events(
 }
 
 async fn list_messages(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
-    let agent_id = ctx.engine.session_of(&id)?.ok_or(Error::NotFound)?;
-    let journal = ctx.engine.load(&agent_id)?;
+    // Session-first: history stays readable after the agent is deleted, and the projection uses
+    // the engine's limits rather than a second copy of the defaults.
+    ctx.engine.session_of(&id)?.ok_or(Error::NotFound)?;
+    let journal = ctx.engine.session(&id)?;
     let provider_model = journal.state().provider_model_id().ok_or(Error::NotFound)?;
     let row = ctx
         .engine
@@ -467,7 +484,7 @@ async fn list_messages(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiRes
         journal.state(),
         info.capabilities,
         info.max_output_tokens.min(32_768),
-        &Limits::default(),
+        ctx.engine.limits(),
     )?;
     let CompiledRequest {
         messages,

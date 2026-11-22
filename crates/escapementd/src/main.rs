@@ -121,6 +121,27 @@ fn random_token() -> String {
     format!("{first:016x}{:016x}", second.finish())
 }
 
+/// Hold an exclusive lock on the data directory for the lifetime of the process.
+///
+/// The lock file is never deleted: an unlinked-but-locked file would let the next process
+/// create a fresh one and believe it owns the directory.
+fn lock_data_dir(data_dir: &Path) -> Result<std::fs::File, Box<dyn std::error::Error>> {
+    let path = data_dir.join("escapement.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)?;
+    file.try_lock().map_err(|_| {
+        format!(
+            "{} is already in use by another escapementd",
+            data_dir.display()
+        )
+    })?;
+    Ok(file)
+}
+
 #[cfg(unix)]
 fn restrict(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -140,6 +161,10 @@ async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
         spill_retention_days,
     } = config;
     let store = Store::open(data_dir.join("escapement.db"))?;
+    // One daemon per data directory. Without this, two processes share the journal: both would
+    // report agents as idle, both could run the same agent, and `clear_running_status` below
+    // would erase the other's truth.
+    let _lock = lock_data_dir(&data_dir)?;
     // A previous process cannot still be running: this daemon owns the data directory. Any
     // agent left `running` is a corpse, and showing it as busy would hide the fact that its
     // open run is waiting to be recovered (which happens on its next run).
