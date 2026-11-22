@@ -30,21 +30,6 @@ use std::path::{Component, Path, PathBuf};
 use crate::provider::Cancel;
 use crate::{Error, Result};
 
-/// What an environment is, as the caller asked for it.
-#[derive(Clone, Debug)]
-pub struct EnvKind {
-    /// Docker image to run the toolbox container from.
-    pub image: Option<String>,
-}
-
-impl EnvKind {
-    pub fn docker(image: impl Into<String>) -> Self {
-        EnvKind {
-            image: Some(image.into()),
-        }
-    }
-}
-
 pub enum Environment {
     Local(LocalEnvironment),
     Docker(DockerEnvironment),

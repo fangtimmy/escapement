@@ -472,24 +472,27 @@ async fn a_preempted_turn_ends_interrupted_and_keeps_the_delivery() {
         ..Default::default()
     }]);
     let delivery = harness.deliver(Inject::Turn, "hi");
-    harness.run().await;
+    // A cancelled run reports `cancelled` to the caller; the half-written turn inside it is
+    // `interrupted`, which is the part a reader cares about.
+    let outcome = harness.engine.run(&harness.agent).await;
+    assert!(matches!(outcome, Err(Error::Cancelled)), "{outcome:?}");
 
     let journal = harness.journal();
     assert!(journal.state().is_boundary());
     let mut interrupted_assistant = false;
-    let mut interrupted_run = false;
+    let mut cancelled_run = false;
     for entry in journal.entries() {
         match &entry.event {
             Event::AssistantEnd { status, .. } if *status == Outcome::Interrupted => {
                 interrupted_assistant = true;
             }
-            Event::RunEnd { status, .. } if *status == Outcome::Interrupted => {
-                interrupted_run = true;
+            Event::RunEnd { status, .. } if *status == Outcome::Cancelled => {
+                cancelled_run = true;
             }
             _ => {}
         }
     }
-    assert!(interrupted_assistant && interrupted_run);
+    assert!(interrupted_assistant && cancelled_run);
     // The delivery was consumed (it produced the turn); a *second* preempt delivery
     // would still be waiting. Nothing is left over here.
     assert!(
@@ -1203,4 +1206,88 @@ async fn one_delivery_id_is_accepted_once_even_under_concurrency() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn a_crash_between_inject_and_run_start_is_repaired() {
+    // `inject` consumes deliveries and writes `user.message`; the run.start that follows is a
+    // second commit. A kill in between leaves input in the journal with nothing driving it, and
+    // the loop's "open a run only if the queue is non-empty" would never pick it up again — the
+    // message would sit there looking answered.
+    let harness = Harness::new(vec![Scripted {
+        text: "answered after all".into(),
+        ..Default::default()
+    }]);
+    let agent = harness.agent_row();
+    let session_id = "se_orphan_input".to_string();
+    let mut session =
+        escapement::Session::create(&session_id, &agent.cwd, &now(), Limits::default()).unwrap();
+    session
+        .append(Event::ProviderModelChanged { provider_model: 1 }, now())
+        .unwrap();
+    session
+        .append(Event::ReasoningChanged { effort: None }, now())
+        .unwrap();
+    session
+        .append(
+            Event::InstructionsChanged {
+                text: "You are a test agent.".into(),
+            },
+            now(),
+        )
+        .unwrap();
+    session
+        .append(
+            Event::ToolsChanged {
+                tools: escapement::tools::builtin_tools(&Limits::default()),
+            },
+            now(),
+        )
+        .unwrap();
+    session
+        .append(
+            Event::UserMessage {
+                content: vec![Content::text("do the thing")],
+                source: None,
+                delivery: None,
+            },
+            now(),
+        )
+        .unwrap();
+    assert!(session.state().run().is_none());
+    assert!(session.state().has_input());
+
+    let row = escapement::store::AgentRow {
+        id: "ag_orphan".into(),
+        name: "orphan".into(),
+        cwd: agent.cwd.clone(),
+        env: json!({ "kind": "local" }),
+        session_id: session_id.clone(),
+        status: "running".into(),
+        created_at: now(),
+        updated_at: now(),
+        preview: None,
+        usage: Default::default(),
+    };
+    harness
+        .store
+        .insert_session(&row.session_id, &row.id, 1, &now())
+        .unwrap();
+    for entry in session.entries() {
+        harness.store.append_entry(&row.session_id, entry).unwrap();
+    }
+    harness.store.insert_agent(&row).unwrap();
+
+    // No delivery: the queue is empty, exactly as it is after a crash in that window.
+    harness.engine.run("ag_orphan").await.unwrap();
+
+    let journal = harness.engine.load("ag_orphan").unwrap();
+    assert!(journal.state().is_boundary());
+    assert!(journal.entries().iter().any(|entry| matches!(
+        &entry.event,
+        Event::AssistantEnd {
+            status: Outcome::Completed,
+            ..
+        }
+    )));
 }

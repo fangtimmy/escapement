@@ -9,7 +9,6 @@
 //!   next run picks it up instead of losing it.
 
 use std::collections::{HashMap, HashSet};
-use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -324,8 +323,17 @@ impl<F: BackendFactory> Engine<F> {
     /// an empty session: an agent whose history cannot be read must not run.
     pub fn load(&self, agent_id: &str) -> Result<Session> {
         let agent = self.agent(agent_id)?;
-        let entries = self.store.all_entries(&agent.session_id)?;
-        Session::open(&agent.session_id, entries, self.limits.clone())
+        self.session(&agent.session_id)
+    }
+
+    /// Load a session without going through its agent.
+    ///
+    /// Reads are projections of the journal, and the journal outlives the agent: after a
+    /// `DELETE` the history must stay readable (spec §9), so nothing on the read path may
+    /// require the agent row to exist.
+    pub fn session(&self, session_id: &str) -> Result<Session> {
+        let entries = self.store.all_entries(session_id)?;
+        Session::open(session_id, entries, self.limits.clone())
     }
 
     pub fn entries(
@@ -345,7 +353,8 @@ impl<F: BackendFactory> Engine<F> {
     // -------------------------------------------------------------- delivery
 
     pub fn deliver(&self, agent_id: &str, delivery: Delivery) -> Result<DeliverAck> {
-        let agent = self.agent(agent_id)?;
+        // Existence check only; the status is deliberately not read here (see below).
+        self.agent(agent_id)?;
         if delivery.content.is_empty() {
             return Err(Error::InvalidArgument("empty delivery".into()));
         }
@@ -373,8 +382,10 @@ impl<F: BackendFactory> Engine<F> {
         let inserted = self.store.enqueue(agent_id, &stored)?;
         let position = self.store.pending(agent_id, None)?.len() as u64;
         if inserted {
-            // Touch the agent so list ordering reflects queue activity.
-            self.store.set_status(agent_id, &agent.status)?;
+            // Touch the agent so list ordering reflects queue activity. Not `set_status`: the
+            // status read above may already be stale — a run could have started in between,
+            // and writing the old value back would report a busy agent as idle.
+            self.store.touch_agent(agent_id)?;
         }
         Ok(DeliverAck {
             delivery_id: id,
@@ -408,6 +419,10 @@ impl<F: BackendFactory> Engine<F> {
 
     /// Drive the agent until its inbox has no run-opening work left. Safe to call when
     /// the agent is already running; the second caller gets `conflict`.
+    ///
+    /// The queue is re-checked *before* the flag is released, which is what makes
+    /// "one runner per agent" safe: a delivery that lands between the loop's last read and
+    /// the end of the run is picked up here instead of waiting for the next caller.
     pub async fn run(self: &Arc<Self>, agent_id: &str) -> Result<()> {
         if !self.running.lock().unwrap().insert(agent_id.to_string()) {
             return Err(Error::Conflict("agent is already running".into()));
@@ -418,7 +433,16 @@ impl<F: BackendFactory> Engine<F> {
             .unwrap()
             .insert(agent_id.to_string(), fresh);
 
-        let result = self.run_inner(agent_id).await;
+        let result = loop {
+            match self.run_inner(agent_id).await {
+                Ok(()) => match self.store.pending(agent_id, Some(&[Inject::Turn])) {
+                    Ok(pending) if !pending.is_empty() => continue,
+                    Ok(_) => break Ok(()),
+                    Err(error) => break Err(error),
+                },
+                Err(error) => break Err(error),
+            }
+        };
 
         self.running.lock().unwrap().remove(agent_id);
         self.cancels.lock().unwrap().remove(agent_id);
@@ -434,6 +458,10 @@ impl<F: BackendFactory> Engine<F> {
             }
         }
         result
+    }
+
+    pub fn is_running(&self, agent_id: &str) -> bool {
+        self.running.lock().unwrap().contains(agent_id)
     }
 
     async fn run_inner(self: &Arc<Self>, agent_id: &str) -> Result<()> {
@@ -712,10 +740,14 @@ impl<F: BackendFactory> Engine<F> {
                             agent_id,
                             Event::RunEnd {
                                 run,
-                                status: Outcome::Interrupted,
+                                status: Outcome::Cancelled,
                                 elapsed_ms: None,
                             },
                         )?;
+                        // Return rather than continue: the inbox still holds the delivery that
+                        // was being worked on, so looping would open another run and cancel it
+                        // too — for as long as anything is queued.
+                        return Err(Error::Cancelled);
                     }
                 }
                 Err(Error::Cancelled) => {
@@ -726,13 +758,14 @@ impl<F: BackendFactory> Engine<F> {
                             agent_id,
                             Event::RunEnd {
                                 run,
-                                status: Outcome::Interrupted,
+                                status: Outcome::Cancelled,
                                 elapsed_ms: None,
                             },
                         )?;
                     }
                     // The delivery that caused the preempt is still in the inbox.
                     self.store.set_status(agent_id, "idle")?;
+                    return Err(Error::Cancelled);
                 }
                 Err(error) => {
                     self.close_turn(&mut journal, agent_id, assistant, Outcome::Failed)?;
@@ -1091,6 +1124,14 @@ impl<F: BackendFactory> Engine<F> {
                 },
             )?;
         }
+        // A crash can land between `inject` (which consumes the delivery and writes
+        // `user.message`) and the `run.start` that follows it. The message is then in the
+        // journal with nothing to drive it, and `run_inner` would find an empty queue and exit
+        // — the input would sit there looking answered. Opening the run here is exactly what
+        // the next iteration of the loop would have done.
+        if journal.state().has_input() && journal.state().run().is_none() {
+            self.commit(&mut *journal, agent_id, Event::RunStart { compact: false })?;
+        }
         Ok(())
     }
 
@@ -1316,55 +1357,7 @@ pub async fn resolve_provider_model(
     store.upsert_provider_model(base_url, api_key, model, &metadata, &hash, &now())
 }
 
-/// A frame the runtime wants the caller to see; the HTTP layer turns these into SSE.
-#[derive(Clone, Debug, Serialize)]
-pub struct JournalFrame {
-    pub seq: u64,
-    pub at: String,
-    pub kind: &'static str,
-    pub event: Value,
-}
-
-impl JournalFrame {
-    pub fn of(entry: &session::Entry) -> Result<Self> {
-        Ok(JournalFrame {
-            seq: entry.seq,
-            at: entry.at.clone(),
-            kind: entry.event.kind(),
-            event: serde_json::to_value(&entry.event)?,
-        })
-    }
-}
-
 /// Path helper used by the daemon, kept here so the engine's data layout has one owner.
 pub fn workspace_root(data_dir: &Path) -> PathBuf {
     data_dir.join("workspaces")
-}
-
-/// Trait alias used by the daemon to spawn runs without naming the engine type.
-pub trait Drive: Send + Sync {
-    fn drive(
-        &self,
-        agent_id: String,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send + '_>>;
-}
-
-impl<F: BackendFactory + 'static> Drive for Arc<Engine<F>> {
-    fn drive(
-        &self,
-        agent_id: String,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
-        let engine = self.clone();
-        Box::pin(async move { engine.run(&agent_id).await })
-    }
-}
-
-/// Convenience for tests: a store and engine with a local backend factory.
-pub fn memory_engine() -> Result<Engine<HttpFactory>> {
-    Ok(Engine::new(
-        Store::in_memory()?,
-        HttpFactory,
-        Limits::default(),
-        std::env::temp_dir(),
-    ))
 }

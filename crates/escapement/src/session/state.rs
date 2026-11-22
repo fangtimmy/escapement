@@ -35,7 +35,6 @@ fn require_limit(condition: bool, seq: Seq, which: &'static str) -> Result<()> {
 
 #[derive(Clone, Debug)]
 struct AssistantTurn {
-    purpose: Purpose,
     status: Option<Outcome>,
     generated: usize,
     incomplete_thinking: bool,
@@ -78,6 +77,7 @@ pub struct State {
 
     run: Option<Seq>,
     run_progress: bool,
+    run_compact: bool,
     has_input: bool,
 
     assistant: Option<Seq>,
@@ -87,9 +87,13 @@ pub struct State {
 
     compaction: Option<Seq>,
     compaction_keep_from: Option<Seq>,
+    /// Completed `compact: true` runs inside the open compaction. Exactly one is required.
+    compaction_runs: u32,
     latest_compaction: Option<CompactionInfo>,
     floor: Seq,
 
+    /// Seqs of `user.message` entries: the only legal floor and `keep_from` positions.
+    user_messages: HashSet<Seq>,
     deliveries: HashSet<String>,
     usage_entries: HashSet<Seq>,
     usage: UsageReport,
@@ -172,10 +176,6 @@ impl State {
         self.usage
     }
 
-    pub fn assistant_status(&self, assistant: Seq) -> Option<Outcome> {
-        self.assistants.get(&assistant).and_then(|turn| turn.status)
-    }
-
     pub fn delivered(&self, id: &str) -> bool {
         self.deliveries.contains(id)
     }
@@ -217,11 +217,6 @@ impl State {
         )?;
         require(!batch.settled[call.index], seq, "tool call already settled")?;
         Ok(batch)
-    }
-
-    fn batch_call(&self, seq: Seq, call: CallRef) -> Result<&Call> {
-        let batch = self.settle(seq, call)?;
-        Ok(&batch.calls[call.index])
     }
 
     /// Add one entry. All validation happens before any mutation.
@@ -325,6 +320,7 @@ impl State {
                 if let Some(DeliveryRef { id, .. }) = delivery {
                     self.deliveries.insert(id.clone());
                 }
+                self.user_messages.insert(seq);
                 self.has_input = true;
             }
 
@@ -336,8 +332,17 @@ impl State {
                     seq,
                     "run starts inside a compaction",
                 )?;
+                // A `compact: true` run is the machinery of a compaction and exists nowhere
+                // else; a plain run inside one would be a turn the summary does not account
+                // for.
+                require(
+                    *compact == self.compaction.is_some(),
+                    seq,
+                    "compact flag does not match the compaction window",
+                )?;
                 require(*compact || self.has_input, seq, "run starts without input")?;
                 self.run = Some(seq);
+                self.run_compact = *compact;
                 self.run_progress = false;
                 self.has_input = false;
             }
@@ -355,7 +360,11 @@ impl State {
                         "completed run without a completed turn",
                     )?;
                 }
+                if self.run_compact {
+                    self.compaction_runs += 1;
+                }
                 self.run = None;
+                self.run_compact = false;
                 self.run_progress = false;
             }
 
@@ -414,7 +423,6 @@ impl State {
                 self.assistants.insert(
                     seq,
                     AssistantTurn {
-                        purpose: *purpose,
                         status: None,
                         generated: 0,
                         incomplete_thinking: false,
@@ -661,9 +669,18 @@ impl State {
                 )?;
                 if let Some(keep_from) = keep_from {
                     require(*keep_from < seq, seq, "keep_from must be earlier")?;
+                    // The floor has to land on a turn boundary, otherwise the projection
+                    // begins with a tool result or a half turn and every later request is
+                    // malformed — and the floor never moves back.
+                    require(
+                        self.user_messages.contains(keep_from),
+                        seq,
+                        "keep_from must be a user message",
+                    )?;
                 }
                 self.compaction = Some(seq);
                 self.compaction_keep_from = *keep_from;
+                self.compaction_runs = 0;
             }
             Event::CompactionEnd {
                 compaction,
@@ -677,6 +694,11 @@ impl State {
                     "no compaction open",
                 )?;
                 require(self.run.is_none(), seq, "compaction ends inside a run")?;
+                require(
+                    self.compaction_runs == 1,
+                    seq,
+                    "compaction must contain exactly one compact run",
+                )?;
                 require(
                     self.is_turn_boundary(),
                     seq,
@@ -707,6 +729,7 @@ impl State {
                 }
                 self.compaction = None;
                 self.compaction_keep_from = None;
+                self.compaction_runs = 0;
             }
         }
 
@@ -719,25 +742,11 @@ impl State {
             .any(|turn| turn.calls.iter().any(|call| call.wire_id == id))
     }
 
-    /// Assistant turn purpose, for the runtime's bookkeeping.
-    pub fn purpose_of(&self, assistant: Seq) -> Option<Purpose> {
-        self.assistants.get(&assistant).map(|turn| turn.purpose)
-    }
-
     /// Calls of the current batch, in order.
     pub fn batch_calls(&self) -> Option<(Seq, Vec<Call>, Vec<bool>)> {
         self.batch
             .as_ref()
             .map(|batch| (batch.assistant, batch.calls.clone(), batch.settled.clone()))
-    }
-
-    pub fn active_tool(&self) -> Option<usize> {
-        self.batch.as_ref().and_then(|batch| batch.active)
-    }
-
-    /// Resolve one call by reference, with the same guarantees `apply` enforces.
-    pub fn call(&self, seq: Seq, call: CallRef) -> Result<Call> {
-        self.batch_call(seq, call).cloned()
     }
 }
 

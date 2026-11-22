@@ -98,6 +98,46 @@ fn start_turn(session: &mut Session, purpose: Purpose) -> u64 {
         .unwrap()
 }
 
+/// One completed `compact: true` run: the machinery a compaction needs in order to finish.
+fn compact_turn(session: &mut Session, summary: &str) {
+    session
+        .append(Event::RunStart { compact: true }, at())
+        .unwrap();
+    let assistant = start_turn(session, Purpose::Compaction);
+    session
+        .append(
+            Event::AssistantDelta {
+                assistant,
+                text: summary.to_string(),
+            },
+            at(),
+        )
+        .unwrap();
+    session
+        .append(
+            Event::AssistantEnd {
+                assistant,
+                status: Outcome::Completed,
+                finish: Some(Finish::Stop),
+                calls: Vec::new(),
+                response: Default::default(),
+                elapsed_ms: None,
+            },
+            at(),
+        )
+        .unwrap();
+    session
+        .append(
+            Event::RunEnd {
+                run: session.state().run().unwrap(),
+                status: Outcome::Completed,
+                elapsed_ms: None,
+            },
+            at(),
+        )
+        .unwrap();
+}
+
 fn reply(session: &mut Session, text: &str) {
     let assistant = start_turn(session, Purpose::Reply);
     session
@@ -654,11 +694,12 @@ fn compaction_needs_a_wrapping_run_and_a_summary() {
         .append(
             Event::CompactionStart {
                 context: session.last_seq(),
-                keep_from: Some(1),
+                keep_from: Some(5),
             },
             at(),
         )
         .unwrap();
+    compact_turn(&mut session, "## Goal\nsummary");
     let err = session
         .append(
             Event::CompactionEnd {
@@ -706,6 +747,7 @@ fn a_failed_compaction_does_not_move_the_floor() {
             at(),
         )
         .unwrap();
+    compact_turn(&mut session, "## Goal\nsummary");
     session
         .append(
             Event::CompactionEnd {
@@ -1063,4 +1105,93 @@ fn opening_a_session_reproduces_its_state() {
     assert!(reopened.state().is_boundary());
     assert_eq!(reopened.state().instructions(), "You are a test agent.");
     assert_eq!(reopened.state().tools().len(), 2);
+}
+
+#[test]
+fn a_compaction_without_an_inner_run_is_refused() {
+    // One `compaction.start` + one `compaction.end{completed}` with a hand-written summary would
+    // otherwise move the floor and delete history that no model ever saw — and the floor never
+    // moves back.
+    let mut session = configured();
+    user(&mut session, "hi");
+    session
+        .append(Event::RunStart { compact: false }, at())
+        .unwrap();
+    reply(&mut session, "hello");
+    session
+        .append(
+            Event::RunEnd {
+                run: session.state().run().unwrap(),
+                status: Outcome::Completed,
+                elapsed_ms: None,
+            },
+            at(),
+        )
+        .unwrap();
+    let compaction = session
+        .append(
+            Event::CompactionStart {
+                context: session.last_seq(),
+                keep_from: Some(5),
+            },
+            at(),
+        )
+        .unwrap();
+    let err = session
+        .append(
+            Event::CompactionEnd {
+                compaction,
+                status: Outcome::Completed,
+                summary: Some("## Goal\npretend this was summarised".into()),
+                elapsed_ms: None,
+            },
+            at(),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        Error::Invalid {
+            reason: "compaction must contain exactly one compact run",
+            ..
+        }
+    ));
+    assert_eq!(session.state().floor(), 0);
+}
+
+#[test]
+fn a_floor_must_land_on_a_user_message() {
+    let mut session = configured();
+    user(&mut session, "hi");
+    session
+        .append(Event::RunStart { compact: false }, at())
+        .unwrap();
+    reply(&mut session, "hello");
+    session
+        .append(
+            Event::RunEnd {
+                run: session.state().run().unwrap(),
+                status: Outcome::Completed,
+                elapsed_ms: None,
+            },
+            at(),
+        )
+        .unwrap();
+    // seq 1 is a config event, not a turn boundary: a floor there would start the projection
+    // in the middle of a turn, permanently.
+    let err = session
+        .append(
+            Event::CompactionStart {
+                context: session.last_seq(),
+                keep_from: Some(1),
+            },
+            at(),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        Error::Invalid {
+            reason: "keep_from must be a user message",
+            ..
+        }
+    ));
 }

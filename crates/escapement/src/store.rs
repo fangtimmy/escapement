@@ -322,6 +322,17 @@ impl Store {
         Ok(())
     }
 
+    /// Bump `updated_at` without touching `status`: used where the caller only knows that the
+    /// queue changed, not what the agent is doing.
+    pub fn touch_agent(&self, id: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE agents SET updated_at = ?2 WHERE id = ?1",
+            params![id, crate::runtime::now()],
+        )?;
+        Ok(())
+    }
+
     pub fn set_preview(&self, id: &str, seq: u64, role: &str, text: &str) -> Result<()> {
         let preview = Preview {
             seq,
@@ -755,11 +766,6 @@ fn row_to_agent(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<AgentRow>> {
             cost: row.get(14)?,
         },
     }))
-}
-
-/// Convenience for tests and the runtime: the `seq` an entry appended now would get.
-pub fn next_seq(session: &crate::session::Session) -> u64 {
-    session.last_seq() + 1
 }
 
 /// Render money as plain decimal text: no exponent, no more than 12 fractional digits,

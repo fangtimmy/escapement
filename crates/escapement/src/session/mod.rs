@@ -76,13 +76,6 @@ impl Content {
     }
 
     /// Approximate serialized size, used for journal limits.
-    pub fn encoded_len(&self) -> usize {
-        match self {
-            Content::Text { text } => text.len(),
-            Content::Image { data, .. } => data.len(),
-        }
-    }
-
     pub fn as_text(&self) -> Option<&str> {
         match self {
             Content::Text { text } => Some(text),

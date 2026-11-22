@@ -35,14 +35,6 @@ impl Cancel {
         self.flag.load(Ordering::SeqCst)
     }
 
-    pub fn check(&self) -> Result<()> {
-        if self.is_cancelled() {
-            Err(Error::Cancelled)
-        } else {
-            Ok(())
-        }
-    }
-
     pub async fn wait(&self) {
         if self.is_cancelled() {
             return;
@@ -69,11 +61,6 @@ impl<'a> StreamSink<'a> {
         StreamSink {
             on_delta: Box::new(on_delta),
         }
-    }
-
-    /// A sink that drops every delta, for tests and one-shot calls.
-    pub fn discard() -> Self {
-        StreamSink::new(|_| {})
     }
 }
 
@@ -217,10 +204,6 @@ impl Gateway {
             info: ModelInfo::from_metadata(metadata),
             provider_model,
         })
-    }
-
-    pub fn model(&self) -> &str {
-        &self.model
     }
 
     /// List the gateway's models. This is the only metadata source we accept.
