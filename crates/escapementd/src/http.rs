@@ -21,7 +21,7 @@ use escapement::provider::ModelInfo;
 use escapement::runtime::{
     CreateAgent, Delivery, Engine, HttpFactory, PatchAgent, now, resolve_provider_model,
 };
-use escapement::session::{CompiledRequest, Inject, compile};
+use escapement::session::{CompiledRequest, compile};
 use escapement::store::Cursor;
 use futures_util::stream::{self, Stream};
 use serde::Deserialize;
@@ -365,12 +365,7 @@ async fn deliver(
     Path(id): Path<String>,
     Json(body): Json<Delivery>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    let inject = body.inject;
     let ack = ctx.engine.deliver(&id, body)?;
-    // A compaction opens no run of its own, but it is queue work: something has to pick it up.
-    if (inject == Inject::Turn || inject == Inject::Compact) && !ack.duplicate {
-        spawn_run(ctx.engine.clone(), id);
-    }
     Ok((
         StatusCode::ACCEPTED,
         Json(json!({
@@ -382,8 +377,7 @@ async fn deliver(
 }
 
 async fn start(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult<StatusCode> {
-    ctx.engine.agent(&id)?;
-    spawn_run(ctx.engine.clone(), id);
+    ctx.engine.start(&id)?;
     Ok(StatusCode::ACCEPTED)
 }
 
@@ -391,22 +385,6 @@ async fn cancel(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult<Sta
     ctx.engine.agent(&id)?;
     ctx.engine.cancel(&id);
     Ok(StatusCode::ACCEPTED)
-}
-
-/// Drive an agent until its inbox has no unconsumed turns left.
-///
-/// `Engine::run` re-checks the queue before releasing the "one runner per agent" flag, so a
-/// delivery that lands during the run is picked up by the run that owns the agent. A
-/// `conflict` here therefore means someone else owns it and will do that work — retrying would
-/// only burn a core fighting it for the store lock.
-fn spawn_run(engine: Arc<Engine<HttpFactory>>, agent: String) {
-    tokio::spawn(async move {
-        if let Err(error) = engine.run(&agent).await
-            && !matches!(error, Error::Conflict(_))
-        {
-            eprintln!("run {agent}: {error}");
-        }
-    });
 }
 
 // ------------------------------------------------------------------ sessions

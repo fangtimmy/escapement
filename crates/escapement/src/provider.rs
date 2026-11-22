@@ -280,14 +280,17 @@ impl ChatBackend for Gateway {
         async move {
             let url = format!("{}/chat/completions", self.base_url);
             let body = request.to_body(&self.model, true);
-            let response = self
+            let send = self
                 .client
                 .post(&url)
                 .bearer_auth(&self.api_key)
                 .json(&body)
-                .send()
-                .await
-                .map_err(|error| Error::Upstream(error.to_string()))?;
+                .send();
+            let response = tokio::select! {
+                biased;
+                _ = cancel.wait() => return Err(Error::Cancelled),
+                response = send => response.map_err(|error| Error::Upstream(error.to_string()))?,
+            };
             if !response.status().is_success() {
                 let status = response.status();
                 let text = response.text().await.unwrap_or_default();
@@ -305,10 +308,11 @@ impl ChatBackend for Gateway {
                 .to_string();
 
             if !content_type.contains("event-stream") {
-                let body: Value = response
-                    .json()
-                    .await
-                    .map_err(|error| Error::Upstream(error.to_string()))?;
+                let body: Value = tokio::select! {
+                    biased;
+                    _ = cancel.wait() => return Err(Error::Cancelled),
+                    body = response.json() => body.map_err(|error| Error::Upstream(error.to_string()))?,
+                };
                 return Ok(completion_from_message(&body, &mut sink));
             }
 

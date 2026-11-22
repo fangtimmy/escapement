@@ -475,14 +475,32 @@ impl Store {
         entry: &Entry,
         delivery_ids: &[&str],
     ) -> Result<()> {
+        self.append_transition(
+            session_id,
+            agent_id,
+            std::slice::from_ref(entry),
+            delivery_ids,
+        )
+    }
+
+    /// A transition can consume a delivery batch at its final event. With no events,
+    /// it settles a no-op delivery, e.g. manual compaction with no history to cut.
+    pub(crate) fn append_transition(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        entries: &[Entry],
+        delivery_ids: &[&str],
+    ) -> Result<()> {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
-        insert_entries(&tx, session_id, std::slice::from_ref(entry))?;
+        insert_entries(&tx, session_id, entries)?;
+        let consumed_seq = entries.last().map_or(0, |entry| entry.seq);
         for delivery_id in delivery_ids {
             tx.execute(
                 "UPDATE inbox SET consumed_seq = ?3
                  WHERE agent_id = ?1 AND delivery_id = ?2",
-                params![agent_id, delivery_id, entry.seq as i64],
+                params![agent_id, delivery_id, consumed_seq as i64],
             )?;
         }
         tx.commit()?;
@@ -590,6 +608,21 @@ impl Store {
             ],
         )?;
         Ok(inserted > 0)
+    }
+
+    pub(crate) fn is_pending(&self, agent_id: &str, id: &str) -> Result<bool> {
+        Ok(self.lock().prepare("SELECT 1 FROM inbox WHERE agent_id = ?1 AND delivery_id = ?2 AND consumed_seq IS NULL")?.exists(params![agent_id, id])?)
+    }
+
+    pub(crate) fn has_work(&self, agent_id: &str) -> Result<bool> {
+        Ok(self
+            .lock()
+            .prepare("SELECT 1 FROM inbox WHERE agent_id = ?1 AND consumed_seq IS NULL")?
+            .exists([agent_id])?)
+    }
+
+    pub(crate) fn has_steering(&self, agent_id: &str) -> Result<bool> {
+        Ok(self.lock().prepare("SELECT 1 FROM inbox WHERE agent_id = ?1 AND consumed_seq IS NULL AND inject IN ('step', 'preempt')")?.exists([agent_id])?)
     }
 
     pub fn pending(

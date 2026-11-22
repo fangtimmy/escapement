@@ -289,6 +289,10 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         delivery: Option<DeliveryRef>,
     },
+    DeliveryRejected {
+        delivery_id: String,
+        reason: String,
+    },
     RunStart {
         #[serde(default)]
         compact: bool,
@@ -387,6 +391,7 @@ impl Event {
             Event::ToolsChanged { .. } => "tools.changed",
             Event::CompactionPromptChanged { .. } => "compaction_prompt.changed",
             Event::UserMessage { .. } => "user.message",
+            Event::DeliveryRejected { .. } => "delivery.rejected",
             Event::RunStart { .. } => "run.start",
             Event::RunEnd { .. } => "run.end",
             Event::AssistantStart { .. } => "assistant.start",
@@ -403,6 +408,37 @@ impl Event {
             Event::CompactionEnd { .. } => "context.compaction.end",
         }
     }
+}
+
+/// Check an input as a standalone journal entry before admitting it to the inbox.
+pub(crate) fn check_delivery(event: &Event, at: &str, limits: &Limits) -> Result<usize> {
+    let Event::UserMessage {
+        content, delivery, ..
+    } = event
+    else {
+        unreachable!("input validation needs a user message")
+    };
+    // Reserve enough digits for the eventual sequence, even if the inbox waits to be drained.
+    state::validate_user_content(content, delivery.as_ref().map(|d| d.id.as_str()), 0, limits)?;
+    check_entry_size(
+        &Entry {
+            seq: Seq::MAX,
+            at: at.to_owned(),
+            event: event.clone(),
+        },
+        limits,
+    )
+}
+
+fn check_entry_size(entry: &Entry, limits: &Limits) -> Result<usize> {
+    let len = serde_json::to_vec(entry)?.len();
+    if len > limits.max_entry_bytes {
+        return Err(Error::Limit {
+            seq: entry.seq,
+            which: "entry bytes",
+        });
+    }
+    Ok(len)
 }
 
 /// One session: its journal plus the validated state derived from it.
@@ -500,18 +536,28 @@ impl Session {
     /// persists it first and then calls [`Session::commit`], so a failed write cannot
     /// leave the in-memory journal ahead of storage.
     pub fn plan(&self, event: Event, at: String) -> Result<Entry> {
-        let seq = self.entries.len() as Seq;
-        let entry = Entry { seq, at, event };
-        let encoded = serde_json::to_vec(&entry)?;
-        if encoded.len() > self.limits.max_entry_bytes {
-            return Err(Error::Limit {
-                seq,
-                which: "entry bytes",
-            });
-        }
+        Ok(self.plan_batch([event], at)?.pop().expect("one event"))
+    }
+
+    /// Validate a complete transition without advancing the live journal.
+    pub(crate) fn plan_batch(
+        &self,
+        events: impl IntoIterator<Item = Event>,
+        at: String,
+    ) -> Result<Vec<Entry>> {
         let mut probe = self.state.clone();
-        probe.apply(&entry, &self.limits)?;
-        Ok(entry)
+        let mut planned = Vec::new();
+        for (seq, event) in (self.entries.len() as Seq..).zip(events) {
+            let entry = Entry {
+                seq,
+                at: at.clone(),
+                event,
+            };
+            check_entry_size(&entry, &self.limits)?;
+            probe.apply(&entry, &self.limits)?;
+            planned.push(entry);
+        }
+        Ok(planned)
     }
 
     /// Apply a previously planned entry. Must follow the matching `plan`.
@@ -558,6 +604,34 @@ impl Session {
 
     pub fn entries(&self) -> &[Entry] {
         &self.entries
+    }
+
+    /// Advertise only prefixes that can actually be rewound to, never the inner
+    /// run.end of a compaction. Keep one initial checkpoint, then conversation boundaries.
+    pub(crate) fn rewind_points(&self) -> Result<Vec<(&Entry, &'static str)>> {
+        let mut state = State::default();
+        let mut initial = None;
+        let mut seen_input = false;
+        let mut points = Vec::new();
+        for entry in &self.entries {
+            state.apply(entry, &self.limits)?;
+            seen_input |= matches!(&entry.event, Event::UserMessage { .. });
+            if !state.is_rewind_boundary() {
+                continue;
+            }
+            if !seen_input {
+                initial = Some(entry);
+            } else if matches!(
+                &entry.event,
+                Event::RunEnd { .. } | Event::CompactionEnd { .. }
+            ) {
+                points.push((entry, "turn"));
+            }
+        }
+        if let Some(entry) = initial {
+            points.insert(0, (entry, "empty"));
+        }
+        Ok(points)
     }
 
     pub fn request_config(&self) -> RequestConfig<'_> {

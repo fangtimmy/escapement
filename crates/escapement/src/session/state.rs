@@ -88,8 +88,8 @@ pub struct State {
 
     compaction: Option<Seq>,
     compaction_keep_from: Option<Seq>,
-    /// Completed `compact: true` runs inside the open compaction. Exactly one is required.
-    compaction_runs: u32,
+    /// Outcome of the one inner run, if it ended. A legacy crash may leave no run.
+    compaction_run_end: Option<Outcome>,
     latest_compaction: Option<CompactionInfo>,
     floor: Seq,
 
@@ -193,6 +193,10 @@ impl State {
 
     pub fn is_boundary(&self) -> bool {
         self.is_step_boundary() && self.run.is_none() && self.compaction.is_none()
+    }
+
+    pub(crate) fn is_rewind_boundary(&self) -> bool {
+        self.is_boundary() && self.config().is_some() && !self.has_input
     }
 
     fn open_run(&self, seq: Seq) -> Result<Seq> {
@@ -316,10 +320,13 @@ impl State {
                 delivery,
             } => {
                 require(self.is_step_boundary(), seq, "input inside a step")?;
-                require(!content.is_empty(), seq, "empty message")?;
-                validate_content(content, seq, limits)?;
+                validate_user_content(
+                    content,
+                    delivery.as_ref().map(|d| d.id.as_str()),
+                    seq,
+                    limits,
+                )?;
                 if let Some(DeliveryRef { id, .. }) = delivery {
-                    require(!id.trim().is_empty(), seq, "empty delivery id")?;
                     require(
                         !self.deliveries.contains(id),
                         seq,
@@ -333,6 +340,13 @@ impl State {
                 self.has_input = true;
             }
 
+            Event::DeliveryRejected { .. } => {
+                require(
+                    self.is_step_boundary(),
+                    seq,
+                    "delivery rejected inside a step",
+                )?;
+            }
             Event::RunStart { compact } => {
                 require(self.run.is_none(), seq, "run already open")?;
                 require(self.is_step_boundary(), seq, "run starts inside a step")?;
@@ -348,6 +362,11 @@ impl State {
                     *compact == self.compaction.is_some(),
                     seq,
                     "compact flag does not match the compaction window",
+                )?;
+                require(
+                    !*compact || self.compaction_run_end.is_none(),
+                    seq,
+                    "compaction already ran",
                 )?;
                 require(*compact || self.has_input, seq, "run starts without input")?;
                 self.run = Some(seq);
@@ -370,7 +389,7 @@ impl State {
                     )?;
                 }
                 if self.run_compact {
-                    self.compaction_runs += 1;
+                    self.compaction_run_end = Some(*status);
                 }
                 self.run = None;
                 self.run_compact = false;
@@ -440,6 +459,9 @@ impl State {
                 );
                 self.assistant = Some(seq);
                 self.batch = None;
+                if *purpose == Purpose::Reply {
+                    self.has_input = false;
+                }
             }
             Event::AssistantDelta { assistant, text } => {
                 require(
@@ -689,7 +711,7 @@ impl State {
                 }
                 self.compaction = Some(seq);
                 self.compaction_keep_from = *keep_from;
-                self.compaction_runs = 0;
+                self.compaction_run_end = None;
             }
             Event::CompactionEnd {
                 compaction,
@@ -704,7 +726,7 @@ impl State {
                 )?;
                 require(self.run.is_none(), seq, "compaction ends inside a run")?;
                 require(
-                    self.compaction_runs == 1,
+                    self.compaction_run_end.is_some() || *status == Outcome::Interrupted,
                     seq,
                     "compaction must contain exactly one compact run",
                 )?;
@@ -719,6 +741,11 @@ impl State {
                     "failed compaction cannot carry a summary",
                 )?;
                 if *status == Outcome::Completed {
+                    require(
+                        self.compaction_run_end == Some(Outcome::Completed),
+                        seq,
+                        "compaction run did not complete",
+                    )?;
                     let summary = summary.as_ref().ok_or(Error::Invalid {
                         seq,
                         reason: "completed compaction without summary",
@@ -738,7 +765,7 @@ impl State {
                 }
                 self.compaction = None;
                 self.compaction_keep_from = None;
-                self.compaction_runs = 0;
+                self.compaction_run_end = None;
             }
         }
 
@@ -757,6 +784,21 @@ impl State {
             .as_ref()
             .map(|batch| (batch.assistant, batch.calls.clone(), batch.settled.clone()))
     }
+}
+
+pub(super) fn validate_user_content(
+    content: &[Content],
+    delivery_id: Option<&str>,
+    seq: Seq,
+    limits: &Limits,
+) -> Result<()> {
+    require(!content.is_empty(), seq, "empty message")?;
+    validate_content(content, seq, limits)?;
+    require(
+        delivery_id.is_none_or(|id| !id.trim().is_empty()),
+        seq,
+        "empty delivery id",
+    )
 }
 
 fn validate_content(content: &[Content], seq: Seq, limits: &Limits) -> Result<()> {

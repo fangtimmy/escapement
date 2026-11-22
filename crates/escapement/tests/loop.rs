@@ -25,8 +25,10 @@ struct Scripted {
     calls: Vec<Call>,
     /// Reported prompt size, which is what drives the compaction trigger.
     prompt_tokens: u64,
-    /// Simulate a preemption: cancel the run from inside the stream.
+    /// Simulate a provider-side cancellation from inside the stream.
     cancel: bool,
+    wait_for_cancel: bool,
+    release: Option<Arc<tokio::sync::Notify>>,
     /// Simulate a provider failure.
     fail: bool,
 }
@@ -73,9 +75,15 @@ impl ChatBackend for FakeBackend {
             if let Some(hook) = hook {
                 hook(self.requests.lock().unwrap().len() as u32 - 1);
             }
-            if turn.cancel {
-                cancel.cancel();
+            if turn.cancel || turn.wait_for_cancel {
+                if turn.cancel {
+                    cancel.cancel();
+                }
+                cancel.wait().await;
                 return Err(Error::Cancelled);
+            }
+            if let Some(release) = &turn.release {
+                release.notified().await;
             }
             if turn.fail {
                 return Err(Error::Upstream("scripted failure".into()));
@@ -268,7 +276,7 @@ impl Harness {
 
     fn deliver(&self, inject: Inject, text: &str) -> String {
         self.engine
-            .deliver(
+            .enqueue(
                 &self.agent,
                 Delivery {
                     id: None,
@@ -284,7 +292,7 @@ impl Harness {
     /// Ask for a compaction. Carries no content: the summary is the model's, not ours.
     fn compact(&self) {
         self.engine
-            .deliver(
+            .enqueue(
                 &self.agent,
                 Delivery {
                     id: None,
@@ -372,7 +380,7 @@ async fn dependencies_are_never_duplicated() {
     let id = harness.deliver(Inject::Turn, "hi");
     let ack = harness
         .engine
-        .deliver(
+        .enqueue(
             &harness.agent,
             Delivery {
                 id: Some(id.clone()),
@@ -489,8 +497,11 @@ async fn a_step_delivery_lands_at_the_next_turn_boundary() {
     assert!(second.contains("steer"), "step lost at the turn boundary");
 }
 
+#[path = "support/runner.rs"]
+mod runner;
+
 #[tokio::test]
-async fn a_preempted_turn_ends_interrupted_and_keeps_the_delivery() {
+async fn a_cancelled_turn_ends_interrupted() {
     let harness = Harness::new(vec![Scripted {
         text: "thinking".into(),
         cancel: true,
@@ -725,7 +736,7 @@ async fn an_image_for_a_text_only_model_is_stored_as_text() {
     .await;
     harness
         .engine
-        .deliver(
+        .enqueue(
             &harness.agent,
             Delivery {
                 id: None,
@@ -783,7 +794,7 @@ async fn an_image_for_an_image_model_is_normalized_before_the_journal() {
     .await;
     harness
         .engine
-        .deliver(
+        .enqueue(
             &harness.agent,
             Delivery {
                 id: None,
@@ -928,7 +939,7 @@ async fn an_agent_can_run_its_tools_in_a_container() {
 
     harness
         .engine
-        .deliver(
+        .enqueue(
             &agent.id,
             Delivery {
                 id: None,
@@ -1137,7 +1148,7 @@ async fn a_crashed_journal_is_recovered_at_the_next_run() {
     harness.store.insert_agent(&row).unwrap();
     harness
         .engine
-        .deliver(
+        .enqueue(
             "ag_crash",
             Delivery {
                 id: None,
@@ -1226,7 +1237,7 @@ async fn one_delivery_id_is_accepted_once_even_under_concurrency() {
         let agent = agent.clone();
         handles.push(std::thread::spawn(move || {
             engine
-                .deliver(
+                .enqueue(
                     &agent,
                     Delivery {
                         id: Some("dl_same".into()),
@@ -1440,6 +1451,153 @@ async fn a_manual_compaction_is_queue_work() {
 }
 
 #[tokio::test]
+async fn every_legacy_compaction_crash_prefix_recovers_without_a_summary() {
+    for cut in [
+        "context.compaction.start",
+        "run.start",
+        "assistant.start",
+        "assistant.delta",
+        "run.end",
+    ] {
+        let h = Harness::with_limits(
+            100_000,
+            Limits {
+                keep_recent_tokens: 1,
+                ..Default::default()
+            },
+            [
+                "first",
+                "second",
+                "summary never committed",
+                "after restart",
+            ]
+            .into_iter()
+            .map(|text| Scripted {
+                text: text.into(),
+                ..Default::default()
+            })
+            .collect(),
+        )
+        .await;
+        for text in ["first input", "second input"] {
+            h.deliver(Inject::Turn, text);
+            h.run().await;
+        }
+        let session = h.agent_row().session_id;
+        let head = h.journal().last_seq();
+        h.compact();
+        h.run().await;
+        let journal = h.journal();
+        let broken = journal
+            .entries()
+            .iter()
+            .find(|e| e.seq > head && e.event.kind() == cut)
+            .unwrap()
+            .seq;
+        // Direct storage access deliberately models an old daemon that committed each event alone.
+        h.store.rewind_session(&session, &h.agent, broken).unwrap();
+        assert!(
+            h.engine
+                .checkpoints(&session)
+                .unwrap()
+                .iter()
+                .all(|cp| cp.seq <= head)
+        );
+        h.deliver(Inject::Turn, "new input");
+        h.run().await;
+        let recovered = h.journal();
+        assert_eq!(recovered.state().compaction(), None, "{cut}");
+        assert_eq!(recovered.state().floor(), 0, "{cut}");
+        assert!(recovered.state().is_boundary(), "{cut}");
+        assert!(recovered.entries().iter().any(|e| matches!(
+            e.event,
+            Event::CompactionEnd {
+                status: Outcome::Interrupted,
+                summary: None,
+                ..
+            }
+        )));
+    }
+}
+
+#[tokio::test]
+async fn invalid_delivery_is_refused_and_legacy_invalid_delivery_does_not_block_good_input() {
+    let h = Harness::new(vec![Scripted {
+        text: "ok".into(),
+        ..Default::default()
+    }])
+    .await;
+    let invalid = Delivery {
+        id: Some("bad".into()),
+        inject: Inject::Turn,
+        content: vec![Content::text("")],
+        source: None,
+    };
+    assert!(matches!(
+        h.engine.enqueue(&h.agent, invalid.clone()),
+        Err(Error::Invalid { .. })
+    ));
+    assert!(h.store.pending(&h.agent, None).unwrap().is_empty());
+    h.store
+        .enqueue(
+            &h.agent,
+            &escapement::store::StoredDelivery {
+                id: "legacy".into(),
+                inject: invalid.inject,
+                content: invalid.content,
+                source: None,
+                accepted_at: now(),
+            },
+        )
+        .unwrap();
+    h.deliver(Inject::Turn, "valid input");
+    h.run().await;
+    assert!(h.store.pending(&h.agent, None).unwrap().is_empty());
+    assert!(h.journal().entries().iter().any(|e| matches!(&e.event, Event::DeliveryRejected { delivery_id, .. } if delivery_id == "legacy")));
+    assert!(h.kinds().contains(&"user.message"));
+}
+
+#[tokio::test]
+async fn delivery_batches_split_at_the_journal_byte_limit() {
+    let h = Harness::with_limits(
+        100_000,
+        Limits {
+            max_entry_bytes: 4096,
+            ..Default::default()
+        },
+        vec![Scripted {
+            text: "ok".into(),
+            ..Default::default()
+        }],
+    )
+    .await;
+    let a = h.agent_row();
+    for id in ["first", "second"] {
+        h.engine
+            .enqueue(
+                &a.id,
+                Delivery {
+                    id: Some(id.into()),
+                    inject: Inject::Turn,
+                    content: vec![Content::text("x".repeat(2200))],
+                    source: None,
+                },
+            )
+            .unwrap();
+    }
+    h.engine.run(&a.id).await.unwrap();
+    let log = h.engine.load(&a.id).unwrap();
+    assert_eq!(
+        log.entries()
+            .iter()
+            .filter(|e| matches!(e.event, Event::UserMessage { .. }))
+            .count(),
+        2
+    );
+    assert!(h.store.pending(&a.id, None).unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn a_manual_compaction_on_an_empty_history_costs_nothing() {
     // One turn: the newest turn is always kept, so there is nothing to summarise. The request
     // is spent without a model call rather than buying a summary of nothing.
@@ -1587,7 +1745,7 @@ async fn a_rewind_releases_the_delivery_it_undid() {
     };
     harness
         .engine
-        .deliver(&harness.agent, delivery.clone())
+        .enqueue(&harness.agent, delivery.clone())
         .unwrap();
     harness.run().await;
 
@@ -1601,7 +1759,7 @@ async fn a_rewind_releases_the_delivery_it_undid() {
         .seq;
     harness.engine.rewind(&session_id, target).unwrap();
 
-    let ack = harness.engine.deliver(&harness.agent, delivery).unwrap();
+    let ack = harness.engine.enqueue(&harness.agent, delivery).unwrap();
     assert!(
         !ack.duplicate,
         "a truncated delivery must be acceptable again"

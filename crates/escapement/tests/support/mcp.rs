@@ -191,7 +191,7 @@ async fn mcp_catalog_is_frozen_in_one_tools_event_and_connections_are_session_sc
     })).unwrap()).await.unwrap();
     for agent in [a, &b.id] {
         h.engine
-            .deliver(
+            .enqueue(
                 agent,
                 Delivery {
                     id: None,

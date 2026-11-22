@@ -239,7 +239,7 @@ async fn turn(
 ) -> Result<(Duration, u64)> {
     let session_id = engine.agent(agent)?.session_id;
     let start = Instant::now();
-    engine.deliver(
+    engine.enqueue(
         agent,
         Delivery {
             id: None,
@@ -726,7 +726,7 @@ async fn storm(options: &Options, engine: &Arc<Engine<HttpFactory>>, report: &mu
                 let runner = engine.clone();
                 let agent_id = agent.id.clone();
                 let run = tokio::spawn(async move {
-                    let delivered = runner.deliver(
+                    let delivered = runner.enqueue(
                         &agent_id,
                         Delivery {
                             id: None,
