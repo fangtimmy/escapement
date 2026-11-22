@@ -592,11 +592,15 @@ impl State {
                     seq,
                     "usage for unknown assistant",
                 )?;
+                // Check before mutating: a rejected append must leave the state untouched,
+                // which is what lets `plan` validate against a copy and `open` replay in
+                // place.
                 require(
-                    self.usage_entries.insert(*assistant),
+                    !self.usage_entries.contains(assistant),
                     seq,
                     "duplicate usage report",
                 )?;
+                self.usage_entries.insert(*assistant);
                 self.usage.input_tokens += report.input_tokens;
                 self.usage.output_tokens += report.output_tokens;
                 self.usage.cache_read_tokens += report.cache_read_tokens;

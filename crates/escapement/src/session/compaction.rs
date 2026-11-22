@@ -223,20 +223,24 @@ fn content_text_len(content: &[Content]) -> usize {
 /// The last observed prompt size is the truth; before any usage has been reported (first
 /// turn, or a provider that never sends usage) fall back to estimating the projection.
 pub fn context_tokens(entries: &[Entry], floor: Seq) -> u32 {
+    // What the next request will carry, as far as the journal can tell: everything from the
+    // floor on. The provider's report is exact but one turn old, so using it alone lets a
+    // turn push the next request past the window before anyone notices.
+    let estimated: u32 = entries
+        .iter()
+        .filter(|entry| entry.seq >= floor)
+        .map(|entry| estimate_tokens(&entry.event))
+        .sum();
     let observed = entries.iter().rev().find_map(|entry| match &entry.event {
         Event::UsageReport { report, .. } => Some(report),
         _ => None,
     });
-    if let Some(report) = observed {
+    let observed = observed.map_or(0, |report| {
         // Cached tokens are still part of the prompt; providers differ on whether they are
         // counted in `input_tokens`, so include both and never under-estimate.
-        return report.input_tokens.saturating_add(report.cache_read_tokens) as u32;
-    }
-    entries
-        .iter()
-        .filter(|entry| entry.seq >= floor)
-        .map(|entry| estimate_tokens(&entry.event))
-        .sum()
+        report.input_tokens.saturating_add(report.cache_read_tokens) as u32
+    });
+    estimated.max(observed)
 }
 
 /// Should the next request be preceded by a compaction?

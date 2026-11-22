@@ -465,7 +465,12 @@ impl Session {
                     seq: entry.seq,
                 });
             }
-            session.append(entry.event, entry.at)?;
+            // Replay is not a candidate append: the journal is already stored, so there is
+            // nothing to roll back and no reason to validate against a copy of the state.
+            // `plan` clones the state on purpose (a failed write must not leave the journal
+            // ahead of storage), which made replaying a journal quadratic in its length.
+            session.state.apply(&entry, &session.limits)?;
+            session.push(entry);
         }
         Ok(session)
     }
@@ -498,14 +503,18 @@ impl Session {
             });
         }
         self.state.apply(&entry, &self.limits)?;
-        if seq == 0
+        self.push(entry);
+        Ok(seq)
+    }
+
+    fn push(&mut self, entry: Entry) {
+        if entry.seq == 0
             && let Event::SessionCreated { id, cwd, .. } = &entry.event
         {
             self.id = id.clone();
             self.cwd = cwd.clone();
         }
         self.entries.push(entry);
-        Ok(seq)
     }
 
     /// Validate and append. A rejected append changes nothing.
