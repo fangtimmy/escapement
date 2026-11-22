@@ -275,6 +275,21 @@ impl Harness {
             .delivery_id
     }
 
+    /// Ask for a compaction. Carries no content: the summary is the model's, not ours.
+    fn compact(&self) {
+        self.engine
+            .deliver(
+                &self.agent,
+                Delivery {
+                    id: None,
+                    inject: Inject::Compact,
+                    content: Vec::new(),
+                    source: Some("test".into()),
+                },
+            )
+            .unwrap();
+    }
+
     fn journal(&self) -> escapement::Session {
         self.engine.load(&self.agent).unwrap()
     }
@@ -1290,4 +1305,239 @@ async fn a_crash_between_inject_and_run_start_is_repaired() {
             ..
         }
     )));
+}
+
+#[tokio::test]
+async fn a_manual_compaction_is_queue_work() {
+    // Small turns and a large window: the automatic trigger never fires, so the only thing
+    // that can move the floor is the request itself.
+    let limits = Limits {
+        keep_recent_tokens: 1,
+        ..Limits::default()
+    };
+    let harness = Harness::with_limits(
+        100_000,
+        limits,
+        vec![
+            Scripted {
+                text: "answer one".into(),
+                prompt_tokens: 1_000,
+                ..Default::default()
+            },
+            Scripted {
+                text: "answer two".into(),
+                prompt_tokens: 1_000,
+                ..Default::default()
+            },
+            Scripted {
+                text: "## Goal\ncompacted on request".into(),
+                prompt_tokens: 1_000,
+                ..Default::default()
+            },
+        ],
+    );
+    harness.deliver(Inject::Turn, "first thing");
+    harness.run().await;
+    harness.deliver(Inject::Turn, "second thing");
+    harness.run().await;
+    assert_eq!(harness.journal().state().floor(), 0);
+
+    harness.compact();
+    harness.run().await;
+
+    let journal = harness.journal();
+    assert!(journal.state().floor() > 0);
+    let summary = journal
+        .entries()
+        .iter()
+        .find_map(|entry| match &entry.event {
+            Event::CompactionEnd {
+                status, summary, ..
+            } if *status == Outcome::Completed => summary.clone(),
+            _ => None,
+        });
+    assert_eq!(summary.as_deref(), Some("## Goal\ncompacted on request"));
+    // The request is consumed by the compaction, not merged into a message.
+    assert!(
+        harness
+            .store
+            .pending(&harness.agent, None)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        journal
+            .entries()
+            .iter()
+            .filter(|entry| matches!(entry.event, Event::UserMessage { .. }))
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn a_manual_compaction_on_an_empty_history_costs_nothing() {
+    // One turn: the newest turn is always kept, so there is nothing to summarise. The request
+    // is spent without a model call rather than buying a summary of nothing.
+    let harness = Harness::new(vec![Scripted {
+        text: "answer one".into(),
+        ..Default::default()
+    }]);
+    harness.deliver(Inject::Turn, "only thing");
+    harness.run().await;
+    harness.compact();
+    harness.run().await;
+
+    // Exactly one request: the turn. The compaction never reached the backend.
+    assert_eq!(harness.requests.lock().unwrap().len(), 1);
+    assert!(
+        harness
+            .store
+            .pending(&harness.agent, None)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(harness.journal().state().floor(), 0);
+}
+
+#[tokio::test]
+async fn a_rewind_cuts_the_journal_at_a_boundary_and_the_agent_runs_on() {
+    let harness = Harness::new(vec![
+        Scripted {
+            text: "answer one".into(),
+            ..Default::default()
+        },
+        Scripted {
+            text: "answer two".into(),
+            ..Default::default()
+        },
+        Scripted {
+            text: "answer three".into(),
+            ..Default::default()
+        },
+    ]);
+    harness.deliver(Inject::Turn, "first thing");
+    harness.run().await;
+    harness.deliver(Inject::Turn, "second thing");
+    harness.run().await;
+
+    let session_id = harness.engine.agent(&harness.agent).unwrap().session_id;
+    let points = harness.engine.checkpoints(&session_id).unwrap();
+    // Start, end of the first run, end of the second.
+    assert_eq!(points.len(), 3);
+    assert_eq!(points[0].kind, "empty");
+    let target = points[1].seq;
+
+    let ack = harness.engine.rewind(&session_id, target).unwrap();
+    assert_eq!(ack.last_seq, target);
+    assert!(ack.removed > 0);
+
+    let journal = harness.engine.session(&session_id).unwrap();
+    assert_eq!(journal.last_seq(), target);
+    assert!(journal.state().is_boundary());
+    assert_eq!(
+        journal
+            .entries()
+            .iter()
+            .filter(|entry| matches!(entry.event, Event::UserMessage { .. }))
+            .count(),
+        1
+    );
+    // Stale running status would make the agent look busy forever.
+    assert_eq!(harness.engine.agent(&harness.agent).unwrap().status, "idle");
+
+    // And the session keeps working from the new head.
+    harness.deliver(Inject::Turn, "third thing");
+    harness.run().await;
+    let journal = harness.journal();
+    assert!(journal.state().is_boundary());
+    assert!(journal.last_seq() > target + 1);
+    assert!(journal.entries().iter().any(|entry| entry.seq > target
+        && matches!(&entry.event, Event::UserMessage { content, .. }
+            if content.iter().any(|part| part.as_text() == Some("third thing")))));
+}
+
+#[tokio::test]
+async fn a_rewind_to_a_half_turn_changes_nothing() {
+    let harness = Harness::new(vec![Scripted {
+        text: "answer one".into(),
+        ..Default::default()
+    }]);
+    harness.deliver(Inject::Turn, "only thing");
+    harness.run().await;
+
+    let session_id = harness.engine.agent(&harness.agent).unwrap().session_id;
+    let journal = harness.engine.session(&session_id).unwrap();
+    let before = journal.entries().len();
+    // The middle of a turn: an assistant without its end.
+    let inside = journal
+        .entries()
+        .iter()
+        .find(|entry| matches!(entry.event, Event::AssistantDelta { .. }))
+        .map(|entry| entry.seq)
+        .unwrap();
+    let error = harness.engine.rewind(&session_id, inside).unwrap_err();
+    assert!(matches!(error, Error::InvalidArgument(_)));
+    assert_eq!(
+        harness.engine.session(&session_id).unwrap().entries().len(),
+        before
+    );
+
+    // The head itself is not a rewind either.
+    let head = journal.last_seq();
+    let error = harness.engine.rewind(&session_id, head).unwrap_err();
+    assert!(matches!(error, Error::InvalidArgument(_)));
+}
+
+#[tokio::test]
+async fn a_rewind_releases_the_delivery_it_undid() {
+    // A delivery whose message was truncated must not stay "consumed": the business has to be
+    // able to send that id again, otherwise a rewind silently eats its outbox entry.
+    let harness = Harness::new(vec![
+        Scripted {
+            text: "answer one".into(),
+            ..Default::default()
+        },
+        Scripted {
+            text: "answer two".into(),
+            ..Default::default()
+        },
+        Scripted {
+            text: "answer two, again".into(),
+            ..Default::default()
+        },
+    ]);
+    harness.deliver(Inject::Turn, "first thing");
+    harness.run().await;
+
+    let id = "dl_replayed";
+    let delivery = Delivery {
+        id: Some(id.into()),
+        inject: Inject::Turn,
+        content: vec![Content::text("second thing")],
+        source: None,
+    };
+    harness
+        .engine
+        .deliver(&harness.agent, delivery.clone())
+        .unwrap();
+    harness.run().await;
+
+    let session_id = harness.engine.agent(&harness.agent).unwrap().session_id;
+    let points = harness.engine.checkpoints(&session_id).unwrap();
+    // The first `turn` checkpoint: right after the first run ended, before "second thing".
+    let target = points
+        .iter()
+        .find(|point| point.kind == "turn")
+        .unwrap()
+        .seq;
+    harness.engine.rewind(&session_id, target).unwrap();
+
+    let ack = harness.engine.deliver(&harness.agent, delivery).unwrap();
+    assert!(
+        !ack.duplicate,
+        "a truncated delivery must be acceptable again"
+    );
+    harness.run().await;
+    assert!(harness.journal().state().is_boundary());
 }

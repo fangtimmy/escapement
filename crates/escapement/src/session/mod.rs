@@ -171,6 +171,17 @@ pub enum Inject {
     Step,
     /// Interrupt the current stream or an interruptible tool, then inject.
     Preempt,
+    /// No message: the next run boundary is spent on a compaction instead of a turn.
+    /// Carries no content, because a summary is written by the model, not the caller.
+    Compact,
+}
+
+impl Inject {
+    /// Does this delivery become a `user.message`? Compaction does not: it is work the
+    /// loop performs at a boundary, and the only thing it consumes is itself.
+    pub fn carries_content(self) -> bool {
+        !matches!(self, Inject::Compact)
+    }
 }
 
 /// Provenance of an injected `user.message`.

@@ -62,6 +62,8 @@ pub struct Delivery {
     #[serde(default)]
     pub id: Option<String>,
     pub inject: Inject,
+    /// Empty only for a compaction, which carries no message.
+    #[serde(default)]
     pub content: Vec<Content>,
     #[serde(default)]
     pub source: Option<String>,
@@ -72,6 +74,24 @@ pub struct DeliverAck {
     pub delivery_id: String,
     pub duplicate: bool,
     pub position: u64,
+}
+
+/// What a rewind did. `last_seq` is the new head, so a caller can tell the journal it now
+/// holds from the one it asked about.
+#[derive(Clone, Debug, Serialize)]
+pub struct RewindAck {
+    pub session_id: String,
+    pub last_seq: u64,
+    pub removed: usize,
+}
+
+/// A position a session can be rewound to: a boundary the journal can stand on.
+#[derive(Clone, Debug, Serialize)]
+pub struct Checkpoint {
+    pub seq: u64,
+    pub at: String,
+    /// `empty` (the session, before its first turn) or `turn` (right after a run ended).
+    pub kind: &'static str,
 }
 
 /// Builds the network backend for one provider row. A factory (rather than a single
@@ -355,8 +375,16 @@ impl<F: BackendFactory> Engine<F> {
     pub fn deliver(&self, agent_id: &str, delivery: Delivery) -> Result<DeliverAck> {
         // Existence check only; the status is deliberately not read here (see below).
         self.agent(agent_id)?;
-        if delivery.content.is_empty() {
-            return Err(Error::InvalidArgument("empty delivery".into()));
+        // A compaction carries no message: the summary is written by the model, at a boundary,
+        // from history that already exists.
+        if delivery.inject.carries_content() {
+            if delivery.content.is_empty() {
+                return Err(Error::InvalidArgument("empty delivery".into()));
+            }
+        } else if !delivery.content.is_empty() {
+            return Err(Error::InvalidArgument(
+                "a compaction delivery carries no content".into(),
+            ));
         }
         let id = delivery.id.unwrap_or_else(|| self.next_id("dl"));
         let journal = self.load(agent_id)?;
@@ -400,6 +428,114 @@ impl<F: BackendFactory> Engine<F> {
         }
     }
 
+    /// Positions this session can be rewound to.
+    ///
+    /// A boundary is either the very start or the end of a run — the only places the journal
+    /// can be cut without leaving a half turn behind (an assistant without its end, a call
+    /// without its result, a compaction without its summary).
+    pub fn checkpoints(&self, session_id: &str) -> Result<Vec<Checkpoint>> {
+        let journal = self.session(session_id)?;
+        let mut points: Vec<Checkpoint> = Vec::new();
+        // The last configuration event seen so far. Configuration must survive a rewind, so
+        // the earliest position a caller may return to is "everything configured, no message
+        // yet" — not seq 0, which would leave a session that cannot compile a request.
+        let mut config_head = 0;
+        for entry in journal.entries() {
+            match &entry.event {
+                Event::SessionCreated { .. }
+                | Event::ProviderModelChanged { .. }
+                | Event::ReasoningChanged { .. }
+                | Event::InstructionsChanged { .. }
+                | Event::ToolsChanged { .. } => config_head = entry.seq,
+                Event::RunEnd { .. } => {
+                    if points.is_empty() && config_head < entry.seq {
+                        points.push(Checkpoint {
+                            seq: config_head,
+                            at: entry.at.clone(),
+                            kind: "empty",
+                        });
+                    }
+                    points.push(Checkpoint {
+                        seq: entry.seq,
+                        at: entry.at.clone(),
+                        kind: "turn",
+                    });
+                }
+                _ => {}
+            }
+        }
+        Ok(points)
+    }
+
+    /// Cut the journal back to `to_seq` and forget everything after it.
+    ///
+    /// The journal is the source of truth, so this does not hide a tail: it deletes it, and the
+    /// queue is reconciled with the result (see `Store::rewind_session`). Usage totals are
+    /// deliberately **not** rolled back — they record money already spent, which a rewind
+    /// cannot unspend.
+    pub fn rewind(&self, session_id: &str, to_seq: u64) -> Result<RewindAck> {
+        let agent_id = self.session_of(session_id)?.ok_or(Error::NotFound)?;
+        if self.is_running(&agent_id) {
+            return Err(Error::Conflict("agent is running".into()));
+        }
+        let journal = self.session(session_id)?;
+        if to_seq >= journal.last_seq() {
+            return Err(Error::InvalidArgument(
+                "to_seq is not behind the journal head".into(),
+            ));
+        }
+        let kept: Vec<_> = journal
+            .entries()
+            .iter()
+            .filter(|entry| entry.seq <= to_seq)
+            .cloned()
+            .collect();
+        // Replaying the prefix is the cheapest honest test of "can the journal stand here?":
+        // every append-time invariant runs again, and `is_boundary` answers whether a run could
+        // start from it.
+        let truncated = Session::open(session_id, kept, self.limits.clone())?;
+        if !truncated.state().is_boundary() {
+            return Err(Error::InvalidArgument(format!(
+                "seq {to_seq} is not a turn boundary"
+            )));
+        }
+        // Configuration is not history: dropping it would leave a session that no request can
+        // be compiled for, which is never what "go back" means.
+        if truncated.state().config().is_none() {
+            return Err(Error::InvalidArgument(
+                "rewinding this far would drop the session's configuration".into(),
+            ));
+        }
+        let removed = self.store.rewind_session(session_id, &agent_id, to_seq)?;
+        self.refresh_preview(&agent_id, &truncated)?;
+        self.store.set_status(&agent_id, "idle")?;
+        self.store.touch_agent(&agent_id)?;
+        Ok(RewindAck {
+            session_id: session_id.to_string(),
+            last_seq: to_seq,
+            removed,
+        })
+    }
+
+    /// The preview is derived from the journal tail, so it has to follow a rewind.
+    fn refresh_preview(&self, agent_id: &str, journal: &Session) -> Result<()> {
+        let mut text = String::new();
+        for entry in journal.entries().iter().rev() {
+            match &entry.event {
+                Event::AssistantDelta { text: delta, .. } => text.insert_str(0, delta),
+                Event::AssistantStart { .. } => break,
+                _ => {}
+            }
+        }
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return self.store.clear_preview(agent_id);
+        }
+        let preview: String = trimmed.chars().take(280).collect();
+        self.store
+            .set_preview(agent_id, journal.last_seq(), "assistant", &preview)
+    }
+
     /// Does the session's model accept images? Unknown configuration counts as no.
     fn supports_images(&self, journal: &Session) -> bool {
         journal
@@ -435,7 +571,9 @@ impl<F: BackendFactory> Engine<F> {
 
         let result = loop {
             match self.run_inner(agent_id).await {
-                Ok(()) => match self.store.pending(agent_id, Some(&[Inject::Turn])) {
+                // Any unconsumed work means another pass, compaction included: it is queue
+                // work like any other, only it produces no message.
+                Ok(()) => match self.store.pending(agent_id, None) {
                     Ok(pending) if !pending.is_empty() => continue,
                     Ok(_) => break Ok(()),
                     Err(error) => break Err(error),
@@ -480,20 +618,22 @@ impl<F: BackendFactory> Engine<F> {
             // 1. Open a run when there is work of any kind waiting.
             if journal.state().run().is_none() {
                 let pending = self.store.pending(agent_id, None)?;
+                // A manual compaction is a boundary task, not a turn: it runs here, where a
+                // run may legally start, and the only thing it consumes is itself.
+                if pending
+                    .iter()
+                    .any(|delivery| !delivery.inject.carries_content())
+                {
+                    self.manual_compact(&mut journal, agent_id, &pending)
+                        .await?;
+                    continue;
+                }
                 if pending.is_empty() {
                     break;
                 }
                 // Compact before opening the run: a summary produced mid-run would change
                 // the context under an open turn.
-                let provider_model = journal.state().provider_model_id().ok_or(Error::Invalid {
-                    seq: journal.last_seq(),
-                    reason: "configuration incomplete",
-                })?;
-                let row = self
-                    .store
-                    .get_provider_model(provider_model)?
-                    .ok_or(Error::NotFound)?;
-                let info = ModelInfo::from_metadata(&row.metadata);
+                let (row, info) = self.model_row(&journal)?;
                 if session::should_compact(
                     journal.entries(),
                     journal.state().floor(),
@@ -506,6 +646,7 @@ impl<F: BackendFactory> Engine<F> {
                 ) {
                     self.compact(&mut journal, agent_id, &row, &info, keep)
                         .await?;
+                    self.store.set_status(agent_id, "idle")?;
                 }
                 self.inject(&mut journal, agent_id, &pending)?;
                 self.commit(&mut journal, agent_id, Event::RunStart { compact: false })?;
@@ -527,15 +668,7 @@ impl<F: BackendFactory> Engine<F> {
                 seq: journal.last_seq(),
                 reason: "configuration incomplete",
             })?;
-            let provider_model = journal.state().provider_model_id().ok_or(Error::Invalid {
-                seq: journal.last_seq(),
-                reason: "configuration incomplete",
-            })?;
-            let row = self
-                .store
-                .get_provider_model(provider_model)?
-                .ok_or(Error::NotFound)?;
-            let info = ModelInfo::from_metadata(&row.metadata);
+            let (row, info) = self.model_row(&journal)?;
             let snapshot = info.snapshot(row.id);
             let compiled = compile(
                 journal.entries(),
@@ -838,6 +971,20 @@ impl<F: BackendFactory> Engine<F> {
         result
     }
 
+    /// The provider row and its metadata, which every request needs.
+    fn model_row(&self, journal: &Session) -> Result<(ProviderModelRow, ModelInfo)> {
+        let provider_model = journal.state().provider_model_id().ok_or(Error::Invalid {
+            seq: journal.last_seq(),
+            reason: "configuration incomplete",
+        })?;
+        let row = self
+            .store
+            .get_provider_model(provider_model)?
+            .ok_or(Error::NotFound)?;
+        let info = ModelInfo::from_metadata(&row.metadata);
+        Ok((row, info))
+    }
+
     /// Replace history before `keep_from` with a summary.
     ///
     /// A compaction is a real run in the journal (`compact: true`, purpose `compaction`),
@@ -1014,6 +1161,39 @@ impl<F: BackendFactory> Engine<F> {
         journal.commit(entry)
     }
 
+    /// Do what the caller asked for at a boundary: compact now, whatever the context size says.
+    ///
+    /// The request is consumed whether or not there was anything to summarise — an empty
+    /// compaction would cost a model call and produce a summary of nothing, which reads like
+    /// preserved history. A cancelled compaction leaves the request queued so the next `start`
+    /// retries it, and a failed one is consumed (the journal holds `compaction.end{failed}`).
+    async fn manual_compact(
+        &self,
+        journal: &mut Session,
+        agent_id: &str,
+        pending: &[StoredDelivery],
+    ) -> Result<()> {
+        let asked: Vec<&StoredDelivery> = pending
+            .iter()
+            .filter(|delivery| !delivery.inject.carries_content())
+            .collect();
+        let (row, info) = self.model_row(journal)?;
+        // `keep_from` is the same rule the automatic trigger uses: the newest turn is always
+        // kept, so "nothing droppable" means there is no conversation to summarise yet.
+        if let Some(keep) = session::keep_from(
+            journal.entries(),
+            journal.state().floor(),
+            self.limits.keep_recent_tokens,
+        ) {
+            self.compact(journal, agent_id, &row, &info, keep).await?;
+        }
+        for delivery in asked {
+            self.store.consume(agent_id, &delivery.id)?;
+        }
+        self.store.set_status(agent_id, "idle")?;
+        Ok(())
+    }
+
     /// Merge deliveries into one `user.message`, recording the first id as the delivery
     /// reference (idempotency) and consuming all of them atomically.
     fn inject(
@@ -1022,6 +1202,11 @@ impl<F: BackendFactory> Engine<F> {
         agent_id: &str,
         deliveries: &[StoredDelivery],
     ) -> Result<()> {
+        // Compaction deliveries carry no message; they are consumed by the compaction itself.
+        let deliveries: Vec<&StoredDelivery> = deliveries
+            .iter()
+            .filter(|delivery| delivery.inject.carries_content())
+            .collect();
         if deliveries.is_empty() {
             return Ok(());
         }

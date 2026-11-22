@@ -347,6 +347,17 @@ impl Store {
         Ok(())
     }
 
+    /// Forget the preview. It is derived from the journal tail, so a session that no longer
+    /// has a tail must not keep advertising one.
+    pub fn clear_preview(&self, id: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE agents SET preview_seq = NULL, preview_text = NULL WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(())
+    }
+
     pub fn add_usage(
         &self,
         id: &str,
@@ -404,6 +415,32 @@ impl Store {
         tx.execute("DELETE FROM inbox WHERE agent_id = ?1", params![agent_id])?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Truncate a journal to `to_seq`, discarding every entry after it.
+    ///
+    /// The append-only rule survives this because the journal that remains is still the whole
+    /// truth: nothing refers to a seq that is gone. Two derived things are repaired here so a
+    /// rewind cannot leave the queue lying about what happened:
+    ///
+    /// - a delivery whose `user.message` was truncated is no longer consumed, so its row is
+    ///   dropped and the business is free to deliver that id again;
+    /// - pending deliveries (never journalled) are left alone.
+    ///
+    /// Callers must have established that `to_seq` is a boundary; this layer only moves rows.
+    pub fn rewind_session(&self, session_id: &str, agent_id: &str, to_seq: u64) -> Result<usize> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let removed = tx.execute(
+            "DELETE FROM entries WHERE session_id = ?1 AND seq > ?2",
+            params![session_id, to_seq as i64],
+        )?;
+        tx.execute(
+            "DELETE FROM inbox WHERE agent_id = ?1 AND consumed_seq > ?2",
+            params![agent_id, to_seq as i64],
+        )?;
+        tx.commit()?;
+        Ok(removed)
     }
 
     // --------------------------------------------------------------- entries
@@ -734,6 +771,7 @@ fn inject_str(inject: Inject) -> &'static str {
         Inject::Turn => "turn",
         Inject::Step => "step",
         Inject::Preempt => "preempt",
+        Inject::Compact => "compact",
     }
 }
 
@@ -742,6 +780,7 @@ fn parse_inject(value: &str) -> Result<Inject> {
         "turn" => Ok(Inject::Turn),
         "step" => Ok(Inject::Step),
         "preempt" => Ok(Inject::Preempt),
+        "compact" => Ok(Inject::Compact),
         other => Err(Error::Store(format!("unknown inject value {other}"))),
     }
 }

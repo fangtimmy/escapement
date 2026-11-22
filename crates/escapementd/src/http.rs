@@ -54,6 +54,8 @@ pub fn router(ctx: Ctx) -> Router {
         .route("/sessions/{id}", get(get_session))
         .route("/sessions/{id}/events", get(list_events))
         .route("/sessions/{id}/messages", get(list_messages))
+        .route("/sessions/{id}/checkpoints", get(list_checkpoints))
+        .route("/sessions/{id}/rewind", post(rewind_session))
         .route("/sessions/{id}/usage", get(get_usage))
         .route("/sessions/{id}/stream", get(stream))
         .route_layer(middleware::from_fn_with_state(ctx.clone(), auth))
@@ -368,7 +370,8 @@ async fn deliver(
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let inject = body.inject;
     let ack = ctx.engine.deliver(&id, body)?;
-    if inject == Inject::Turn && !ack.duplicate {
+    // A compaction opens no run of its own, but it is queue work: something has to pick it up.
+    if (inject == Inject::Turn || inject == Inject::Compact) && !ack.duplicate {
         spawn_run(ctx.engine.clone(), id);
     }
     Ok((
@@ -497,6 +500,34 @@ async fn list_messages(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiRes
         "tools": tools,
         "max_output_tokens": max_output_tokens,
     })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RewindBody {
+    to_seq: u64,
+}
+
+/// Every position this session can be rewound to: the start, and the end of each run.
+///
+/// Derived from the journal on demand — a checkpoint list is a view, not a record, so it can
+/// never be stale.
+async fn list_checkpoints(
+    State(ctx): State<Ctx>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let points = ctx.engine.checkpoints(&id)?;
+    Ok(Json(json!({ "items": points })))
+}
+
+/// Cut the journal back to `to_seq`, deleting everything after it.
+///
+async fn rewind_session(
+    State(ctx): State<Ctx>,
+    Path(id): Path<String>,
+    Json(body): Json<RewindBody>,
+) -> ApiResult<Json<Value>> {
+    let ack = ctx.engine.rewind(&id, body.to_seq)?;
+    Ok(Json(serde_json::to_value(ack)?))
 }
 
 async fn get_usage(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
