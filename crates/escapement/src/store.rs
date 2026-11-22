@@ -71,9 +71,27 @@ CREATE TABLE IF NOT EXISTS inbox (
   content     TEXT NOT NULL,
   source      TEXT,
   accepted_at TEXT NOT NULL,
+  -- Set when the delivery has been journalled. The row is kept rather than deleted so the
+  -- primary key stays a durable idempotency gate: two concurrent `deliver` calls with the same
+  -- id can never both be "fresh", even if the journal entry is written in between.
+  consumed_seq INTEGER,
   PRIMARY KEY (agent_id, delivery_id)
 );
 "#;
+
+/// Bring an existing database up to the current schema. `CREATE TABLE IF NOT EXISTS` does not
+/// add columns, and a journal written by the previous version must still open.
+fn migrate(conn: &Connection) -> Result<()> {
+    let has_column: bool = conn
+        .prepare("SELECT 1 FROM pragma_table_info('inbox') WHERE name = 'consumed_seq'")?
+        .exists([])?;
+    if !has_column {
+        // Rows already consumed under the old scheme were deleted, so nothing needs backfill:
+        // whatever is left in the table was still pending.
+        conn.execute("ALTER TABLE inbox ADD COLUMN consumed_seq INTEGER", [])?;
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AgentRow {
@@ -179,6 +197,7 @@ impl Store {
             "PRAGMA journal_mode = WAL;\nPRAGMA synchronous = NORMAL;\nPRAGMA foreign_keys = ON;",
         )?;
         conn.execute_batch(SCHEMA)?;
+        migrate(&conn)?;
         Ok(Store {
             conn: Mutex::new(conn),
         })
@@ -187,6 +206,7 @@ impl Store {
     pub fn in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA)?;
+        migrate(&conn)?;
         Ok(Store {
             conn: Mutex::new(conn),
         })
@@ -444,8 +464,9 @@ impl Store {
         )?;
         for delivery_id in delivery_ids {
             tx.execute(
-                "DELETE FROM inbox WHERE agent_id = ?1 AND delivery_id = ?2",
-                params![agent_id, delivery_id],
+                "UPDATE inbox SET consumed_seq = ?3
+                 WHERE agent_id = ?1 AND delivery_id = ?2",
+                params![agent_id, delivery_id, entry.seq as i64],
             )?;
         }
         tx.execute(
@@ -511,6 +532,24 @@ impl Store {
         Ok(seq as u64)
     }
 
+    /// `PRAGMA integrity_check`, for operators and for the stress harness: a journal that
+    /// cannot be read is not a journal, and nothing else in the system would notice.
+    pub fn integrity_check(&self) -> Result<bool> {
+        let conn = self.lock();
+        let result: String = conn.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+        Ok(result == "ok")
+    }
+
+    /// Startup housekeeping: a daemon owns its data directory, so nothing can legitimately be
+    /// `running` before it serves its first request.
+    pub fn clear_running_status(&self) -> Result<usize> {
+        let conn = self.lock();
+        Ok(conn.execute(
+            "UPDATE agents SET status = 'idle' WHERE status = 'running'",
+            [],
+        )?)
+    }
+
     pub fn agent_of_session(&self, session_id: &str) -> Result<Option<String>> {
         let conn = self.lock();
         Ok(conn
@@ -550,7 +589,7 @@ impl Store {
         let conn = self.lock();
         let mut stmt = conn.prepare(
             "SELECT delivery_id, inject, content, source, accepted_at
-             FROM inbox WHERE agent_id = ?1 ORDER BY rowid ASC",
+             FROM inbox WHERE agent_id = ?1 AND consumed_seq IS NULL ORDER BY rowid ASC",
         )?;
         let rows = stmt
             .query_map(params![agent_id], |row| {
@@ -582,10 +621,13 @@ impl Store {
         Ok(deliveries)
     }
 
+    /// Mark a delivery as journalled. The row stays, so a later `deliver` with the same id is
+    /// still recognised as a duplicate.
     pub fn consume(&self, agent_id: &str, delivery_id: &str) -> Result<()> {
         let conn = self.lock();
         conn.execute(
-            "DELETE FROM inbox WHERE agent_id = ?1 AND delivery_id = ?2",
+            "UPDATE inbox SET consumed_seq = COALESCE(consumed_seq, 0)
+             WHERE agent_id = ?1 AND delivery_id = ?2",
             params![agent_id, delivery_id],
         )?;
         Ok(())

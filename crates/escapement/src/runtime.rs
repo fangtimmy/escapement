@@ -992,16 +992,28 @@ impl<F: BackendFactory> Engine<F> {
         if deliveries.is_empty() {
             return Ok(());
         }
-        let mut content = Vec::new();
+        // A delivery whose id is already in the journal has been consumed, whatever the queue
+        // says. Skipping it here rather than recording a second `user.message` is what keeps a
+        // stale queue row from turning into a session that can never run again.
+        let mut fresh = Vec::with_capacity(deliveries.len());
         for delivery in deliveries {
+            if journal.state().delivered(&delivery.id) {
+                self.store.consume(agent_id, &delivery.id)?;
+            } else {
+                fresh.push(delivery);
+            }
+        }
+        if fresh.is_empty() {
+            return Ok(());
+        }
+        let mut content = Vec::new();
+        for delivery in &fresh {
             content.extend(delivery.content.iter().cloned());
         }
-        let source = deliveries
-            .iter()
-            .find_map(|delivery| delivery.source.clone());
+        let source = fresh.iter().find_map(|delivery| delivery.source.clone());
         let reference = DeliveryRef {
-            id: deliveries[0].id.clone(),
-            inject: deliveries[0].inject,
+            id: fresh[0].id.clone(),
+            inject: fresh[0].inject,
         };
         let event = Event::UserMessage {
             content,
@@ -1009,10 +1021,7 @@ impl<F: BackendFactory> Engine<F> {
             delivery: Some(reference),
         };
         let entry = journal.plan(event, now())?;
-        let ids: Vec<&str> = deliveries
-            .iter()
-            .map(|delivery| delivery.id.as_str())
-            .collect();
+        let ids: Vec<&str> = fresh.iter().map(|delivery| delivery.id.as_str()).collect();
         self.store
             .append_consuming(journal.id(), agent_id, &entry, &ids)?;
         journal.commit(entry)?;

@@ -1146,3 +1146,61 @@ fn a_scripted_finish_is_irrelevant_but_the_type_checks() {
         Finish::Error,
     ];
 }
+
+#[tokio::test]
+async fn one_delivery_id_is_accepted_once_even_under_concurrency() {
+    // Regression: deliver used to check the journal and insert into the inbox as two separate
+    // steps, so two callers could both be "fresh". The loser's row then could never be consumed
+    // (a second user.message with the same delivery id is illegal), which wedged the agent in
+    // error with a row in its inbox forever.
+    let harness = Harness::new(vec![Scripted {
+        text: "ok".into(),
+        ..Default::default()
+    }]);
+    let engine = harness.engine.clone();
+    let agent = harness.agent.clone();
+    let mut handles = Vec::new();
+    for _ in 0..24 {
+        let engine = engine.clone();
+        let agent = agent.clone();
+        handles.push(std::thread::spawn(move || {
+            engine
+                .deliver(
+                    &agent,
+                    Delivery {
+                        id: Some("dl_same".into()),
+                        inject: Inject::Turn,
+                        content: vec![Content::text("one message only")],
+                        source: None,
+                    },
+                )
+                .unwrap()
+                .duplicate
+        }));
+    }
+    let duplicates: Vec<bool> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert_eq!(
+        duplicates.iter().filter(|duplicate| !**duplicate).count(),
+        1,
+        "{duplicates:?}"
+    );
+
+    harness.run().await;
+    let messages = harness
+        .journal()
+        .entries()
+        .iter()
+        .filter(|entry| matches!(entry.event, Event::UserMessage { .. }))
+        .count();
+    assert_eq!(messages, 1);
+    assert_eq!(harness.agent_row().status, "idle");
+    // The queue row stays behind, marked consumed: the delivery id stays spent, so the gate is
+    // durable rather than a window between a read and a write.
+    assert!(
+        harness
+            .store
+            .pending(&harness.agent, None)
+            .unwrap()
+            .is_empty()
+    );
+}
