@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, HashSet};
 use crate::{Error, Limits, Result};
 
 use super::{
-    schema, Call, CallRef, ConfigRefs, Content, DeliveryRef, Event, Outcome, Purpose, Seq, ToolDecl,
-    ToolOutcome, UsageReport,
+    Call, CallRef, ConfigRefs, Content, DeliveryRef, Event, Outcome, Purpose, Seq, ToolDecl,
+    ToolOutcome, UsageReport, schema,
 };
 
 /// Two levels of boundary. A *turn* boundary is the only place new input may enter
@@ -299,9 +299,8 @@ impl State {
                 for tool in tools {
                     require(!tool.name.trim().is_empty(), seq, "empty tool name")?;
                     require(seen.insert(tool.name.as_str()), seq, "duplicate tool name")?;
-                    schema::validate_declaration(&tool.parameters).map_err(|reason| {
-                        Error::Invalid { seq, reason }
-                    })?;
+                    schema::validate_declaration(&tool.parameters)
+                        .map_err(|reason| Error::Invalid { seq, reason })?;
                 }
                 self.tools = Some(seq);
                 self.tool_decls = tools.clone();
@@ -337,11 +336,7 @@ impl State {
                     seq,
                     "run starts inside a compaction",
                 )?;
-                require(
-                    *compact || self.has_input,
-                    seq,
-                    "run starts without input",
-                )?;
+                require(*compact || self.has_input, seq, "run starts without input")?;
                 self.run = Some(seq);
                 self.run_progress = false;
                 self.has_input = false;
@@ -354,7 +349,11 @@ impl State {
                 require(self.open_run(seq)? == *run, seq, "wrong run")?;
                 require(self.is_turn_boundary(), seq, "run ends inside a turn")?;
                 if *status == Outcome::Completed {
-                    require(self.run_progress, seq, "completed run without a completed turn")?;
+                    require(
+                        self.run_progress,
+                        seq,
+                        "completed run without a completed turn",
+                    )?;
                 }
                 self.run = None;
                 self.run_progress = false;
@@ -370,8 +369,16 @@ impl State {
                 require(self.open_run(seq)? == *run, seq, "wrong run")?;
                 require(self.assistant.is_none(), seq, "assistant already active")?;
                 require(self.thinking.is_none(), seq, "thinking already active")?;
-                require(self.is_turn_boundary(), seq, "turn starts before tools settle")?;
-                require(*context < seq, seq, "context must reference an earlier entry")?;
+                require(
+                    self.is_turn_boundary(),
+                    seq,
+                    "turn starts before tools settle",
+                )?;
+                require(
+                    *context < seq,
+                    seq,
+                    "context must reference an earlier entry",
+                )?;
                 let current = self.config().ok_or(Error::Invalid {
                     seq,
                     reason: "configuration incomplete",
@@ -424,18 +431,11 @@ impl State {
                     "wrong active assistant",
                 )?;
                 require(!text.is_empty(), seq, "empty delta")?;
-                require_limit(
-                    text.len() <= limits.max_delta_bytes,
+                require_limit(text.len() <= limits.max_delta_bytes, seq, "delta bytes")?;
+                let turn = self.assistants.get(assistant).ok_or(Error::Invalid {
                     seq,
-                    "delta bytes",
-                )?;
-                let turn = self
-                    .assistants
-                    .get(assistant)
-                    .ok_or(Error::Invalid {
-                        seq,
-                        reason: "unknown assistant",
-                    })?;
+                    reason: "unknown assistant",
+                })?;
                 require_limit(
                     turn.generated + text.len() <= limits.max_assistant_bytes,
                     seq,
@@ -467,11 +467,7 @@ impl State {
                     .unwrap_or(false);
                 let mut wire_ids = Vec::with_capacity(calls.len());
                 for call in calls {
-                    require(
-                        !call.name.trim().is_empty(),
-                        seq,
-                        "empty tool name in call",
-                    )?;
+                    require(!call.name.trim().is_empty(), seq, "empty tool name in call")?;
                     require(
                         call.arguments.is_object(),
                         seq,
@@ -539,7 +535,11 @@ impl State {
                 self.thinking = Some(seq);
             }
             Event::ThinkingDelta { thinking, text } => {
-                require(self.thinking == Some(*thinking), seq, "wrong active thinking")?;
+                require(
+                    self.thinking == Some(*thinking),
+                    seq,
+                    "wrong active thinking",
+                )?;
                 require(!text.is_empty(), seq, "empty thinking delta")?;
                 require_limit(text.len() <= limits.max_delta_bytes, seq, "delta bytes")?;
                 let assistant = self.assistant.ok_or(Error::Invalid {
@@ -565,7 +565,11 @@ impl State {
                 status,
                 elapsed_ms: _,
             } => {
-                require(self.thinking == Some(*thinking), seq, "wrong active thinking")?;
+                require(
+                    self.thinking == Some(*thinking),
+                    seq,
+                    "wrong active thinking",
+                )?;
                 if *status != Outcome::Completed {
                     let assistant = self.assistant.ok_or(Error::Invalid {
                         seq,
@@ -646,7 +650,11 @@ impl State {
 
             Event::CompactionStart { context, keep_from } => {
                 require(self.is_boundary(), seq, "compaction starts mid-run")?;
-                require(*context < seq, seq, "context must reference an earlier entry")?;
+                require(
+                    *context < seq,
+                    seq,
+                    "context must reference an earlier entry",
+                )?;
                 if let Some(keep_from) = keep_from {
                     require(*keep_from < seq, seq, "keep_from must be earlier")?;
                 }
@@ -659,9 +667,17 @@ impl State {
                 summary,
                 elapsed_ms: _,
             } => {
-                require(self.compaction == Some(*compaction), seq, "no compaction open")?;
+                require(
+                    self.compaction == Some(*compaction),
+                    seq,
+                    "no compaction open",
+                )?;
                 require(self.run.is_none(), seq, "compaction ends inside a run")?;
-                require(self.is_turn_boundary(), seq, "compaction ends inside a turn")?;
+                require(
+                    self.is_turn_boundary(),
+                    seq,
+                    "compaction ends inside a turn",
+                )?;
                 require(
                     *status == Outcome::Completed || summary.is_none(),
                     seq,
@@ -706,13 +722,9 @@ impl State {
 
     /// Calls of the current batch, in order.
     pub fn batch_calls(&self) -> Option<(Seq, Vec<Call>, Vec<bool>)> {
-        self.batch.as_ref().map(|batch| {
-            (
-                batch.assistant,
-                batch.calls.clone(),
-                batch.settled.clone(),
-            )
-        })
+        self.batch
+            .as_ref()
+            .map(|batch| (batch.assistant, batch.calls.clone(), batch.settled.clone()))
     }
 
     pub fn active_tool(&self) -> Option<usize> {
@@ -745,11 +757,7 @@ fn validate_content(content: &[Content], seq: Seq, limits: &Limits) -> Result<()
                     "unsupported image mime type",
                 )?;
                 require(!data.is_empty(), seq, "empty image data")?;
-                require_limit(
-                    data.len() <= limits.max_image_bytes * 2,
-                    seq,
-                    "image bytes",
-                )?;
+                require_limit(data.len() <= limits.max_image_bytes * 2, seq, "image bytes")?;
                 total += data.len();
             }
         }
@@ -759,6 +767,8 @@ fn validate_content(content: &[Content], seq: Seq, limits: &Limits) -> Result<()
 }
 
 fn validate_arguments_size(arguments: &serde_json::Value, seq: Seq, limits: &Limits) -> Result<()> {
-    let len = serde_json::to_vec(arguments).map(|v| v.len()).unwrap_or(usize::MAX);
+    let len = serde_json::to_vec(arguments)
+        .map(|v| v.len())
+        .unwrap_or(usize::MAX);
     require_limit(len <= limits.max_delta_bytes * 4, seq, "arguments bytes")
 }

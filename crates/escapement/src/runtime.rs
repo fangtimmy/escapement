@@ -18,11 +18,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::environment::{EnvSpec, LocalEnvironment};
+use crate::environment::{EnvSpec, Environment};
 use crate::provider::{Cancel, ChatBackend, Completion, Delta, Gateway, ModelInfo, StreamSink};
 use crate::session::{
-    self, compile, Call, CallRef, Content, DeliveryRef, Effect, Event, Finish, Inject, Outcome,
-    Purpose, Seq, Session, ToolDecl, ToolOutcome, FORMAT_VERSION,
+    self, Call, CallRef, Content, DeliveryRef, Effect, Event, FORMAT_VERSION, Finish, Inject,
+    Outcome, Purpose, Seq, Session, ToolDecl, ToolOutcome, compile,
 };
 use crate::store::{AgentRow, Cursor, ProviderModelRow, Store, StoredDelivery, UsageTotals};
 use crate::tools::{self};
@@ -39,6 +39,11 @@ pub struct CreateAgent {
     pub tools: Option<Vec<ToolDecl>>,
     #[serde(default)]
     pub cwd: Option<String>,
+    /// `{"kind":"local"}` or `{"kind":"docker","image":"..."}`. Immutable after
+    /// creation: changing where an agent's tools run mid-life would make its journal
+    /// impossible to explain.
+    #[serde(default)]
+    pub environment: Option<Value>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -83,7 +88,13 @@ impl BackendFactory for HttpFactory {
     type Backend = Gateway;
 
     fn build(&self, row: &ProviderModelRow) -> Result<Gateway> {
-        Gateway::new(row.id, &row.base_url, &row.api_key, &row.model, &row.metadata)
+        Gateway::new(
+            row.id,
+            &row.base_url,
+            &row.api_key,
+            &row.model,
+            &row.metadata,
+        )
     }
 }
 
@@ -98,12 +109,7 @@ pub struct Engine<F: BackendFactory> {
 }
 
 impl<F: BackendFactory> Engine<F> {
-    pub fn new(
-        store: Store,
-        factory: F,
-        limits: Limits,
-        data_dir: impl Into<PathBuf>,
-    ) -> Self {
+    pub fn new(store: Store, factory: F, limits: Limits, data_dir: impl Into<PathBuf>) -> Self {
         Self::with_store(Arc::new(store), factory, limits, data_dir)
     }
 
@@ -142,7 +148,10 @@ impl<F: BackendFactory> Engine<F> {
         hasher.update(nanos.to_le_bytes());
         hasher.update(counter.to_le_bytes());
         let digest = hasher.finalize();
-        let hex: String = digest[..8].iter().map(|byte| format!("{byte:02x}")).collect();
+        let hex: String = digest[..8]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
         format!("{prefix}_{hex}")
     }
 
@@ -171,6 +180,11 @@ impl<F: BackendFactory> Engine<F> {
                 .to_string()
         });
         std::fs::create_dir_all(&cwd)?;
+        let env = input
+            .environment
+            .unwrap_or_else(|| serde_json::json!({ "kind": "local" }));
+        // Reject an unusable environment at creation, not on the first tool call.
+        env_spec(&cwd, &env)?;
 
         let mut journal = Session::create(&session_id, &cwd, &now, self.limits.clone())?;
         journal.append(
@@ -179,7 +193,12 @@ impl<F: BackendFactory> Engine<F> {
             },
             now.clone(),
         )?;
-        journal.append(Event::ReasoningChanged { effort: input.reasoning }, now.clone())?;
+        journal.append(
+            Event::ReasoningChanged {
+                effort: input.reasoning,
+            },
+            now.clone(),
+        )?;
         journal.append(
             Event::InstructionsChanged {
                 text: input.instructions,
@@ -204,7 +223,7 @@ impl<F: BackendFactory> Engine<F> {
             id,
             name: input.name,
             cwd,
-            env: serde_json::json!({ "kind": "local" }),
+            env,
             session_id,
             status: "idle".into(),
             created_at: now.clone(),
@@ -276,6 +295,18 @@ impl<F: BackendFactory> Engine<F> {
         self.store.delete_agent(agent_id)
     }
 
+    /// Release what outlives a run. Called by the daemon on delete; a container is not a
+    /// source of truth, so failing to settle must not fail the delete.
+    pub async fn settle(&self, agent: &AgentRow) -> Result<()> {
+        let env = Environment::prepare(
+            env_spec(&agent.cwd, &agent.env)?,
+            self.data_dir.join("tool-output").join(&agent.session_id),
+            Cancel::default(),
+        )
+        .await?;
+        env.settle().await
+    }
+
     pub fn agent(&self, agent_id: &str) -> Result<AgentRow> {
         self.store.get_agent(agent_id)?.ok_or(Error::NotFound)
     }
@@ -327,10 +358,15 @@ impl<F: BackendFactory> Engine<F> {
                 position: 0,
             });
         }
+        // Normalize images here, not at compile time: what is stored is what the model
+        // sees, and a model without image input gets a placeholder instead of a 400.
+        let supports_images = self.supports_images(&journal);
+        let content =
+            crate::ingress::normalize_all(&delivery.content, supports_images, &self.limits);
         let stored = StoredDelivery {
             id: id.clone(),
             inject: delivery.inject,
-            content: delivery.content,
+            content,
             source: delivery.source,
             accepted_at: now(),
         };
@@ -353,12 +389,19 @@ impl<F: BackendFactory> Engine<F> {
         }
     }
 
+    /// Does the session's model accept images? Unknown configuration counts as no.
+    fn supports_images(&self, journal: &Session) -> bool {
+        journal
+            .state()
+            .provider_model_id()
+            .and_then(|id| self.store.get_provider_model(id).ok().flatten())
+            .map(|row| ModelInfo::from_metadata(&row.metadata).capabilities.images)
+            .unwrap_or(false)
+    }
+
     fn cancel_token(&self, agent_id: &str) -> Cancel {
         let mut cancels = self.cancels.lock().unwrap();
-        cancels
-            .entry(agent_id.to_string())
-            .or_default()
-            .clone()
+        cancels.entry(agent_id.to_string()).or_default().clone()
     }
 
     // ------------------------------------------------------------------- run
@@ -366,12 +409,7 @@ impl<F: BackendFactory> Engine<F> {
     /// Drive the agent until its inbox has no run-opening work left. Safe to call when
     /// the agent is already running; the second caller gets `conflict`.
     pub async fn run(self: &Arc<Self>, agent_id: &str) -> Result<()> {
-        if !self
-            .running
-            .lock()
-            .unwrap()
-            .insert(agent_id.to_string())
-        {
+        if !self.running.lock().unwrap().insert(agent_id.to_string()) {
             return Err(Error::Conflict("agent is already running".into()));
         }
         let fresh = Cancel::default();
@@ -403,10 +441,12 @@ impl<F: BackendFactory> Engine<F> {
         let mut journal = self.load(agent_id)?;
         self.recover(&mut journal, agent_id)?;
 
-        let env = LocalEnvironment::new(
-            EnvSpec::local(&agent.cwd),
-            self.data_dir.join("tool-output").join(&agent.id),
-        )?;
+        let env = Environment::prepare(
+            env_spec(&agent.cwd, &agent.env)?,
+            self.data_dir.join("tool-output").join(&agent.session_id),
+            Cancel::default(),
+        )
+        .await?;
 
         loop {
             // 1. Open a run when there is work of any kind waiting.
@@ -417,13 +457,10 @@ impl<F: BackendFactory> Engine<F> {
                 }
                 // Compact before opening the run: a summary produced mid-run would change
                 // the context under an open turn.
-                let provider_model = journal
-                    .state()
-                    .provider_model_id()
-                    .ok_or(Error::Invalid {
-                        seq: journal.last_seq(),
-                        reason: "configuration incomplete",
-                    })?;
+                let provider_model = journal.state().provider_model_id().ok_or(Error::Invalid {
+                    seq: journal.last_seq(),
+                    reason: "configuration incomplete",
+                })?;
                 let row = self
                     .store
                     .get_provider_model(provider_model)?
@@ -439,7 +476,8 @@ impl<F: BackendFactory> Engine<F> {
                     journal.state().floor(),
                     self.limits.keep_recent_tokens,
                 ) {
-                    self.compact(&mut journal, agent_id, &row, &info, keep).await?;
+                    self.compact(&mut journal, agent_id, &row, &info, keep)
+                        .await?;
                 }
                 self.inject(&mut journal, agent_id, &pending)?;
                 self.commit(&mut journal, agent_id, Event::RunStart { compact: false })?;
@@ -495,7 +533,14 @@ impl<F: BackendFactory> Engine<F> {
 
             let cancel = self.cancel_token(agent_id);
             let result = self
-                .stream_turn(&mut journal, agent_id, assistant, &backend, compiled, cancel.clone())
+                .stream_turn(
+                    &mut journal,
+                    agent_id,
+                    assistant,
+                    &backend,
+                    compiled,
+                    cancel.clone(),
+                )
                 .await;
 
             match result {
@@ -507,7 +552,7 @@ impl<F: BackendFactory> Engine<F> {
                     } else {
                         Outcome::Completed
                     };
-                    let finish = completion.finish.or_else(|| {
+                    let finish = completion.finish.or({
                         Some(if completion.calls.is_empty() {
                             Finish::Stop
                         } else {
@@ -550,17 +595,22 @@ impl<F: BackendFactory> Engine<F> {
                     }
                     if !completion.text.trim().is_empty() {
                         let preview: String = completion.text.chars().take(280).collect();
-                        self.store.set_preview(agent_id, end, "assistant", &preview)?;
+                        self.store
+                            .set_preview(agent_id, end, "assistant", &preview)?;
                     }
 
                     // 4. Tools, one at a time, each call a journal fact.
                     for (index, call) in calls.iter().enumerate() {
-                        let call_ref = CallRef {
-                            assistant,
-                            index,
-                        };
+                        let call_ref = CallRef { assistant, index };
                         if cancel.is_cancelled() {
-                            self.settle_remaining(&mut journal, agent_id, assistant, &calls, index, "cancelled")?;
+                            self.settle_remaining(
+                                &mut journal,
+                                agent_id,
+                                assistant,
+                                &calls,
+                                index,
+                                "cancelled",
+                            )?;
                             break;
                         }
                         let declaration = journal
@@ -611,6 +661,13 @@ impl<F: BackendFactory> Engine<F> {
                             &cancel,
                         )
                         .await;
+                        // A tool returns raw bytes (e.g. `read` of a png); normalization
+                        // happens here so the journal only ever holds inline-ready images.
+                        let content = crate::ingress::normalize_all(
+                            &result.content,
+                            info.capabilities.images,
+                            &self.limits,
+                        );
                         self.commit(
                             &mut journal,
                             agent_id,
@@ -618,7 +675,7 @@ impl<F: BackendFactory> Engine<F> {
                                 call: call_ref,
                                 status: result.status,
                                 effect: result.effect,
-                                content: result.content,
+                                content,
                                 elapsed_ms: Some(started.elapsed().as_millis() as u64),
                             },
                         )?;
@@ -811,7 +868,7 @@ impl<F: BackendFactory> Engine<F> {
             Err(Error::Cancelled) => Outcome::Interrupted,
             Err(_) => Outcome::Failed,
         };
-        if let Err(error) = self.finish_compaction(
+        self.finish_compaction(
             journal,
             agent_id,
             assistant,
@@ -819,9 +876,7 @@ impl<F: BackendFactory> Engine<F> {
             compaction,
             outcome,
             result.as_ref().ok(),
-        ) {
-            return Err(error);
-        }
+        )?;
 
         match result {
             Ok(completion) if outcome == Outcome::Completed => {
@@ -921,12 +976,8 @@ impl<F: BackendFactory> Engine<F> {
         let deliveries = crate::store::delivery_ids_of(&event);
         let entry = journal.plan(event, now())?;
         let ids: Vec<&str> = deliveries.iter().map(|id| id.as_str()).collect();
-        self.store.append_consuming(
-            &journal.id().to_string(),
-            agent_id,
-            &entry,
-            &ids,
-        )?;
+        self.store
+            .append_consuming(journal.id(), agent_id, &entry, &ids)?;
         journal.commit(entry)
     }
 
@@ -962,12 +1013,8 @@ impl<F: BackendFactory> Engine<F> {
             .iter()
             .map(|delivery| delivery.id.as_str())
             .collect();
-        self.store.append_consuming(
-            &journal.id().to_string(),
-            agent_id,
-            &entry,
-            &ids,
-        )?;
+        self.store
+            .append_consuming(journal.id(), agent_id, &entry, &ids)?;
         journal.commit(entry)?;
         Ok(())
     }
@@ -1011,10 +1058,7 @@ impl<F: BackendFactory> Engine<F> {
                         journal,
                         agent_id,
                         Event::ToolEnd {
-                            call: CallRef {
-                                assistant,
-                                index,
-                            },
+                            call: CallRef { assistant, index },
                             status: ToolOutcome::Interrupted,
                             effect: Effect::Unknown,
                             content: vec![Content::text(
@@ -1091,10 +1135,7 @@ impl<F: BackendFactory> Engine<F> {
                 journal,
                 agent_id,
                 Event::ToolEnd {
-                    call: CallRef {
-                        assistant,
-                        index,
-                    },
+                    call: CallRef { assistant, index },
                     status: ToolOutcome::Interrupted,
                     effect: Effect::Unknown,
                     content: vec![Content::text(reason.to_string())],
@@ -1148,7 +1189,11 @@ impl StreamState {
             let seq = journal.commit(entry)?;
             self.thinking = Some(seq);
         }
-        if self.pending.as_ref().is_some_and(|(kind, _)| *kind != reasoning) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|(kind, _)| *kind != reasoning)
+        {
             self.flush(journal, store, agent_id, session_id)?;
         }
         let buffer = &mut self.pending;
@@ -1224,6 +1269,26 @@ impl StreamState {
     }
 }
 
+/// Turn the stored `env` JSON plus the workspace into an `EnvSpec`.
+///
+/// Unknown kinds are refused rather than defaulted: silently running on the host when the
+/// caller asked for a container is exactly the kind of surprise that costs a user data.
+fn env_spec(cwd: &str, env: &Value) -> Result<EnvSpec> {
+    let kind = env.get("kind").and_then(Value::as_str).unwrap_or("local");
+    match kind {
+        "local" => Ok(EnvSpec::local(cwd)),
+        "docker" => {
+            let image = env.get("image").and_then(Value::as_str).ok_or_else(|| {
+                Error::InvalidArgument("docker environment needs an image".into())
+            })?;
+            Ok(EnvSpec::docker(cwd, image))
+        }
+        other => Err(Error::InvalidArgument(format!(
+            "unknown environment kind {other:?}"
+        ))),
+    }
+}
+
 /// Wall-clock stamp for journal entries: UTC, millisecond precision, RFC3339.
 pub fn now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
@@ -1269,11 +1334,17 @@ pub fn workspace_root(data_dir: &Path) -> PathBuf {
 
 /// Trait alias used by the daemon to spawn runs without naming the engine type.
 pub trait Drive: Send + Sync {
-    fn drive(&self, agent_id: String) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send + '_>>;
+    fn drive(
+        &self,
+        agent_id: String,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send + '_>>;
 }
 
 impl<F: BackendFactory + 'static> Drive for Arc<Engine<F>> {
-    fn drive(&self, agent_id: String) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
+    fn drive(
+        &self,
+        agent_id: String,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
         let engine = self.clone();
         Box::pin(async move { engine.run(&agent_id).await })
     }

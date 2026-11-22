@@ -5,8 +5,8 @@
 //! are refused, and `State` enforces a state machine at append time so a session can
 //! never reach a shape the runtime cannot explain.
 
-pub mod compile;
 mod compaction;
+pub mod compile;
 pub mod schema;
 mod state;
 
@@ -15,8 +15,8 @@ use serde_json::Value;
 
 use crate::{Error, Limits, Result};
 
-pub use compile::{compile, CompiledRequest};
 pub use compaction::{compile_compaction, context_tokens, keep_from, should_compact};
+pub use compile::{CompiledRequest, compile};
 pub use state::{CompactionInfo, State};
 
 /// Validate one call's arguments against a declared tool's schema subset.
@@ -117,9 +117,7 @@ pub struct Call {
 
 /// A reference to one call inside an assistant turn. This is the identity of a tool
 /// call everywhere else in the journal, so a rejected call needs no synthetic id.
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CallRef {
     pub assistant: Seq,
@@ -500,11 +498,11 @@ impl Session {
             });
         }
         self.state.apply(&entry, &self.limits)?;
-        if seq == 0 {
-            if let Event::SessionCreated { id, cwd, .. } = &entry.event {
-                self.id = id.clone();
-                self.cwd = cwd.clone();
-            }
+        if seq == 0
+            && let Event::SessionCreated { id, cwd, .. } = &entry.event
+        {
+            self.id = id.clone();
+            self.cwd = cwd.clone();
         }
         self.entries.push(entry);
         Ok(seq)

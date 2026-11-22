@@ -8,12 +8,12 @@
 //! 2. We only snap to a turn boundary, never mid-turn: a summary that cuts a tool batch
 //!    in half would make the next request structurally invalid.
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::compile::compile;
 use super::{Capabilities, CompiledRequest, Content, Entry, Event, Seq, State};
-use crate::limits::Limits;
 use crate::Result;
+use crate::limits::Limits;
 
 /// The summariser's instructions. Fixed on purpose: the shape of a summary is part of the
 /// journal's meaning — it is what a later turn sees in place of history — so it is not a
@@ -47,6 +47,11 @@ const INSTRUCTION: &str = "\
 Summarise the conversation above using the required sections. Everything before the recent
 turns will be replaced by your summary, so anything you leave out is lost.";
 
+/// One tool result as the summariser sees it. A summariser does not need the full 50 KiB a
+/// `bash` call may have produced; 2000 characters keep the head of the output, which is
+/// where paths, identifiers and failures usually are.
+const SUMMARY_TOOL_CHARS: usize = 2000;
+
 /// Build the request that produces a summary for `[floor, keep_from)`.
 ///
 /// The recent turns are deliberately excluded: we compact precisely because the context no
@@ -71,14 +76,119 @@ pub fn compile_compaction(
         limits,
     )?;
     compiled.messages[0] = json!({ "role": "system", "content": SUMMARIZER });
+    // Trim what the summariser reads so its own prompt fits: long tool dumps are the main
+    // reason history stopped fitting in the first place.
+    truncate_for_summary(&mut compiled.messages);
+
+    let appendix = file_appendix(&entries[..cut]);
+    let mut instruction = INSTRUCTION.to_string();
+    if !appendix.is_empty() {
+        instruction.push_str("\n\n");
+        instruction.push_str(&appendix);
+    }
     compiled.messages.push(json!({
         "role": "user",
-        "content": [{ "type": "text", "text": INSTRUCTION }],
+        "content": [{ "type": "text", "text": instruction }],
     }));
+
     // A summariser must not call tools: a tool call here would be an effect nobody asked
     // for, in a turn whose only job is to write text.
     compiled.tools.clear();
     Ok(compiled)
+}
+
+fn truncate_for_summary(messages: &mut [Value]) {
+    for message in messages.iter_mut() {
+        if message.get("role").and_then(Value::as_str) != Some("tool") {
+            continue;
+        }
+        let Some(text) = message.get("content").and_then(Value::as_str) else {
+            continue;
+        };
+        let length = text.chars().count();
+        if length <= SUMMARY_TOOL_CHARS {
+            continue;
+        }
+        let head: String = text.chars().take(SUMMARY_TOOL_CHARS).collect();
+        message["content"] = json!(format!(
+            "{head}\n[truncated for the summary: {} more characters]",
+            length - SUMMARY_TOOL_CHARS
+        ));
+    }
+}
+
+/// Files the compacted region touched, derived from the tool calls in it.
+///
+/// A summary that says "edited the config" is much less useful than one that says which
+/// file. Deriving the list from the journal (rather than asking the model to remember)
+/// means it is exact even when the model forgets.
+fn file_appendix(entries: &[Entry]) -> String {
+    use std::collections::BTreeSet;
+
+    // (assistant seq, call index) -> (tool name, path argument)
+    let mut calls: std::collections::HashMap<(Seq, usize), (String, Option<String>)> =
+        Default::default();
+    for entry in entries {
+        if let Event::AssistantEnd {
+            assistant,
+            calls: made,
+            ..
+        } = &entry.event
+        {
+            for (index, call) in made.iter().enumerate() {
+                let path = call
+                    .arguments
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                calls.insert((*assistant, index), (call.name.clone(), path));
+            }
+        }
+    }
+
+    let mut read: BTreeSet<std::path::PathBuf> = BTreeSet::new();
+    let mut modified: BTreeSet<std::path::PathBuf> = BTreeSet::new();
+    for entry in entries {
+        let Event::ToolEnd { call, status, .. } = &entry.event else {
+            continue;
+        };
+        if *status != super::ToolOutcome::Completed {
+            continue;
+        }
+        let Some((name, Some(path))) = calls.get(&(call.assistant, call.index)) else {
+            continue;
+        };
+        let path = std::path::PathBuf::from(path);
+        match name.as_str() {
+            "read" => {
+                read.insert(path);
+            }
+            "write" | "edit" => {
+                modified.insert(path);
+            }
+            _ => {}
+        }
+    }
+
+    let mut out = String::new();
+    if !read.is_empty() {
+        out.push_str("<read-files>\n");
+        for path in &read {
+            out.push_str(&format!("- {}\n", path.display()));
+        }
+        out.push_str("</read-files>");
+    }
+    if !modified.is_empty() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str("<modified-files>\n");
+        for path in &modified {
+            out.push_str(&format!("- {}\n", path.display()));
+        }
+        out.push_str("</modified-files>");
+    }
+    out
 }
 
 /// Rough token count for one entry. Deliberately a heuristic: the authoritative number is
@@ -120,9 +230,7 @@ pub fn context_tokens(entries: &[Entry], floor: Seq) -> u32 {
     if let Some(report) = observed {
         // Cached tokens are still part of the prompt; providers differ on whether they are
         // counted in `input_tokens`, so include both and never under-estimate.
-        return report
-            .input_tokens
-            .saturating_add(report.cache_read_tokens) as u32;
+        return report.input_tokens.saturating_add(report.cache_read_tokens) as u32;
     }
     entries
         .iter()
@@ -132,12 +240,7 @@ pub fn context_tokens(entries: &[Entry], floor: Seq) -> u32 {
 }
 
 /// Should the next request be preceded by a compaction?
-pub fn should_compact(
-    entries: &[Entry],
-    floor: Seq,
-    context_window: u32,
-    limits: &Limits,
-) -> bool {
+pub fn should_compact(entries: &[Entry], floor: Seq, context_window: u32, limits: &Limits) -> bool {
     if context_window == 0 {
         return false;
     }
@@ -181,10 +284,96 @@ pub fn keep_from(entries: &[Entry], floor: Seq, keep_recent: u32) -> Option<Seq>
             && entry.seq < chosen
             && matches!(
                 entry.event,
-                Event::UserMessage { .. }
-                    | Event::AssistantDelta { .. }
-                    | Event::ToolEnd { .. }
+                Event::UserMessage { .. } | Event::AssistantDelta { .. } | Event::ToolEnd { .. }
             )
     });
     droppable.then_some(chosen)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::{Call, CallRef, Effect, Finish, Outcome, ToolOutcome};
+
+    fn entry(seq: u64, event: Event) -> Entry {
+        Entry {
+            seq,
+            at: "2026-01-01T00:00:00.000Z".into(),
+            event,
+        }
+    }
+
+    fn call(name: &str, path: &str) -> Call {
+        Call {
+            name: name.into(),
+            arguments: json!({ "path": path }),
+            wire_id: format!("w-{name}"),
+        }
+    }
+
+    fn tool_turn(assistant: u64, calls: Vec<Call>) -> Vec<Entry> {
+        let mut entries = vec![entry(
+            assistant,
+            Event::AssistantEnd {
+                assistant,
+                status: Outcome::Completed,
+                finish: Some(Finish::ToolCalls),
+                calls: calls.clone(),
+                response: Default::default(),
+                elapsed_ms: None,
+            },
+        )];
+        for (index, _) in calls.iter().enumerate() {
+            entries.push(entry(
+                assistant + 1 + index as u64,
+                Event::ToolEnd {
+                    call: CallRef { assistant, index },
+                    status: ToolOutcome::Completed,
+                    effect: Effect::Applied,
+                    content: vec![crate::session::Content::text("ok")],
+                    elapsed_ms: None,
+                },
+            ));
+        }
+        entries
+    }
+
+    #[test]
+    fn the_summary_names_the_files_the_region_touched() {
+        let mut entries = tool_turn(1, vec![call("write", "hello.py")]);
+        entries.extend(tool_turn(10, vec![call("read", "notes.txt")]));
+        let appendix = file_appendix(&entries);
+        assert!(
+            appendix.contains("<modified-files>\n- hello.py"),
+            "{appendix}"
+        );
+        assert!(appendix.contains("<read-files>\n- notes.txt"), "{appendix}");
+    }
+
+    #[test]
+    fn a_region_without_file_tools_adds_no_appendix() {
+        let entries = tool_turn(1, vec![call("bash", "x")]);
+        assert_eq!(file_appendix(&entries), "");
+    }
+
+    #[test]
+    fn long_tool_results_are_truncated_for_the_summary_only() {
+        let long = "x".repeat(SUMMARY_TOOL_CHARS + 500);
+        let mut messages = vec![
+            json!({ "role": "tool", "tool_call_id": "w1", "content": long }),
+            json!({ "role": "user", "content": [{ "type": "text", "text": long }] }),
+        ];
+        truncate_for_summary(&mut messages);
+        let tool = messages[0]["content"].as_str().unwrap();
+        assert!(
+            tool.ends_with("[truncated for the summary: 500 more characters]"),
+            "{}",
+            &tool[tool.len() - 80..]
+        );
+        assert_eq!(
+            messages[1]["content"][0]["text"].as_str().unwrap().len(),
+            SUMMARY_TOOL_CHARS + 500,
+            "user text is not the summariser's business to trim"
+        );
+    }
 }

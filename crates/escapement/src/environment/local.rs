@@ -4,7 +4,7 @@
 //! trait arrives with the docker backend; adding an abstraction with a single
 //! implementation would only be a place to hide the interesting code.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
@@ -20,6 +20,8 @@ pub struct EnvSpec {
     pub root: PathBuf,
     /// Shell used for `bash`.
     pub shell: String,
+    /// `Some(image)` ⇒ run in a container from that image instead of on this machine.
+    pub docker_image: Option<String>,
 }
 
 impl EnvSpec {
@@ -27,6 +29,15 @@ impl EnvSpec {
         EnvSpec {
             root: root.into(),
             shell: "bash".to_string(),
+            docker_image: None,
+        }
+    }
+
+    pub fn docker(root: impl Into<PathBuf>, image: impl Into<String>) -> Self {
+        EnvSpec {
+            root: root.into(),
+            shell: "sh".to_string(),
+            docker_image: Some(image.into()),
         }
     }
 }
@@ -50,8 +61,9 @@ impl LocalEnvironment {
     pub fn new(spec: EnvSpec, publish_dir: impl Into<PathBuf>) -> Result<Self> {
         // Create before canonicalizing: a fresh workspace has no canonical path yet, and
         // a missing workspace must not be able to fail a run.
-        std::fs::create_dir_all(&spec.root)
-            .map_err(|error| Error::InvalidArgument(format!("workspace {}: {error}", spec.root.display())))?;
+        std::fs::create_dir_all(&spec.root).map_err(|error| {
+            Error::InvalidArgument(format!("workspace {}: {error}", spec.root.display()))
+        })?;
         let root = spec.root.canonicalize().map_err(|error| {
             Error::InvalidArgument(format!("workspace {}: {error}", spec.root.display()))
         })?;
@@ -70,42 +82,14 @@ impl LocalEnvironment {
     /// Resolve a model-supplied path inside the workspace. `..` is normalized lexically
     /// so a path cannot escape even when the target does not exist yet.
     pub fn resolve(&self, raw: &str) -> Result<PathBuf> {
-        if raw.trim().is_empty() {
-            return Err(Error::InvalidArgument("empty path".into()));
-        }
-        let candidate = Path::new(raw);
-        let joined = if candidate.is_absolute() {
-            candidate.to_path_buf()
-        } else {
-            self.spec.root.join(candidate)
-        };
-        let mut normalized = PathBuf::new();
-        for component in joined.components() {
-            match component {
-                Component::ParentDir => {
-                    if !normalized.pop() {
-                        return Err(Error::InvalidArgument(format!(
-                            "path {raw:?} escapes the workspace"
-                        )));
-                    }
-                }
-                Component::CurDir => {}
-                other => normalized.push(other),
-            }
-        }
-        if !normalized.starts_with(&self.spec.root) {
-            return Err(Error::InvalidArgument(format!(
-                "path {raw:?} escapes the workspace"
-            )));
-        }
-        Ok(normalized)
+        super::resolve_within(&self.spec.root, raw)
     }
 
     pub async fn read(&self, path: &str) -> Result<(PathBuf, Vec<u8>)> {
         let resolved = self.resolve(path)?;
-        let bytes = tokio::fs::read(&resolved).await.map_err(|error| {
-            Error::InvalidArgument(format!("read {path}: {error}"))
-        })?;
+        let bytes = tokio::fs::read(&resolved)
+            .await
+            .map_err(|error| Error::InvalidArgument(format!("read {path}: {error}")))?;
         Ok((resolved, bytes))
     }
 
@@ -116,9 +100,9 @@ impl LocalEnvironment {
                 Error::InvalidArgument(format!("mkdir {}: {error}", parent.display()))
             })?;
         }
-        tokio::fs::write(&resolved, content).await.map_err(|error| {
-            Error::InvalidArgument(format!("write {path}: {error}"))
-        })?;
+        tokio::fs::write(&resolved, content)
+            .await
+            .map_err(|error| Error::InvalidArgument(format!("write {path}: {error}")))?;
         Ok(resolved)
     }
 
@@ -189,9 +173,10 @@ impl LocalEnvironment {
             }
         }
 
-        let status = child.wait().await.map_err(|error| {
-            Error::InvalidArgument(format!("wait shell: {error}"))
-        })?;
+        let status = child
+            .wait()
+            .await
+            .map_err(|error| Error::InvalidArgument(format!("wait shell: {error}")))?;
         let elapsed_ms = started.elapsed().as_millis() as u64;
         let exit_code = if timed_out {
             -1

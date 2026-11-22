@@ -193,7 +193,9 @@ impl Store {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
-        self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     // ---------------------------------------------------------------- agents
@@ -358,6 +360,21 @@ impl Store {
         Ok(())
     }
 
+    /// Destroy a session's journal and its queue. The only destructive operation here, so it
+    /// is a separate call rather than a flag on `delete_agent`.
+    pub fn purge_session(&self, agent_id: &str, session_id: &str) -> Result<()> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM entries WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        tx.execute("DELETE FROM sessions WHERE id = ?1", params![session_id])?;
+        tx.execute("DELETE FROM inbox WHERE agent_id = ?1", params![agent_id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     // --------------------------------------------------------------- entries
 
     /// Append one entry. `seq` must be the next one, which is what makes replay and
@@ -456,7 +473,12 @@ impl Store {
         )?;
         let bodies = stmt
             .query_map(
-                params![session_id, from as i64, until.map(|u| u as i64), limit as i64],
+                params![
+                    session_id,
+                    from as i64,
+                    until.map(|u| u as i64),
+                    limit as i64
+                ],
                 |row| row.get::<_, String>(0),
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -468,9 +490,8 @@ impl Store {
 
     pub fn all_entries(&self, session_id: &str) -> Result<Vec<Entry>> {
         let conn = self.lock();
-        let mut stmt = conn.prepare(
-            "SELECT body FROM entries WHERE session_id = ?1 ORDER BY seq ASC",
-        )?;
+        let mut stmt =
+            conn.prepare("SELECT body FROM entries WHERE session_id = ?1 ORDER BY seq ASC")?;
         let bodies = stmt
             .query_map(params![session_id], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -521,7 +542,11 @@ impl Store {
         Ok(inserted > 0)
     }
 
-    pub fn pending(&self, agent_id: &str, inject: Option<&[Inject]>) -> Result<Vec<StoredDelivery>> {
+    pub fn pending(
+        &self,
+        agent_id: &str,
+        inject: Option<&[Inject]>,
+    ) -> Result<Vec<StoredDelivery>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
             "SELECT delivery_id, inject, content, source, accepted_at

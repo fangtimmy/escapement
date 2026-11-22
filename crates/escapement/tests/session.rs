@@ -2,8 +2,8 @@
 //! changes, the session format changed.
 
 use escapement::session::{
-    compile, Capabilities, Call, CallRef, Content, DeliveryRef, Effect, Event, Finish, Inject,
-    Outcome, Purpose, RequestSnapshot, Session, ToolDecl, ToolOutcome, COMPILE_VERSION,
+    COMPILE_VERSION, Call, CallRef, Capabilities, Content, DeliveryRef, Effect, Event, Finish,
+    Inject, Outcome, Purpose, RequestSnapshot, Session, ToolDecl, ToolOutcome, compile,
 };
 use escapement::{Error, Limits};
 use serde_json::json;
@@ -37,12 +37,7 @@ fn caps() -> Capabilities {
 fn configured() -> Session {
     let mut session = Session::create("s1", "/work", &at(), Limits::default()).unwrap();
     session
-        .append(
-            Event::ProviderModelChanged {
-                provider_model: 1,
-            },
-            at(),
-        )
+        .append(Event::ProviderModelChanged { provider_model: 1 }, at())
         .unwrap();
     session
         .append(Event::ReasoningChanged { effort: None }, at())

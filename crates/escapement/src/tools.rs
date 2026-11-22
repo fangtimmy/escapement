@@ -9,7 +9,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::{Value, json};
 
-use crate::environment::LocalEnvironment;
+use crate::environment::Environment;
 use crate::provider::Cancel;
 use crate::session::{Content, Effect, ToolDecl, ToolOutcome, validate_arguments};
 use crate::truncate::{self, TruncatedBy};
@@ -145,7 +145,7 @@ pub fn builtin_tools(limits: &Limits) -> Vec<ToolDecl> {
 /// Run one call. Every path out of here becomes a `toolcall.end` fact, including the
 /// failures: a tool error the model cannot see is worse than a slow one.
 pub async fn execute(
-    env: &LocalEnvironment,
+    env: &Environment,
     tools: &[ToolDecl],
     name: &str,
     arguments: &Value,
@@ -174,12 +174,16 @@ fn string_arg<'a>(arguments: &'a Value, key: &str) -> Result<&'a str> {
         .ok_or_else(|| Error::InvalidArgument(format!("missing {key:?}")))
 }
 
-async fn read(env: &LocalEnvironment, arguments: &Value, limits: &Limits) -> ToolResult {
+async fn read(env: &Environment, arguments: &Value, limits: &Limits) -> ToolResult {
     let path = match string_arg(arguments, "path") {
         Ok(path) => path,
         Err(error) => return ToolResult::rejected(error.to_string()),
     };
-    let offset = arguments.get("offset").and_then(Value::as_u64).unwrap_or(1).max(1);
+    let offset = arguments
+        .get("offset")
+        .and_then(Value::as_u64)
+        .unwrap_or(1)
+        .max(1);
     let limit = arguments.get("limit").and_then(Value::as_u64);
 
     let (resolved, bytes) = match env.read(path).await {
@@ -188,7 +192,7 @@ async fn read(env: &LocalEnvironment, arguments: &Value, limits: &Limits) -> Too
     };
 
     if is_image(&resolved) {
-        return match image_content(&resolved, bytes, limits) {
+        return match image_content(&resolved, bytes) {
             Ok(content) => ToolResult::read_only(content),
             Err(error) => ToolResult::failed(error.to_string()),
         };
@@ -256,7 +260,7 @@ async fn read(env: &LocalEnvironment, arguments: &Value, limits: &Limits) -> Too
     ToolResult::read_only(vec![Content::text(body)])
 }
 
-async fn write(env: &LocalEnvironment, arguments: &Value) -> ToolResult {
+async fn write(env: &Environment, arguments: &Value) -> ToolResult {
     let path = match string_arg(arguments, "path") {
         Ok(path) => path,
         Err(error) => return ToolResult::rejected(error.to_string()),
@@ -271,7 +275,7 @@ async fn write(env: &LocalEnvironment, arguments: &Value) -> ToolResult {
     }
 }
 
-async fn edit(env: &LocalEnvironment, arguments: &Value) -> ToolResult {
+async fn edit(env: &Environment, arguments: &Value) -> ToolResult {
     let path = match string_arg(arguments, "path") {
         Ok(path) => path,
         Err(error) => return ToolResult::rejected(error.to_string()),
@@ -286,8 +290,14 @@ async fn edit(env: &LocalEnvironment, arguments: &Value) -> ToolResult {
 
     let mut ranges: Vec<(usize, usize, String)> = Vec::new();
     for (index, edit) in edits.iter().enumerate() {
-        let old = edit.get("oldText").and_then(Value::as_str).unwrap_or_default();
-        let new = edit.get("newText").and_then(Value::as_str).unwrap_or_default();
+        let old = edit
+            .get("oldText")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let new = edit
+            .get("newText")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         if old.is_empty() {
             return ToolResult::rejected(format!("edits[{index}].oldText is empty"));
         }
@@ -333,7 +343,7 @@ async fn edit(env: &LocalEnvironment, arguments: &Value) -> ToolResult {
     }
 }
 
-async fn bash(env: &LocalEnvironment, arguments: &Value, cancel: &Cancel) -> ToolResult {
+async fn bash(env: &Environment, arguments: &Value, cancel: &Cancel) -> ToolResult {
     let command = match string_arg(arguments, "command") {
         Ok(command) => command,
         Err(error) => return ToolResult::rejected(error.to_string()),
@@ -353,10 +363,10 @@ async fn bash(env: &LocalEnvironment, arguments: &Value, cancel: &Cancel) -> Too
 
     let mut body = outcome.output;
     let mut notes = Vec::new();
-    if outcome.truncated {
-        if let Some(path) = &outcome.full_output_path {
-            notes.push(format!("[full output: {path}]"));
-        }
+    if outcome.truncated
+        && let Some(path) = &outcome.full_output_path
+    {
+        notes.push(format!("[full output: {path}]"));
     }
     if outcome.exit_code != 0 {
         notes.push(format!("exit code: {}", outcome.exit_code));
@@ -410,19 +420,9 @@ fn mime_of(path: &std::path::Path) -> &'static str {
     }
 }
 
-fn image_content(
-    path: &std::path::Path,
-    bytes: Vec<u8>,
-    limits: &Limits,
-) -> Result<Vec<Content>> {
-    if bytes.len() > limits.max_image_bytes {
-        return Ok(vec![Content::text(format!(
-            "Read image file [{}]\n[Image omitted: {} bytes exceeds the {} byte inline limit]",
-            mime_of(path),
-            bytes.len(),
-            limits.max_image_bytes
-        ))]);
-    }
+/// Hand the image to the runtime unmodified: resizing, transcoding and the inline limits
+/// all live in `ingress`, so there is exactly one policy instead of one per tool.
+fn image_content(path: &std::path::Path, bytes: Vec<u8>) -> Result<Vec<Content>> {
     let name = path.display();
     Ok(vec![
         Content::text(format!("Read image file [{}]: {name}", mime_of(path))),

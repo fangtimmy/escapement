@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::{Error, Limits, Result};
 
@@ -49,8 +49,7 @@ impl CompiledRequest {
 }
 
 /// The exact framing pi uses, so a model that has seen pi sessions reads it the same.
-const COMPACTION_PREFIX: &str =
-    "The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
+const COMPACTION_PREFIX: &str = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
 const COMPACTION_SUFFIX: &str = "\n</summary>";
 
 pub fn compile(
@@ -136,10 +135,7 @@ pub fn compile(
                         Value::Array(wire_calls.iter().map(|call| wire_call(call)).collect()),
                     );
                 }
-                if completed
-                    && capabilities.reasoning
-                    && !reasoning.is_empty()
-                {
+                if completed && capabilities.reasoning && !reasoning.is_empty() {
                     message.insert("reasoning_content".into(), json!(reasoning));
                 }
                 if message.get("content").is_some_and(Value::is_null)

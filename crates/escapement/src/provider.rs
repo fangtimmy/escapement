@@ -14,9 +14,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 
-use crate::session::{
-    Call, Capabilities, CompiledRequest, Finish, RequestSnapshot, UsageReport,
-};
+use crate::session::{Call, Capabilities, CompiledRequest, Finish, RequestSnapshot, UsageReport};
 use crate::{Error, Result};
 
 /// A cancellation flag shared between the HTTP layer and one in-flight stream. This is
@@ -93,6 +91,10 @@ pub struct Completion {
 /// The one seam the runtime needs from the network. Implemented for `Gateway` in
 /// production and by hand in tests.
 pub trait ChatBackend: Send + Sync {
+    // Written as an explicit `impl Future + Send` rather than `async fn`: a trait `async fn`
+    // gives no `Send` bound, and the engine's run future has to stay `Send` so the daemon can
+    // spawn it.
+    #[allow(clippy::manual_async_fn)]
     fn stream<'a>(
         &'a self,
         request: CompiledRequest,
@@ -285,6 +287,7 @@ pub fn snapshot_hash(base_url: &str, api_key: &str, model: &str, metadata: &Valu
 }
 
 impl ChatBackend for Gateway {
+    #[allow(clippy::manual_async_fn)]
     fn stream<'a>(
         &'a self,
         request: CompiledRequest,
@@ -344,12 +347,7 @@ impl ChatBackend for Gateway {
                 while let Some(index) = buffer.find('\n') {
                     let line = buffer[..index].trim_end_matches('\r').to_string();
                     buffer.drain(..index + 1);
-                    if !consume_sse_line(
-                        &line,
-                        &mut completion,
-                        &mut calls,
-                        &mut sink,
-                    )? {
+                    if !consume_sse_line(&line, &mut completion, &mut calls, &mut sink)? {
                         finish_calls(&mut completion, calls);
                         return Ok(completion);
                     }
@@ -399,17 +397,17 @@ fn consume_sse_line(
         return Ok(true);
     };
     if let Some(delta) = choice.get("delta") {
-        if let Some(text) = delta.get("content").and_then(Value::as_str) {
-            if !text.is_empty() {
-                completion.text.push_str(text);
-                (sink.on_delta)(Delta::Text(text.to_string()));
-            }
+        if let Some(text) = delta.get("content").and_then(Value::as_str)
+            && !text.is_empty()
+        {
+            completion.text.push_str(text);
+            (sink.on_delta)(Delta::Text(text.to_string()));
         }
-        if let Some(reasoning) = delta.get("reasoning_content").and_then(Value::as_str) {
-            if !reasoning.is_empty() {
-                completion.reasoning.push_str(reasoning);
-                (sink.on_delta)(Delta::Reasoning(reasoning.to_string()));
-            }
+        if let Some(reasoning) = delta.get("reasoning_content").and_then(Value::as_str)
+            && !reasoning.is_empty()
+        {
+            completion.reasoning.push_str(reasoning);
+            (sink.on_delta)(Delta::Reasoning(reasoning.to_string()));
         }
         if let Some(list) = delta.get("tool_calls").and_then(Value::as_array) {
             for call in list {
@@ -421,7 +419,8 @@ fn consume_sse_line(
                 if let Some(name) = call.pointer("/function/name").and_then(Value::as_str) {
                     entry.1.push_str(name);
                 }
-                if let Some(arguments) = call.pointer("/function/arguments").and_then(Value::as_str) {
+                if let Some(arguments) = call.pointer("/function/arguments").and_then(Value::as_str)
+                {
                     entry.2.push_str(arguments);
                 }
             }
@@ -444,7 +443,11 @@ fn finish_calls(
 ) {
     for (index, (wire_id, name, arguments)) in calls {
         let wire_id = if wire_id.is_empty() {
-            format!("call_{}/{}", completion.response.id.clone().unwrap_or_default(), index)
+            format!(
+                "call_{}/{}",
+                completion.response.id.clone().unwrap_or_default(),
+                index
+            )
         } else {
             wire_id
         };

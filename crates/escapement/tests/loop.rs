@@ -55,6 +55,7 @@ impl BackendFactory for FakeFactory {
 }
 
 impl ChatBackend for FakeBackend {
+    #[allow(clippy::manual_async_fn)]
     fn stream<'a>(
         &'a self,
         request: escapement::session::CompiledRequest,
@@ -103,6 +104,38 @@ impl ChatBackend for FakeBackend {
     }
 }
 
+fn png_bytes(width: u32, height: u32) -> Vec<u8> {
+    let image = image::RgbImage::from_fn(width, height, |x, y| {
+        image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+    });
+    let mut buffer = Vec::new();
+    image
+        .write_to(
+            &mut std::io::Cursor::new(&mut buffer),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+    buffer
+}
+
+fn png_part(width: u32, height: u32) -> Content {
+    Content::Image {
+        mime_type: "image/png".into(),
+        data: base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            png_bytes(width, height),
+        ),
+        detail: None,
+    }
+}
+
+fn decode(data: &str) -> Vec<u8> {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .unwrap()
+}
+
 fn split(text: &str) -> Vec<&str> {
     if text.is_empty() {
         return Vec::new();
@@ -121,7 +154,7 @@ fn split(text: &str) -> Vec<&str> {
     vec![text]
 }
 
-fn store_with_model(store: &Store, context_window: u32) -> i64 {
+fn store_with_model(store: &Store, context_window: u32, images: bool) -> i64 {
     store
         .upsert_provider_model(
             "http://fake/v1",
@@ -133,10 +166,10 @@ fn store_with_model(store: &Store, context_window: u32) -> i64 {
                 "max_output_tokens": 4096,
                 "reasoning": false,
                 "tool_call": true,
-                "modalities": { "input": ["text"] },
+                "modalities": { "input": if images { json!(["text", "image"]) } else { json!(["text"]) } },
                 "pricing": { "prompt": "0.000001", "completion": "0.000002" }
             }),
-            "hash-fake",
+            if images { "hash-fake-images" } else { "hash-fake" },
             &now(),
         )
         .unwrap()
@@ -148,6 +181,7 @@ struct Harness {
     requests: Arc<Mutex<Vec<serde_json::Value>>>,
     hook: Arc<Mutex<Option<Hook>>>,
     agent: String,
+    provider_model: i64,
     dir: std::path::PathBuf,
 }
 
@@ -161,6 +195,15 @@ impl Harness {
     }
 
     fn with_limits(context_window: u32, limits: Limits, script: Vec<Scripted>) -> Harness {
+        Harness::with_capabilities(context_window, false, limits, script)
+    }
+
+    fn with_capabilities(
+        context_window: u32,
+        images: bool,
+        limits: Limits,
+        script: Vec<Scripted>,
+    ) -> Harness {
         let dir = std::env::temp_dir().join(format!(
             "escapement-test-{}-{}",
             std::process::id(),
@@ -171,7 +214,7 @@ impl Harness {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let store = Arc::new(Store::in_memory().unwrap());
-        let provider_model = store_with_model(&store, context_window);
+        let provider_model = store_with_model(&store, context_window, images);
         let script = Arc::new(Mutex::new(VecDeque::from(script)));
         let requests = Arc::new(Mutex::new(Vec::new()));
         let hook: Arc<Mutex<Option<Hook>>> = Arc::new(Mutex::new(None));
@@ -193,6 +236,7 @@ impl Harness {
                 reasoning: None,
                 tools: None,
                 cwd: Some(dir.join("workspace").display().to_string()),
+                environment: None,
             })
             .unwrap();
         Harness {
@@ -201,6 +245,7 @@ impl Harness {
             requests,
             hook,
             agent: agent.id,
+            provider_model,
             dir,
         }
     }
@@ -286,7 +331,13 @@ async fn a_single_turn_reply_is_journalled_end_to_end() {
     assert_eq!(agent.status, "idle");
     assert_eq!(agent.preview.unwrap().text, "hello there");
     // The inbox was consumed by the journal write.
-    assert!(harness.store.pending(&harness.agent, None).unwrap().is_empty());
+    assert!(
+        harness
+            .store
+            .pending(&harness.agent, None)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -309,7 +360,10 @@ async fn dependencies_are_never_duplicated() {
         )
         .unwrap();
     assert!(ack.duplicate);
-    assert_eq!(harness.store.pending(&harness.agent, None).unwrap().len(), 1);
+    assert_eq!(
+        harness.store.pending(&harness.agent, None).unwrap().len(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -340,7 +394,10 @@ async fn tool_calls_run_inside_the_workspace_and_land_in_the_journal() {
         } = &entry.event
         {
             assert_eq!(*status, ToolOutcome::Completed);
-            tool_text = content.first().and_then(|part| part.as_text()).map(str::to_string);
+            tool_text = content
+                .first()
+                .and_then(|part| part.as_text())
+                .map(str::to_string);
         }
     }
     assert!(tool_text.unwrap().contains("hi"));
@@ -400,7 +457,10 @@ async fn a_step_delivery_lands_at_the_next_turn_boundary() {
     let first = serde_json::to_string(&requests[0]["messages"]).unwrap();
     let second = serde_json::to_string(&requests[1]["messages"]).unwrap();
     assert!(first.contains("go"));
-    assert!(!first.contains("steer"), "step injected into the in-flight request");
+    assert!(
+        !first.contains("steer"),
+        "step injected into the in-flight request"
+    );
     assert!(second.contains("steer"), "step lost at the turn boundary");
 }
 
@@ -432,7 +492,13 @@ async fn a_preempted_turn_ends_interrupted_and_keeps_the_delivery() {
     assert!(interrupted_assistant && interrupted_run);
     // The delivery was consumed (it produced the turn); a *second* preempt delivery
     // would still be waiting. Nothing is left over here.
-    assert!(harness.store.pending(&harness.agent, None).unwrap().is_empty());
+    assert!(
+        harness
+            .store
+            .pending(&harness.agent, None)
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(journal.state().run(), None);
     let _ = delivery;
 }
@@ -473,8 +539,10 @@ async fn an_empty_completion_fails_the_run_instead_of_pretending() {
 async fn compaction_replaces_old_history_with_a_summary() {
     // Two turns fit (a 1000-token prompt each); the third delivery finds the context over
     // `window - reserve`, so it compacts first and keeps only the newest turn verbatim.
-    let mut limits = Limits::default();
-    limits.keep_recent_tokens = 1;
+    let limits = Limits {
+        keep_recent_tokens: 1,
+        ..Limits::default()
+    };
     let harness = Harness::with_limits(
         20_000,
         limits,
@@ -510,14 +578,15 @@ async fn compaction_replaces_old_history_with_a_summary() {
     harness.run().await;
 
     let journal = harness.journal();
-    let summary = journal.entries().iter().find_map(|entry| match &entry.event {
-        Event::CompactionEnd {
-            status,
-            summary,
-            ..
-        } if *status == Outcome::Completed => summary.clone(),
-        _ => None,
-    });
+    let summary = journal
+        .entries()
+        .iter()
+        .find_map(|entry| match &entry.event {
+            Event::CompactionEnd {
+                status, summary, ..
+            } if *status == Outcome::Completed => summary.clone(),
+            _ => None,
+        });
     assert_eq!(summary.as_deref(), Some("## Goal\nkeep going"));
     assert!(journal.state().floor() > 0);
 
@@ -542,8 +611,10 @@ async fn compaction_replaces_old_history_with_a_summary() {
 
 #[tokio::test]
 async fn a_failed_compaction_does_not_move_the_floor() {
-    let mut limits = Limits::default();
-    limits.keep_recent_tokens = 1;
+    let limits = Limits {
+        keep_recent_tokens: 1,
+        ..Limits::default()
+    };
     let harness = Harness::with_limits(
         20_000,
         limits,
@@ -598,6 +669,276 @@ async fn a_failed_compaction_does_not_move_the_floor() {
 }
 
 #[tokio::test]
+async fn an_image_for_a_text_only_model_is_stored_as_text() {
+    let harness = Harness::new(vec![Scripted {
+        text: "saw something".into(),
+        ..Default::default()
+    }]);
+    harness
+        .engine
+        .deliver(
+            &harness.agent,
+            Delivery {
+                id: None,
+                inject: Inject::Turn,
+                content: vec![Content::text("look"), png_part(8, 8)],
+                source: None,
+            },
+        )
+        .unwrap();
+    harness.run().await;
+
+    let journal = harness.journal();
+    let content = journal
+        .entries()
+        .iter()
+        .find_map(|entry| match &entry.event {
+            Event::UserMessage { content, .. } => Some(content.clone()),
+            _ => None,
+        })
+        .expect("user message");
+    assert!(
+        !content
+            .iter()
+            .any(|part| matches!(part, Content::Image { .. }))
+    );
+    let placeholder = content
+        .iter()
+        .filter_map(|part| match part {
+            Content::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .find(|text| text.starts_with("[Image omitted"))
+        .expect("placeholder");
+    assert!(
+        placeholder.contains("does not accept images"),
+        "{placeholder}"
+    );
+}
+
+#[tokio::test]
+async fn an_image_for_an_image_model_is_normalized_before_the_journal() {
+    let limits = Limits {
+        max_image_dimension: 100,
+        ..Limits::default()
+    };
+    let harness = Harness::with_capabilities(
+        100_000,
+        true,
+        limits,
+        vec![Scripted {
+            text: "saw it".into(),
+            ..Default::default()
+        }],
+    );
+    harness
+        .engine
+        .deliver(
+            &harness.agent,
+            Delivery {
+                id: None,
+                inject: Inject::Turn,
+                content: vec![png_part(400, 200)],
+                source: None,
+            },
+        )
+        .unwrap();
+    harness.run().await;
+
+    let journal = harness.journal();
+    let content = journal
+        .entries()
+        .iter()
+        .find_map(|entry| match &entry.event {
+            Event::UserMessage { content, .. } => Some(content.clone()),
+            _ => None,
+        })
+        .expect("user message");
+    let image = content
+        .iter()
+        .find_map(|part| match part {
+            Content::Image { data, .. } => Some(data.clone()),
+            _ => None,
+        })
+        .expect("normalized image");
+    let bytes = decode(&image);
+    let decoded = image::load_from_memory(&bytes).unwrap();
+    assert_eq!((decoded.width(), decoded.height()), (100, 50), "resized");
+    assert!(
+        content.iter().any(|part| matches!(
+            part,
+            Content::Text { text } if text.contains("400x200 to 100x50")
+        )),
+        "the journal says what happened to the image: {content:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_read_image_is_normalized_in_the_tool_result() {
+    let limits = Limits {
+        max_image_dimension: 100,
+        ..Limits::default()
+    };
+    let harness = Harness::with_capabilities(
+        100_000,
+        true,
+        limits,
+        vec![
+            Scripted {
+                text: String::new(),
+                calls: vec![Call {
+                    name: "read".into(),
+                    arguments: json!({ "path": "pic.png" }),
+                    wire_id: "w1".into(),
+                }],
+                ..Default::default()
+            },
+            Scripted {
+                text: "looked".into(),
+                ..Default::default()
+            },
+        ],
+    );
+    let workspace = harness.dir.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(workspace.join("pic.png"), png_bytes(400, 200)).unwrap();
+
+    harness.deliver(Inject::Turn, "look at pic.png");
+    harness.run().await;
+
+    let journal = harness.journal();
+    let content = journal
+        .entries()
+        .iter()
+        .find_map(|entry| match &entry.event {
+            Event::ToolEnd {
+                content,
+                status: ToolOutcome::Completed,
+                ..
+            } => Some(content.clone()),
+            _ => None,
+        })
+        .expect("tool result");
+    let image = content
+        .iter()
+        .find_map(|part| match part {
+            Content::Image { data, .. } => Some(data.clone()),
+            _ => None,
+        })
+        .expect("image in the tool result");
+    let decoded = image::load_from_memory(&decode(&image)).unwrap();
+    assert_eq!((decoded.width(), decoded.height()), (100, 50));
+    assert!(
+        content.iter().any(|part| matches!(
+            part,
+            Content::Text { text } if text.contains("Image resized")
+        )),
+        "{content:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_agent_can_run_its_tools_in_a_container() {
+    if !docker_image_present("busybox:1.36") {
+        eprintln!("skipping: busybox:1.36 is not available");
+        return;
+    }
+    let harness = Harness::new(vec![
+        Scripted {
+            text: String::new(),
+            calls: vec![Call {
+                name: "bash".into(),
+                arguments: json!({ "command": "echo inside > where.txt && cat where.txt && hostname" }),
+                wire_id: "w1".into(),
+            }],
+            ..Default::default()
+        },
+        Scripted {
+            text: "done".into(),
+            ..Default::default()
+        },
+    ]);
+    let agent = harness
+        .engine
+        .create_agent(CreateAgent {
+            name: "boxed".into(),
+            instructions: "Run inside a container.".into(),
+            provider_model: harness.provider_model,
+            reasoning: None,
+            tools: None,
+            cwd: None,
+            environment: Some(json!({ "kind": "docker", "image": "busybox:1.36" })),
+        })
+        .unwrap();
+    assert_eq!(agent.env["kind"], "docker");
+
+    harness
+        .engine
+        .deliver(
+            &agent.id,
+            Delivery {
+                id: None,
+                inject: Inject::Turn,
+                content: vec![Content::text("where am i")],
+                source: None,
+            },
+        )
+        .unwrap();
+    harness.engine.run(&agent.id).await.unwrap();
+
+    let journal = harness.engine.load(&agent.id).unwrap();
+    let output = journal
+        .entries()
+        .iter()
+        .find_map(|entry| match &entry.event {
+            Event::ToolEnd {
+                status: ToolOutcome::Completed,
+                content,
+                ..
+            } => content
+                .first()
+                .and_then(|part| part.as_text())
+                .map(str::to_string),
+            _ => None,
+        })
+        .expect("tool output");
+    // The write happened inside the container and is visible on the host through the mount.
+    assert!(output.contains("inside"), "{output}");
+    let written = std::path::Path::new(&agent.cwd).join("where.txt");
+    assert_eq!(std::fs::read_to_string(written).unwrap().trim(), "inside");
+
+    harness.engine.settle(&agent).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_unknown_environment_kind_is_refused_at_creation() {
+    let harness = Harness::new(vec![]);
+    let error = harness
+        .engine
+        .create_agent(CreateAgent {
+            name: "bad".into(),
+            instructions: "nope".into(),
+            provider_model: harness.provider_model,
+            reasoning: None,
+            tools: None,
+            cwd: None,
+            environment: Some(json!({ "kind": "kubernetes" })),
+        })
+        .unwrap_err();
+    assert!(matches!(error, Error::InvalidArgument(_)), "{error:?}");
+}
+
+fn docker_image_present(image: &str) -> bool {
+    std::process::Command::new("docker")
+        .args(["image", "inspect", image])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+#[tokio::test]
 async fn unknown_tools_are_rejected_without_a_start_event() {
     let harness = Harness::new(vec![
         Scripted {
@@ -643,22 +984,12 @@ async fn a_crashed_journal_is_recovered_at_the_next_run() {
     }]);
     let agent = harness.agent_row();
     let session_id = "se_crash".to_string();
-    let mut session = escapement::Session::create(
-        &session_id,
-        &agent.cwd,
-        &now(),
-        Limits::default(),
-    )
-    .unwrap();
-    use escapement::session::{Purpose, RequestSnapshot};
+    let mut session =
+        escapement::Session::create(&session_id, &agent.cwd, &now(), Limits::default()).unwrap();
     use escapement::session::Capabilities;
+    use escapement::session::{Purpose, RequestSnapshot};
     session
-        .append(
-            Event::ProviderModelChanged {
-                provider_model: 1,
-            },
-            now(),
-        )
+        .append(Event::ProviderModelChanged { provider_model: 1 }, now())
         .unwrap();
     session
         .append(Event::ReasoningChanged { effort: None }, now())
@@ -788,7 +1119,7 @@ async fn a_crashed_journal_is_recovered_at_the_next_run() {
 #[tokio::test]
 async fn provider_metadata_is_resolved_once_and_reused() {
     let store = Store::in_memory().unwrap();
-    let id = store_with_model(&store, 100_000);
+    let id = store_with_model(&store, 100_000, false);
     let again = store
         .upsert_provider_model(
             "http://fake/v1",
@@ -808,5 +1139,10 @@ async fn provider_metadata_is_resolved_once_and_reused() {
 #[test]
 fn a_scripted_finish_is_irrelevant_but_the_type_checks() {
     // Keeps `Finish` imported for the fake backend above without pretending to assert.
-    let _ = [Finish::Stop, Finish::ToolCalls, Finish::Length, Finish::Error];
+    let _ = [
+        Finish::Stop,
+        Finish::ToolCalls,
+        Finish::Length,
+        Finish::Error,
+    ];
 }

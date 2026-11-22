@@ -97,10 +97,10 @@ fn check_schema(schema: &Value, depth: usize) -> Result<(), &'static str> {
                     }
                 }
             }
-            if let Some(additional) = map.get("additionalProperties") {
-                if !additional.is_boolean() {
-                    check_schema(additional, depth + 1)?;
-                }
+            if let Some(additional) = map.get("additionalProperties")
+                && !additional.is_boolean()
+            {
+                check_schema(additional, depth + 1)?;
             }
             if let Some(items) = map.get("items") {
                 if items.is_array() {
@@ -194,10 +194,10 @@ fn check_value(schema: &Value, value: &Value, depth: usize) -> Result<(), &'stat
     if let Some(kind) = map.get("type") {
         matches_type(kind, value)?;
     }
-    if let Some(constant) = map.get("const") {
-        if constant != value {
-            return Err("value does not match const");
-        }
+    if let Some(constant) = map.get("const")
+        && constant != value
+    {
+        return Err("value does not match const");
     }
     if let Some(values) = map.get("enum") {
         let allowed = values
@@ -212,13 +212,12 @@ fn check_value(schema: &Value, value: &Value, depth: usize) -> Result<(), &'stat
             check_value(branch, value, depth + 1)?;
         }
     }
-    if let Some(branches) = map.get("anyOf").and_then(Value::as_array) {
-        if !branches
+    if let Some(branches) = map.get("anyOf").and_then(Value::as_array)
+        && !branches
             .iter()
             .any(|branch| check_value(branch, value, depth + 1).is_ok())
-        {
-            return Err("value matches no anyOf branch");
-        }
+    {
+        return Err("value matches no anyOf branch");
     }
     if let Some(branches) = map.get("oneOf").and_then(Value::as_array) {
         let matches = branches
@@ -265,15 +264,15 @@ fn check_value(schema: &Value, value: &Value, depth: usize) -> Result<(), &'stat
                 _ => {}
             }
         }
-        if let Some(max) = map.get("maxProperties").and_then(Value::as_u64) {
-            if object.len() as u64 > max {
-                return Err("too many properties");
-            }
+        if let Some(max) = map.get("maxProperties").and_then(Value::as_u64)
+            && object.len() as u64 > max
+        {
+            return Err("too many properties");
         }
-        if let Some(min) = map.get("minProperties").and_then(Value::as_u64) {
-            if (object.len() as u64) < min {
-                return Err("too few properties");
-            }
+        if let Some(min) = map.get("minProperties").and_then(Value::as_u64)
+            && (object.len() as u64) < min
+        {
+            return Err("too few properties");
         }
     }
 
@@ -283,52 +282,52 @@ fn check_value(schema: &Value, value: &Value, depth: usize) -> Result<(), &'stat
                 check_value(items, item, depth + 1)?;
             }
         }
-        if let Some(max) = map.get("maxItems").and_then(Value::as_u64) {
-            if array.len() as u64 > max {
-                return Err("too many items");
-            }
+        if let Some(max) = map.get("maxItems").and_then(Value::as_u64)
+            && array.len() as u64 > max
+        {
+            return Err("too many items");
         }
-        if let Some(min) = map.get("minItems").and_then(Value::as_u64) {
-            if (array.len() as u64) < min {
-                return Err("too few items");
-            }
+        if let Some(min) = map.get("minItems").and_then(Value::as_u64)
+            && (array.len() as u64) < min
+        {
+            return Err("too few items");
         }
     }
 
     if let Some(text) = value.as_str() {
         let chars = text.chars().count() as u64;
-        if let Some(max) = map.get("maxLength").and_then(Value::as_u64) {
-            if chars > max {
-                return Err("string is too long");
-            }
+        if let Some(max) = map.get("maxLength").and_then(Value::as_u64)
+            && chars > max
+        {
+            return Err("string is too long");
         }
-        if let Some(min) = map.get("minLength").and_then(Value::as_u64) {
-            if chars < min {
-                return Err("string is too short");
-            }
+        if let Some(min) = map.get("minLength").and_then(Value::as_u64)
+            && chars < min
+        {
+            return Err("string is too short");
         }
     }
 
     if let Some(number) = value.as_f64() {
-        if let Some(min) = map.get("minimum").and_then(Value::as_f64) {
-            if number < min {
-                return Err("number is below minimum");
-            }
+        if let Some(min) = map.get("minimum").and_then(Value::as_f64)
+            && number < min
+        {
+            return Err("number is below minimum");
         }
-        if let Some(max) = map.get("maximum").and_then(Value::as_f64) {
-            if number > max {
-                return Err("number is above maximum");
-            }
+        if let Some(max) = map.get("maximum").and_then(Value::as_f64)
+            && number > max
+        {
+            return Err("number is above maximum");
         }
-        if let Some(min) = map.get("exclusiveMinimum").and_then(Value::as_f64) {
-            if number <= min {
-                return Err("number is not above exclusiveMinimum");
-            }
+        if let Some(min) = map.get("exclusiveMinimum").and_then(Value::as_f64)
+            && number <= min
+        {
+            return Err("number is not above exclusiveMinimum");
         }
-        if let Some(max) = map.get("exclusiveMaximum").and_then(Value::as_f64) {
-            if number >= max {
-                return Err("number is not below exclusiveMaximum");
-            }
+        if let Some(max) = map.get("exclusiveMaximum").and_then(Value::as_f64)
+            && number >= max
+        {
+            return Err("number is not below exclusiveMaximum");
         }
     }
 
@@ -356,10 +355,10 @@ fn matches_type(kind: &Value, value: &Value) -> Result<(), &'static str> {
         }
         Value::Array(names) => {
             for name in names {
-                if let Some(name) = name.as_str() {
-                    if matches_one(name) {
-                        return Ok(());
-                    }
+                if let Some(name) = name.as_str()
+                    && matches_one(name)
+                {
+                    return Ok(());
                 }
             }
             Err("value has the wrong type")
