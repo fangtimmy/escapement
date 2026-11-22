@@ -27,8 +27,11 @@ Everything else follows from that:
 ```text
 crates/escapement    library: session, journal, compile, store, tools, environment, engine
 crates/escapementd   daemon: HTTP + SSE over the engine
+crates/stress        load and stability harness (in-process; drives a real gateway)
 docs/spec/core.md    the contract (boundaries, events, invariants, endpoints)
 docs/decisions.md    every choice the spec left open, and what it costs
+docs/stress.md       what broke under load, and what was done about it
+packages/sdk-ts      dependency-free TypeScript client + network load test
 ```
 
 Two data flows, and only two:
@@ -127,8 +130,15 @@ for await (const entry of client.stream(agent.session.id, { fromSeq: 0 })) {
 Done: journal + invariants, compile, SQLite store, run loop, steering, cancellation,
 crash recovery, compaction, image normalization at ingress, the four tools
 (`read/write/edit/bash`, pi parameter names), the local and docker environments,
-HTTP + SSE, spill retention and `purge_session`, 65 tests (including docker ones that
+HTTP + SSE, spill retention and `purge_session`, 66 tests (including docker ones that
 skip when no image is available), and an end-to-end run against a real gateway.
+
+Under load ([`docs/stress.md`](docs/stress.md)): 24 concurrent agents, 240 turns, zero
+failures; SIGKILL mid-tool recovered from the journal alone; 20 concurrent deliveries with
+one id collapse to one; and a 300k-context session that read a real 22 MB source tree until
+it compacted at 299k and came back down to 34k. Four real bugs were found that way (a
+quadratic replay, a runner spin that starved the daemon, a non-atomic idempotency gate, and
+a compaction trigger that lagged a turn) — all fixed, with regression tests.
 
 Not done, on purpose: async tools, blobs, agent-to-agent messaging, remote environments,
 Postgres, prompt caching — see spec §13 for the trigger that would un-defer each one.

@@ -1,0 +1,15 @@
+[package]
+name = "escapement-stress"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "stress"
+path = "src/main.rs"
+
+[dependencies]
+escapement = { path = "../escapement" }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }

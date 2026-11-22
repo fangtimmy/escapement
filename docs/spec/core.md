@@ -236,7 +236,7 @@ enum Effect { None, Applied, Unknown }   // 副作用语义，见 §7.3
 
 **触发**：`context_tokens > context_window - reserve_tokens`（`reserve_tokens` 默认 16384）。检查只发生在 **run 边界**：有投递待处理、尚未开 run 时，先压缩再开 run。不在 turn 中途、不在工具批次中间压缩——否则摘要会切在一轮里，下一次请求结构就不合法了。
 
-**context_tokens 来源**：最近一条 `usage.report` 的 `input_tokens + cache_read_tokens`（缓存命中的 token 仍是提示的一部分，各家是否计入 `input_tokens` 不一致，所以两者相加，宁高不低）；没有任何 usage 时按 chars/4 估算，图片每张固定 4096 token 估。
+**context_tokens 来源**：取两者较大者——最近一条 `usage.report` 的 `input_tokens + cache_read_tokens`（缓存命中的 token 仍是提示的一部分，各家是否计入 `input_tokens` 不一致，所以两者相加，宁高不低），以及 floor 之后 journal 事件的 chars/4 估算。只信用量报告会落后一轮：实测 300k 窗口的模型曾被顶到 312,159 token 才压缩（一轮 3 个 50 KiB 读 ≈ 30k，超过 reserve）。图片每张固定 4096 token 估。
 
 **保留窗口**：`keep_recent_tokens` 默认 20000。最新一轮永远保留，再往旧逐轮扩展直到超预算。**切点必须落在 turn 边界**（某条 `user.message`），所以永远整轮保留——不做 pi 的「turn 内切分 + 前缀摘要」。
 
@@ -335,8 +335,11 @@ v1 工具的 `interruptible`：`bash = true`（杀子进程，`effect: Unknown`�
 ### 6.3 幂等与顺序
 
 - `delivery.id` 已出现在 journal 的 `user.message{delivery}` 里 ⇒ 视为已消费，`deliver` 返回 `202 duplicate`，不重复注入。
-- `delivery.id` 已在 inbox 里 ⇒ 同上，不重复排队。
-- 启动时对账：inbox 中「journal 里已消费」的行删除；剩余行保持原顺序等待注入。
+- `delivery.id` 已在 inbox 里 ⇒ 同上，不重复排队。inbox 行消费后**保留并标 `consumed_seq`**（不是删除），
+  主键 `(agent_id, delivery_id)` 因此是跨时间的幂等闸门：并发同 id 投递不可能同时被判为「新」。
+- 启动时对账：inbox 中「journal 里已消费」的行标为已消费；剩余行保持原顺序等待注入。
+- 启动时把残留的 `running` 状态归零（一个守护进程独占数据目录，它启动时不可能有别人在跑）；
+  journal 里的开放 run 仍是事实，会在下次 run 时按 `interrupted` 收尾。
 - 顺序：同一 agent 内**严格 FIFO**；跨 agent 无顺序保证。
 
 ---
@@ -683,6 +686,9 @@ relay：    POST /agents/{id}/deliver（带同一个 delivery_id）
 4. agent `error` 的恢复入口：`PATCH /agents/{id}` 重新绑定 `provider_model` 即视为重试，不单开 `/retry`。
 5. ~~图片归一化是否留在核心~~ → 已定且在核心实现（`ingress.rs`）：它同时覆盖 `read` 工作区图片这条核心路径。
 6. ~~spill 文件保留期~~ → 已定：默认 30 天，`ESCAPEMENT_SPILL_RETENTION_DAYS` 可调，`0` 表示永久；启动时与每日各扫一次。
+7. ~~单轮增长可以越过 context window~~ → 已知不修：压缩只在 run 边界（§5.3），
+   一个 run 内连续大工具调用仍可越窗，此时网关 4xx、run 以 `error` 结束（可恢复、不脏）。
+   缓解手段：`reserve_tokens` 大于单轮产出。实测数据见 `docs/stress.md` §4。
 
 ---
 

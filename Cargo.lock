@@ -413,6 +413,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "escapement-stress"
+version = "0.1.0"
+dependencies = [
+ "escapement",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "escapementd"
 version = "0.1.0"
 dependencies = [
