@@ -438,6 +438,24 @@ async fn a_provider_failure_is_recorded_not_hidden() {
 }
 
 #[tokio::test]
+async fn an_empty_completion_fails_the_run_instead_of_pretending() {
+    let harness = Harness::new(vec![Scripted::default()]);
+    harness.deliver(Inject::Turn, "hi");
+    let error = harness.engine.run(&harness.agent).await.unwrap_err();
+    assert!(matches!(error, Error::Upstream(_)));
+    let journal = harness.journal();
+    assert!(journal.state().is_boundary());
+    assert!(matches!(
+        journal.entries().last().map(|entry| &entry.event),
+        Some(Event::RunEnd {
+            status: Outcome::Failed,
+            ..
+        })
+    ));
+    assert_eq!(harness.agent_row().status, "error");
+}
+
+#[tokio::test]
 async fn unknown_tools_are_rejected_without_a_start_event() {
     let harness = Harness::new(vec![
         Scripted {

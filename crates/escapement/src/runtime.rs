@@ -435,9 +435,13 @@ impl<F: BackendFactory> Engine<F> {
                 seq: journal.last_seq(),
                 reason: "configuration incomplete",
             })?;
+            let provider_model = journal.state().provider_model_id().ok_or(Error::Invalid {
+                seq: journal.last_seq(),
+                reason: "configuration incomplete",
+            })?;
             let row = self
                 .store
-                .get_provider_model(config.provider_model as i64)?
+                .get_provider_model(provider_model)?
                 .ok_or(Error::NotFound)?;
             let info = ModelInfo::from_metadata(&row.metadata);
             let snapshot = info.snapshot(row.id);
@@ -621,15 +625,26 @@ impl<F: BackendFactory> Engine<F> {
                     // 5. A turn with no tool calls ends the run.
                     if calls.is_empty() {
                         let run = journal.state().run().expect("run is open");
+                        // A turn that produced nothing observable is a provider fault, not
+                        // a successful run: say so instead of closing with `completed`.
+                        let outcome = if status == Outcome::Failed {
+                            Outcome::Failed
+                        } else {
+                            Outcome::Completed
+                        };
                         self.commit(
                             &mut journal,
                             agent_id,
                             Event::RunEnd {
                                 run,
-                                status: Outcome::Completed,
+                                status: outcome,
                                 elapsed_ms: None,
                             },
                         )?;
+                        if outcome == Outcome::Failed {
+                            self.store.set_status(agent_id, "error")?;
+                            return Err(Error::Upstream("empty completion".into()));
+                        }
                         self.store.set_status(agent_id, "idle")?;
                     } else if cancel.is_cancelled() {
                         let run = journal.state().run().expect("run is open");

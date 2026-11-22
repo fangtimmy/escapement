@@ -66,6 +66,9 @@ pub struct State {
     format_version: u32,
 
     provider_model: Option<Seq>,
+    /// The row id that `provider_model` (a seq) points at. Kept separately because a
+    /// seq and a row id are different number spaces that must never be confused.
+    provider_model_id: Option<i64>,
     reasoning: Option<Seq>,
     reasoning_effort: Option<String>,
     instructions: Option<Seq>,
@@ -116,6 +119,11 @@ impl State {
 
     pub fn instructions(&self) -> &str {
         &self.instructions_text
+    }
+
+    /// The provider-model row this session is configured with, as an id (not a seq).
+    pub fn provider_model_id(&self) -> Option<i64> {
+        self.provider_model_id
     }
 
     pub fn reasoning_effort(&self) -> Option<String> {
@@ -264,6 +272,7 @@ impl State {
                 require(self.is_boundary(), seq, "configuration change inside a run")?;
                 require(*provider_model > 0, seq, "invalid provider model")?;
                 self.provider_model = Some(seq);
+                self.provider_model_id = Some(*provider_model);
             }
             Event::ReasoningChanged { effort } => {
                 require(self.is_boundary(), seq, "configuration change inside a run")?;

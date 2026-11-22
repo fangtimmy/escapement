@@ -97,7 +97,7 @@ pub struct Preview {
     pub text: String,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UsageTotals {
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -105,6 +105,18 @@ pub struct UsageTotals {
     pub cache_write_tokens: u64,
     /// Decimal string; cost depends on the provider row that served each turn.
     pub cost: String,
+}
+
+impl Default for UsageTotals {
+    fn default() -> Self {
+        UsageTotals {
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            cost: "0".into(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -189,8 +201,8 @@ impl Store {
     pub fn insert_agent(&self, agent: &AgentRow) -> Result<()> {
         let conn = self.lock();
         conn.execute(
-            "INSERT INTO agents (id, name, cwd, env, session_id, status, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO agents (id, name, cwd, env, session_id, status, created_at, updated_at, cost)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 agent.id,
                 agent.name,
@@ -200,6 +212,7 @@ impl Store {
                 agent.status,
                 agent.created_at,
                 agent.updated_at,
+                agent.usage.cost,
             ],
         )?;
         Ok(())
@@ -311,15 +324,30 @@ impl Store {
         cost: f64,
     ) -> Result<()> {
         let conn = self.lock();
+        // Cost is money: keep it as a decimal string, never let SQLite's REAL formatting
+        // leak exponent notation into the record.
+        let current: String = conn.query_row(
+            "SELECT cost FROM agents WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )?;
+        let total = decimal(current.parse::<f64>().unwrap_or(0.0) + cost);
         conn.execute(
             "UPDATE agents SET
                 usage_input = usage_input + ?2,
                 usage_output = usage_output + ?3,
                 usage_cache_read = usage_cache_read + ?4,
                 usage_cache_write = usage_cache_write + ?5,
-                cost = CAST(CAST(cost AS REAL) + ?6 AS TEXT)
+                cost = ?6
              WHERE id = ?1",
-            params![id, input as i64, output as i64, cache_read as i64, cache_write as i64, cost],
+            params![
+                id,
+                input as i64,
+                output as i64,
+                cache_read as i64,
+                cache_write as i64,
+                total
+            ],
         )?;
         Ok(())
     }
@@ -667,6 +695,28 @@ pub fn next_seq(session: &crate::session::Session) -> u64 {
     session.last_seq() + 1
 }
 
+/// Render money as plain decimal text: no exponent, no more than 12 fractional digits,
+/// trailing zeros trimmed. `1.6e-5` becomes `0.000016`.
+pub fn decimal(value: f64) -> String {
+    if !value.is_finite() {
+        return "0".into();
+    }
+    if value == 0.0 {
+        return "0".into();
+    }
+    let mut text = format!("{value:.12}");
+    while text.ends_with('0') {
+        text.pop();
+    }
+    if text.ends_with('.') {
+        text.pop();
+    }
+    if text.is_empty() || text == "-0" {
+        return "0".into();
+    }
+    text
+}
+
 /// What the runtime records when it appends a user message: the deliveries that produced
 /// it, so the inbox rows can be deleted in the same transaction.
 pub fn delivery_ids_of(event: &Event) -> Vec<String> {
@@ -676,5 +726,20 @@ pub fn delivery_ids_of(event: &Event) -> Vec<String> {
             .map(|d| vec![d.id.clone()])
             .unwrap_or_default(),
         _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decimal;
+
+    #[test]
+    fn money_is_written_as_plain_decimal_text() {
+        assert_eq!(decimal(0.0), "0");
+        assert_eq!(decimal(1.6e-5), "0.000016");
+        assert_eq!(decimal(0.000001), "0.000001");
+        assert_eq!(decimal(12.5), "12.5");
+        assert_eq!(decimal(-0.0), "0");
+        assert_eq!(decimal(f64::NAN), "0");
     }
 }

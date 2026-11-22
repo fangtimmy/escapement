@@ -423,7 +423,7 @@ trait Environment {
 
 - 全部 `application/json`；请求/响应字段一律 `snake_case`。
 - 鉴权：`Authorization: Bearer <token>`；token 来自数据目录 `token` 文件。
-- 错误：HTTP 状态 + `{"error":{"code","message","details"}}`。`code` 固定集合：`not_found, invalid_argument, conflict, limit_exceeded, upstream_error, internal`。
+- 错误：HTTP 状态 + `{"error":{"code","message","details"}}`。`code` 固定集合：`not_found, invalid_argument, conflict, limit_exceeded, upstream_error, internal`。`details` 可选。
 - 分页：所有列表用 **keyset 游标**，不用 offset。响应 `{items, next_cursor}`；`next_cursor: null` 到底。
 - 流：`text/event-stream`，每帧 `id: <seq>`、`event: <类型>`、`data: <JSON>`；客户端用 `Last-Event-ID` 续流；服务端每 15s 发注释心跳。
 - 长任务的写操作返回 `202` 表示**已接受**，不表示完成。完成只能从 journal / 状态接口判定。
@@ -444,14 +444,14 @@ trait Environment {
 | `GET` | `/agents` | 列表，游标；`?status=&include=preview&limit=&cursor=` |
 | `GET` | `/agents/{id}` | 单个 agent（含 status / session_id / last_seq / usage） |
 | `PATCH` | `/agents/{id}` | 改配置：`{instructions?, provider_model?, reasoning?, tools?}`。**仅在空闲时允许**，否则 `409 conflict`，先 `cancel` |
-| `DELETE` | `/agents/{id}` | 停止 + settle 环境；session 保留可读（`?purge_session=true` 才删） |
+| `DELETE` | `/agents/{id}` | 停止 agent，session 保留可读（`purge_session` 见 §13） |
 | `POST` | `/agents/{id}/start` | 若 inbox 有 `Turn` 投递则开 run（幂等） |
 
 **输入**
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| `POST` | `/agents/{id}/deliver` | `{id?, inject, content, source?}` → `202 {delivery_id, position}` |
+| `POST` | `/agents/{id}/deliver` | `{id?, inject, content, source?}` → `202 {delivery_id, duplicate, position}`；`duplicate: true` 表示 `id` 已消费或已在队列，幂等 |
 | `POST` | `/agents/{id}/cancel` | `{reason?}` → `202`；当前 run 以 `cancelled` 结束 |
 
 **读取**
@@ -468,7 +468,7 @@ trait Environment {
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| `GET` | `/provider-models` | 游标列表 |
+| `GET` | `/provider-models` | `?after=<id>&limit=`，按 `id` 升序；`next_cursor` 是最后一行 id，到底为 `null` |
 | `POST` | `/provider-models` | `{base_url, api_key, model}` → 拉一次元数据并落行（见 §10） |
 | `GET` | `/provider-models/{id}` | 单行 |
 
@@ -480,15 +480,18 @@ trait Environment {
     "id": "ag_...",
     "name": "solver-1",
     "status": "running",
+    "cwd": "/data/workspaces/ag_...",
     "created_at": "2026-01-01T00:00:00Z",
     "updated_at": "2026-01-01T00:12:03Z",
     "session": { "id": "se_...", "last_seq": 812 },
-    "usage": { "input": 12003, "output": 4421, "cost": "0.0123" },
+    "usage": { "input": 12003, "output": 4421, "cache_read": 0, "cache_write": 0, "cost": "0.0123" },
     "preview": { "seq": 812, "role": "assistant", "text": "…" }
   }],
   "next_cursor": "eyJ1cGRhdGVkX2F0Ijoi…"
 }
 ```
+
+同一个视图用于 `GET /agents`、`GET /agents/{id}` 与写操作的响应。
 
 规则：
 

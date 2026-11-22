@@ -48,11 +48,13 @@ pub struct LocalEnvironment {
 
 impl LocalEnvironment {
     pub fn new(spec: EnvSpec, publish_dir: impl Into<PathBuf>) -> Result<Self> {
-        let root = spec
-            .root
-            .canonicalize()
+        // Create before canonicalizing: a fresh workspace has no canonical path yet, and
+        // a missing workspace must not be able to fail a run.
+        std::fs::create_dir_all(&spec.root)
             .map_err(|error| Error::InvalidArgument(format!("workspace {}: {error}", spec.root.display())))?;
-        std::fs::create_dir_all(&root)?;
+        let root = spec.root.canonicalize().map_err(|error| {
+            Error::InvalidArgument(format!("workspace {}: {error}", spec.root.display()))
+        })?;
         let publish_dir = publish_dir.into();
         std::fs::create_dir_all(&publish_dir)?;
         Ok(LocalEnvironment {
