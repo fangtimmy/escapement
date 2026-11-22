@@ -69,6 +69,7 @@ fn object(properties: Value, required: &[&str]) -> Value {
 pub fn builtin_tools(limits: &Limits) -> Vec<ToolDecl> {
     vec![
         ToolDecl {
+            mcp: None,
             name: "read".into(),
             description: format!(
                 "Read a file. Supports text files and images (png, jpeg, webp, gif). \
@@ -87,6 +88,7 @@ pub fn builtin_tools(limits: &Limits) -> Vec<ToolDecl> {
             ),
         },
         ToolDecl {
+            mcp: None,
             name: "write".into(),
             description: "Write content to a file. Creates the file if it does not exist, \
                           overwrites if it does, and creates parent directories."
@@ -100,6 +102,7 @@ pub fn builtin_tools(limits: &Limits) -> Vec<ToolDecl> {
             ),
         },
         ToolDecl {
+            mcp: None,
             name: "edit".into(),
             description: "Make precise file edits with exact text replacement. Each edit is \
                           matched against the original file and must be unique and non-overlapping."
@@ -125,6 +128,7 @@ pub fn builtin_tools(limits: &Limits) -> Vec<ToolDecl> {
             ),
         },
         ToolDecl {
+            mcp: None,
             name: "bash".into(),
             description: "Execute a bash command in the workspace directory. Returns stdout and \
                           stderr. Output is truncated to the last 2000 lines or 50KB (whichever \

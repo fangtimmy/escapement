@@ -335,7 +335,10 @@ fn synthetic(data_dir: &Path, report: &mut Value) {
             Event::InstructionsChanged {
                 text: "be brief".into(),
             },
-            Event::ToolsChanged { tools: vec![] },
+            Event::ToolsChanged {
+                mcp_servers: Default::default(),
+                tools: vec![],
+            },
         ] {
             session.append(event, at.clone()).expect("config");
         }

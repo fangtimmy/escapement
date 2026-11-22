@@ -7,6 +7,7 @@
 
 mod compaction;
 pub mod compile;
+mod config;
 pub mod schema;
 mod state;
 
@@ -17,6 +18,7 @@ use crate::{Error, Limits, Result};
 
 pub use compaction::{compile_compaction, context_tokens, keep_from, should_compact};
 pub use compile::{CompiledRequest, compile};
+pub use config::{McpBinding, McpServer, McpServers, RequestConfig};
 pub use state::{CompactionInfo, State};
 
 /// Validate one call's arguments against a declared tool's schema subset.
@@ -96,6 +98,9 @@ pub struct ToolDecl {
     pub name: String,
     pub description: String,
     pub parameters: Value,
+    /// Routing is a journal fact, not part of the model-facing declaration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<McpBinding>,
 }
 
 /// One tool call requested by the model.
@@ -199,6 +204,8 @@ pub struct ConfigRefs {
     pub reasoning: Seq,
     pub instructions: Seq,
     pub tools: Seq,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_prompt: Option<Seq>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -267,7 +274,13 @@ pub enum Event {
         text: String,
     },
     ToolsChanged {
+        #[serde(default, skip_serializing_if = "McpServers::is_empty")]
+        mcp_servers: McpServers,
         tools: Vec<ToolDecl>,
+    },
+    CompactionPromptChanged {
+        /// An explicit null resets the default; it does not fall back to an older change.
+        text: Option<String>,
     },
     UserMessage {
         content: Vec<Content>,
@@ -369,6 +382,7 @@ impl Event {
             Event::ReasoningChanged { .. } => "reasoning.changed",
             Event::InstructionsChanged { .. } => "instructions.changed",
             Event::ToolsChanged { .. } => "tools.changed",
+            Event::CompactionPromptChanged { .. } => "compaction_prompt.changed",
             Event::UserMessage { .. } => "user.message",
             Event::RunStart { .. } => "run.start",
             Event::RunEnd { .. } => "run.end",
@@ -541,6 +555,10 @@ impl Session {
 
     pub fn entries(&self) -> &[Entry] {
         &self.entries
+    }
+
+    pub fn request_config(&self) -> RequestConfig<'_> {
+        RequestConfig::from_entries(self.entries())
     }
 
     pub fn state(&self) -> &State {

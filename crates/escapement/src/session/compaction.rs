@@ -10,14 +10,13 @@
 
 use serde_json::{Value, json};
 
-use super::compile::compile;
-use super::{Capabilities, CompiledRequest, Content, Entry, Event, Seq, State};
+use super::compile::{check_request_size, project_messages};
+use super::{Capabilities, CompiledRequest, Content, Entry, Event, RequestConfig, Seq, State};
 use crate::Result;
 use crate::limits::Limits;
 
-/// The summariser's instructions. Fixed on purpose: the shape of a summary is part of the
-/// journal's meaning — it is what a later turn sees in place of history — so it is not a
-/// per-agent prompt the business layer gets to renegotiate.
+/// Default summarizer instructions. A session may replace them without changing the
+/// cut, summary framing, or run invariants.
 pub const SUMMARIZER: &str = "\
 You compress a conversation into a handover note for the next turn. Reply with the note
 only: no preamble, no code fences, no closing question.
@@ -68,33 +67,36 @@ pub fn compile_compaction(
         .iter()
         .position(|entry| entry.seq >= keep_from)
         .unwrap_or(entries.len());
-    let mut compiled = compile(
-        &entries[..cut],
-        state,
-        capabilities,
-        (limits.max_summary_bytes / 4) as u32,
-        limits,
-    )?;
-    compiled.messages[0] = json!({ "role": "system", "content": SUMMARIZER });
+    let config = RequestConfig::from_entries(entries);
+    let system =
+        json!({ "role": "system", "content": config.compaction_prompt.unwrap_or(SUMMARIZER) });
+    let mut messages = project_messages(&entries[..cut], state, capabilities, system);
     // Trim what the summariser reads so its own prompt fits: long tool dumps are the main
     // reason history stopped fitting in the first place.
-    truncate_for_summary(&mut compiled.messages);
+    truncate_for_summary(&mut messages);
 
     let appendix = file_appendix(&entries[..cut]);
-    let mut instruction = INSTRUCTION.to_string();
+    let mut instruction = if config.compaction_prompt.is_some() {
+        "Summarise the conversation above. Everything before the recent turns will be replaced by your summary."
+    } else {
+        INSTRUCTION
+    }.to_string();
     if !appendix.is_empty() {
         instruction.push_str("\n\n");
         instruction.push_str(&appendix);
     }
-    compiled.messages.push(json!({
+    messages.push(json!({
         "role": "user",
         "content": [{ "type": "text", "text": instruction }],
     }));
-
-    // A summariser must not call tools: a tool call here would be an effect nobody asked
-    // for, in a turn whose only job is to write text.
-    compiled.tools.clear();
-    Ok(compiled)
+    let request = CompiledRequest {
+        messages,
+        tools: Vec::new(),
+        max_output_tokens: (limits.max_summary_bytes / 4) as u32,
+        reasoning_effort: config.reasoning_effort.map(str::to_owned),
+    };
+    check_request_size(&request, entries, limits)?;
+    Ok(request)
 }
 
 fn truncate_for_summary(messages: &mut [Value]) {

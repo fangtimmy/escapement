@@ -1023,6 +1023,7 @@ async fn a_crashed_journal_is_recovered_at_the_next_run() {
     session
         .append(
             Event::ToolsChanged {
+                mcp_servers: Default::default(),
                 tools: escapement::tools::builtin_tools(&Limits::default()),
             },
             now(),
@@ -1254,6 +1255,7 @@ async fn a_crash_between_inject_and_run_start_is_repaired() {
     session
         .append(
             Event::ToolsChanged {
+                mcp_servers: Default::default(),
                 tools: escapement::tools::builtin_tools(&Limits::default()),
             },
             now(),

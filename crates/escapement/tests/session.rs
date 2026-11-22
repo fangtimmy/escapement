@@ -14,6 +14,7 @@ fn at() -> String {
 
 fn tool(name: &str) -> ToolDecl {
     ToolDecl {
+        mcp: None,
         name: name.to_string(),
         description: "test tool".to_string(),
         parameters: json!({
@@ -53,6 +54,7 @@ fn configured() -> Session {
     session
         .append(
             Event::ToolsChanged {
+                mcp_servers: Default::default(),
                 tools: vec![tool("read"), tool("bash")],
             },
             at(),
@@ -1067,7 +1069,9 @@ fn tool_schemas_outside_the_subset_are_refused() {
     let err = session
         .append(
             Event::ToolsChanged {
+                mcp_servers: Default::default(),
                 tools: vec![ToolDecl {
+                    mcp: None,
                     name: "bad".into(),
                     description: String::new(),
                     parameters: json!({ "$ref": "#/definitions/x" }),
@@ -1077,6 +1081,133 @@ fn tool_schemas_outside_the_subset_are_refused() {
         )
         .unwrap_err();
     assert!(matches!(err, Error::Invalid { .. }));
+}
+
+#[test]
+fn latest_changes_are_read_from_the_selected_prefix() {
+    use escapement::session::{McpBinding, McpServer};
+
+    let mut session = configured();
+    let mut external = tool("mcp__tickets__lookup");
+    external.mcp = Some(McpBinding {
+        server: "tickets".into(),
+        name: "lookup".into(),
+    });
+    let server = McpServer::StreamableHttp {
+        url: "https://example.test/mcp".into(),
+        bearer_token_env: None,
+    };
+    session
+        .append(
+            Event::ToolsChanged {
+                mcp_servers: [("tickets".into(), server)].into(),
+                tools: vec![external.clone()],
+            },
+            at(),
+        )
+        .unwrap();
+    let old_head = session.last_seq() as usize;
+    session
+        .append(
+            Event::InstructionsChanged {
+                text: "Updated".into(),
+            },
+            at(),
+        )
+        .unwrap();
+    session
+        .append(Event::ProviderModelChanged { provider_model: 7 }, at())
+        .unwrap();
+    session
+        .append(
+            Event::ToolsChanged {
+                mcp_servers: Default::default(),
+                tools: vec![],
+            },
+            at(),
+        )
+        .unwrap();
+    assert_eq!(session.request_config().provider_model, Some(7));
+    assert!(session.request_config().tools.is_empty());
+
+    let prefix = Session::open(
+        "s1",
+        session.entries()[..=old_head].to_vec(),
+        Limits::default(),
+    )
+    .unwrap();
+    assert_eq!(prefix.request_config().provider_model, Some(1));
+    assert_eq!(prefix.request_config().tools, &[external]);
+    let request = compile(
+        prefix.entries(),
+        prefix.state(),
+        caps(),
+        1024,
+        prefix.limits(),
+    )
+    .unwrap();
+    assert!(
+        request.messages[0]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("You are a test agent.")
+    );
+    assert_eq!(request.tools[0].name, "mcp__tickets__lookup");
+    assert!(request.tools[0].mcp.is_none());
+}
+
+#[test]
+fn compaction_uses_latest_prompt_even_if_changed_after_the_message_cut() {
+    use escapement::session::compile_compaction;
+
+    let mut session = configured();
+    user(&mut session, "old history");
+    let keep_from = session.last_seq() + 1;
+    user(&mut session, "recent history");
+    session
+        .append(
+            Event::CompactionPromptChanged {
+                text: Some("Extract only durable facts.".into()),
+            },
+            at(),
+        )
+        .unwrap();
+    let request = compile_compaction(
+        session.entries(),
+        session.state(),
+        keep_from,
+        caps(),
+        session.limits(),
+    )
+    .unwrap();
+    assert_eq!(
+        request.messages[0]["content"],
+        "Extract only durable facts."
+    );
+    assert!(request.tools.is_empty());
+    assert!(
+        !json!(request.messages)
+            .to_string()
+            .contains("recent history")
+    );
+
+    session
+        .append(Event::CompactionPromptChanged { text: None }, at())
+        .unwrap();
+    let request = compile_compaction(
+        session.entries(),
+        session.state(),
+        keep_from,
+        caps(),
+        session.limits(),
+    )
+    .unwrap();
+    assert!(
+        request.messages[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("## Goal")
+    );
 }
 
 #[test]

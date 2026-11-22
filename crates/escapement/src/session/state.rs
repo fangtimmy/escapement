@@ -9,7 +9,7 @@ use crate::{Error, Limits, Result};
 
 use super::{
     Call, CallRef, ConfigRefs, Content, DeliveryRef, Event, Outcome, Purpose, Seq, ToolDecl,
-    ToolOutcome, UsageReport, schema,
+    ToolOutcome, UsageReport,
 };
 
 /// Two levels of boundary. A *turn* boundary is the only place new input may enter
@@ -72,6 +72,7 @@ pub struct State {
     reasoning_effort: Option<String>,
     instructions: Option<Seq>,
     tools: Option<Seq>,
+    compaction_prompt: Option<Seq>,
     instructions_text: String,
     tool_decls: Vec<ToolDecl>,
 
@@ -118,6 +119,7 @@ impl State {
             reasoning: self.reasoning?,
             instructions: self.instructions?,
             tools: self.tools?,
+            compaction_prompt: self.compaction_prompt,
         })
     }
 
@@ -288,17 +290,24 @@ impl State {
                 self.instructions = Some(seq);
                 self.instructions_text = text.clone();
             }
-            Event::ToolsChanged { tools } => {
+            Event::ToolsChanged { mcp_servers, tools } => {
                 require(self.is_boundary(), seq, "configuration change inside a run")?;
-                let mut seen = HashSet::new();
-                for tool in tools {
-                    require(!tool.name.trim().is_empty(), seq, "empty tool name")?;
-                    require(seen.insert(tool.name.as_str()), seq, "duplicate tool name")?;
-                    schema::validate_declaration(&tool.parameters)
-                        .map_err(|reason| Error::Invalid { seq, reason })?;
-                }
+                super::config::validate_tools(mcp_servers, tools)
+                    .map_err(|reason| Error::Invalid { seq, reason })?;
                 self.tools = Some(seq);
                 self.tool_decls = tools.clone();
+            }
+            Event::CompactionPromptChanged { text } => {
+                require(self.is_boundary(), seq, "configuration change inside a run")?;
+                if let Some(text) = text {
+                    require(!text.trim().is_empty(), seq, "empty compaction prompt")?;
+                    require_limit(
+                        text.len() <= limits.max_entry_bytes,
+                        seq,
+                        "compaction prompt bytes",
+                    )?;
+                }
+                self.compaction_prompt = Some(seq);
             }
 
             Event::UserMessage {

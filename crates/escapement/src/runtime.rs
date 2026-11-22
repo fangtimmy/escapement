@@ -226,6 +226,7 @@ impl<F: BackendFactory> Engine<F> {
         )?;
         journal.append(
             Event::ToolsChanged {
+                mcp_servers: Default::default(),
                 tools: input
                     .tools
                     .unwrap_or_else(|| tools::builtin_tools(&self.limits)),
@@ -302,6 +303,7 @@ impl<F: BackendFactory> Engine<F> {
                 &mut journal,
                 agent_id,
                 Event::ToolsChanged {
+                    mcp_servers: Default::default(),
                     tools: declarations,
                 },
             )?;
@@ -446,7 +448,8 @@ impl<F: BackendFactory> Engine<F> {
                 | Event::ProviderModelChanged { .. }
                 | Event::ReasoningChanged { .. }
                 | Event::InstructionsChanged { .. }
-                | Event::ToolsChanged { .. } => config_head = entry.seq,
+                | Event::ToolsChanged { .. }
+                | Event::CompactionPromptChanged { .. } => config_head = entry.seq,
                 Event::RunEnd { .. } => {
                     if points.is_empty() && config_head < entry.seq {
                         points.push(Checkpoint {
@@ -973,10 +976,13 @@ impl<F: BackendFactory> Engine<F> {
 
     /// The provider row and its metadata, which every request needs.
     fn model_row(&self, journal: &Session) -> Result<(ProviderModelRow, ModelInfo)> {
-        let provider_model = journal.state().provider_model_id().ok_or(Error::Invalid {
-            seq: journal.last_seq(),
-            reason: "configuration incomplete",
-        })?;
+        let provider_model = journal
+            .request_config()
+            .provider_model
+            .ok_or(Error::Invalid {
+                seq: journal.last_seq(),
+                reason: "configuration incomplete",
+            })?;
         let row = self
             .store
             .get_provider_model(provider_model)?
@@ -1003,6 +1009,14 @@ impl<F: BackendFactory> Engine<F> {
             reason: "configuration incomplete",
         })?;
         let context = journal.last_seq();
+        let compiled = session::compile_compaction(
+            journal.entries(),
+            journal.state(),
+            keep_from,
+            info.capabilities,
+            &self.limits,
+        )?;
+        let backend = self.factory.build(row)?;
         self.commit(
             journal,
             agent_id,
@@ -1014,14 +1028,6 @@ impl<F: BackendFactory> Engine<F> {
         let run = self.commit(journal, agent_id, Event::RunStart { compact: true })?;
         self.store.set_status(agent_id, "running")?;
 
-        let compiled = session::compile_compaction(
-            journal.entries(),
-            journal.state(),
-            keep_from,
-            info.capabilities,
-            &self.limits,
-        )?;
-        let backend = self.factory.build(row)?;
         let assistant = self.commit(
             journal,
             agent_id,

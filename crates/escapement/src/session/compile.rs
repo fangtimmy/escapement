@@ -18,7 +18,9 @@ use serde_json::{Map, Value, json};
 
 use crate::{Error, Limits, Result};
 
-use super::{Call, Capabilities, Content, Entry, Event, Outcome, Seq, State, ToolDecl};
+use super::{
+    Call, Capabilities, Content, Entry, Event, Outcome, RequestConfig, Seq, State, ToolDecl,
+};
 
 /// Everything the provider layer needs except the model id and the API key, which
 /// live on the immutable `provider_models` row.
@@ -52,6 +54,8 @@ impl CompiledRequest {
 const COMPACTION_PREFIX: &str = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
 const COMPACTION_SUFFIX: &str = "\n</summary>";
 
+/// Compile a journal prefix and the state replayed from that same prefix. Pass a
+/// prefix ending at `assistant.start.context` to reconstruct a historical request.
 pub fn compile(
     entries: &[Entry],
     state: &State,
@@ -59,8 +63,37 @@ pub fn compile(
     max_output_tokens: u32,
     limits: &Limits,
 ) -> Result<CompiledRequest> {
-    let mut messages: Vec<Value> = Vec::new();
-    messages.push(system_message(state));
+    let config = RequestConfig::from_entries(entries);
+    let request = CompiledRequest {
+        messages: project_messages(
+            entries,
+            state,
+            capabilities,
+            system_message(state.cwd(), config.instructions),
+        ),
+        tools: config
+            .tools
+            .iter()
+            .cloned()
+            .map(|mut tool| {
+                tool.mcp = None;
+                tool
+            })
+            .collect(),
+        max_output_tokens,
+        reasoning_effort: config.reasoning_effort.map(str::to_owned),
+    };
+    check_request_size(&request, entries, limits)?;
+    Ok(request)
+}
+
+pub(super) fn project_messages(
+    entries: &[Entry],
+    state: &State,
+    capabilities: Capabilities,
+    system: Value,
+) -> Vec<Value> {
+    let mut messages = vec![system];
 
     if let Some(compaction) = state.latest_compaction() {
         let text = format!(
@@ -201,16 +234,17 @@ pub fn compile(
         }
     }
 
-    let tools = state.tools().to_vec();
-    let reasoning_effort = state.reasoning_effort();
-    let request = CompiledRequest {
-        messages,
-        tools,
-        max_output_tokens,
-        reasoning_effort,
-    };
+    messages
+}
 
-    let size = serde_json::to_vec(&request.messages)?.len();
+pub(super) fn check_request_size(
+    request: &CompiledRequest,
+    entries: &[Entry],
+    limits: &Limits,
+) -> Result<()> {
+    let size = serde_json::to_vec(&request.messages)?
+        .len()
+        .saturating_add(serde_json::to_vec(&tools_json(&request.tools))?.len());
     if size > limits.max_request_bytes {
         return Err(Error::Limit {
             seq: entries.len() as Seq,
@@ -218,18 +252,17 @@ pub fn compile(
         });
     }
 
-    Ok(request)
+    Ok(())
 }
 
-fn system_message(state: &State) -> Value {
+fn system_message(cwd: &str, instructions: Option<&str>) -> Value {
     let mut text = String::new();
-    let instructions = state.instructions();
-    if !instructions.is_empty() {
+    if let Some(instructions) = instructions {
         text.push_str(instructions);
         text.push_str("\n\n");
     }
     text.push_str("Current working directory: ");
-    text.push_str(state.cwd());
+    text.push_str(cwd);
     json!({ "role": "system", "content": text })
 }
 
