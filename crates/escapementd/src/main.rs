@@ -140,6 +140,14 @@ async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
         spill_retention_days,
     } = config;
     let store = Store::open(data_dir.join("escapement.db"))?;
+    // A previous process cannot still be running: this daemon owns the data directory. Any
+    // agent left `running` is a corpse, and showing it as busy would hide the fact that its
+    // open run is waiting to be recovered (which happens on its next run).
+    if let Ok(reset) = store.clear_running_status()
+        && reset > 0
+    {
+        println!("reset {reset} agent(s) left running by a previous process");
+    }
     let engine = Arc::new(Engine::new(
         store,
         HttpFactory,

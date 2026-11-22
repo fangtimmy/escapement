@@ -377,11 +377,17 @@ async fn cancel(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult<Sta
 ///
 /// A new turn can be delivered between the loop's last check and the `running` flag
 /// being cleared; re-checking here is what keeps that delivery from sitting idle.
+///
+/// One runner per agent: `conflict` means another task already owns this agent, and that
+/// task re-checks the queue before it exits, so returning loses nothing. Retrying here would
+/// burn a core fighting the owner for the store lock — under a burst of deliveries it starved
+/// every other request in the process.
 fn spawn_run(engine: Arc<Engine<HttpFactory>>, agent: String) {
     tokio::spawn(async move {
         loop {
             match engine.run(&agent).await {
-                Ok(()) | Err(Error::Conflict(_)) => {}
+                Ok(()) => {}
+                Err(Error::Conflict(_)) => return,
                 Err(error) => {
                     eprintln!("run {agent}: {error}");
                     return;
