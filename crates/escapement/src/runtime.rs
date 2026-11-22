@@ -544,11 +544,11 @@ impl<F: BackendFactory> Engine<F> {
         let truncated = Session::open(session_id, kept, self.limits.clone())?;
         if !truncated.state().is_boundary() {
             return Err(Error::InvalidArgument(format!(
-                "seq {to_seq} is not a turn boundary"
+                "seq {to_seq} is not a run boundary"
             )));
         }
-        // Configuration is not history: dropping it would leave a session that no request can
-        // be compiled for, which is never what "go back" means.
+        // Restore the configuration of the retained prefix, but never rewind before
+        // the initial fields required to compile a request exist.
         if truncated.state().config().is_none() {
             return Err(Error::InvalidArgument(
                 "rewinding this far would drop the session's configuration".into(),

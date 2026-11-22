@@ -1,6 +1,6 @@
 # escapement core spec
 
-状态：draft v0.1（只描述设计，尚无实现）
+状态：v0.1（实现契约）
 
 escapement 是多 agent loop 运行时。它拥有每个 agent 的会话 journal、驱动 loop、管理执行环境，并把"agent 能看到什么、能做什么"通过四张很窄的接口暴露给业务服务。
 
@@ -52,8 +52,9 @@ escapement 是多 agent loop 运行时。它拥有每个 agent 的会话 journal
 | **Agent** | 一个有名字的 loop 实例：`{id, name, cwd, environment, session_id, status}` |
 | **Session** | 该 agent 的 append-only journal，`seq` 从 0 单调递增；**1 agent : 1 session** |
 | **Entry** | journal 的一行：`{seq, at, event}` |
-| **Run** | 一次回合：`run.start` … `run.end` |
-| **Turn** | run 内的一次模型请求（assistant 回合） |
+| **Run** | 一轮运行：`run.start` … `run.end`，可含多个 step；通常在模型不再调用工具时结束 |
+| **Turn** | 一次模型请求：`assistant.start` … `assistant.end` |
+| **Step** | 一个 turn 加上它发起的工具批次；所有调用结算后该 step 才结束，没有工具时则与 turn 同时结束 |
 | **Delivery** | 一条被接受的输入：`{id, inject, content, source}`，进入 **inbox** |
 | **Environment** | 工具命令与文件操作实际执行的位置 |
 | **compile** | `(session 投影, 配置) → HTTP 请求` 的纯函数 |
@@ -118,7 +119,8 @@ struct Entry {
 | `provider_model.changed` | `provider_model: RowId` | 边界 |
 | `reasoning.changed` | `effort: Option<String>` | 边界 |
 | `instructions.changed` | `text` | 边界 |
-| `tools.changed` | `tools: Vec<ToolDecl>` | 边界 |
+| `tools.changed` | `tools: Vec<ToolDecl>, mcp_servers?`（全量快照，见 §7） | run 边界 |
+| `compaction_prompt.changed` | `text: string \| null`（`null` 恢复默认） | run 边界 |
 | `user.message` | `content, source?, delivery?` | 边界 |
 | `run.start` | `compact: bool = false` | 边界 |
 | `run.end` | `run: Seq, status: Outcome, elapsed_ms?` | 边界 |
@@ -129,10 +131,10 @@ struct Entry {
 | `thinking.delta` | `thinking: Seq, text` | 流式 |
 | `thinking.end` | `thinking, status: Outcome, elapsed_ms?` | 流式 |
 | `usage.report` | `assistant, codec, report, raw` | turn 结束前后 |
-| `toolcall.start` | `call: CallRef {assistant, index}` | 工具批次 |
+| `toolcall.start` | `call: CallRef {assistant, index}, idempotency_key?`（MCP 调用持有该 key） | 工具批次 |
 | `toolcall.output` | `call: CallRef, text` | 工具执行中（可选） |
 | `toolcall.end` | `call: CallRef, status: ToolOutcome, effect: Effect, content: Vec<Content>, elapsed_ms?` | 工具结束（被拒绝的调用可无 start） |
-| `context.compaction.start` | `context: Seq, keep_from: Option<Seq>`（`keep_from` 是 turn 边界的 `user.message` seq） | 边界 |
+| `context.compaction.start` | `context: Seq, keep_from: Option<Seq>`（`keep_from` 是一条 `user.message` 的 seq） | 边界 |
 | `context.compaction.end` | `compaction: Seq, status: Outcome, summary: Option<String>, elapsed_ms?` | 边界 |
 
 ```rust
@@ -147,19 +149,19 @@ enum Effect { None, Applied, Unknown }   // 副作用语义，见 §7.3
 
 两个边界，后续不变量都指向它们：
 
-- **turn 边界**：没有打开的 assistant / thinking / 未结算的工具调用 / 压缩。
-- **run 边界**：turn 边界 + 没有打开的 run。
+- **step 边界**：没有打开的 assistant / thinking，也没有未结算的工具调用。
+- **run 边界**：step 边界，且没有打开的 run 或压缩。
 
 1. `seq == 0` ⇒ 事件必须是 `session.created`，其余一切拒绝。
 2. `seq` 连续；不匹配即拒。
-3. 配置类事件（`provider_model.*`、`reasoning.*`、`instructions.*`、`tools.*`）只在 **run 边界** 允许。
-4. `user.message` 只在 **turn 边界** 允许；run 可以开着（这就是 step 注入）。
+3. 配置类事件只在 **run 边界** 允许。配置修改只在 runner 空闲时接受，运行中拒绝，不排队；一次修改的 journal 事件原子提交。
+4. `user.message` 只在 **step 边界** 允许；run 可以开着（这就是 step 注入）。
 5. 同一时刻最多一个 `assistant`、一个 `thinking`、一个 `toolcall` 处于打开状态。
 6. `assistant.delta` 的 `assistant` 必须是当前打开者；累计 `generated_bytes` 不超上限。
 7. `thinking.end` 必须先于同 turn 的 `assistant.end`。
 8. `assistant.end{calls}` 里 `index` 从 0 连续，`wire_id` 在全 session 唯一。
 9. 上一个 turn 的 `calls` 必须全部出现对应的 `toolcall.end`，才允许下一个 `assistant.start`（v1 无异步工具，见 §13）。
-10. `run.end` 只在 turn 边界允许；`status = completed` 要求该 run 至少有一个完成的 turn，且 `status != completed` 时可以把未完成的 assistant / thinking 记成 `interrupted`。
+10. `run.end` 只在 step 边界允许；`status = completed` 要求该 run 至少有一个完成的 turn，且 `status != completed` 时可以把未完成的 assistant / thinking 记成 `interrupted`。
 11. `run.start` 必须存在至少一条未消费的 `user.message`，除非 `compact: true`。
 12. 压缩只在 run 边界开始；压缩期间存在且只存在一个 `compact: true` 的内层 run（其 `assistant.purpose = compaction`），该 run 正常结算后才允许 `context.compaction.end`。
 13. `session.created.format_version` 必须等于当前版本，否则拒绝打开。
@@ -217,7 +219,11 @@ enum Effect { None, Applied, Unknown }   // 副作用语义，见 §7.3
 | `toolcall.end` | `tool`，`tool_call_id = wire_id` |
 | `context.compaction.end{summary}` | `user`，外层固定框架，见 §5.3 |
 
-`context_floor` + `keep_from` 之前的 turn 不再投影（已被摘要覆盖）。
+配置与消息是两次独立的查找。配置从目标前缀末尾倒序查找：每一类 change 只取第一条，找齐即停。
+当前请求用 journal head；重建历史请求用 `assistant.start.context`（含该 seq）。
+`provider_model.changed` 指向不可变的模型记录；`tools.changed` 总是整份替换，空数组不回退；
+`compaction_prompt.changed` 的 `null` 是一次明确重置。`context_floor` 只裁消息，不裁配置，
+因此较早的 change 仍能生效。回滚截断 journal，也恢复相同前缀下的配置。
 
 ### 5.2 中断策略（关键规则）
 
@@ -238,7 +244,7 @@ enum Effect { None, Applied, Unknown }   // 副作用语义，见 §7.3
 
 **context_tokens 来源**：取两者较大者——最近一条 `usage.report` 的 `input_tokens + cache_read_tokens`（缓存命中的 token 仍是提示的一部分，各家是否计入 `input_tokens` 不一致，所以两者相加，宁高不低），以及 floor 之后 journal 事件的 chars/4 估算。只信用量报告会落后一轮：实测 300k 窗口的模型曾被顶到 312,159 token 才压缩（一轮 3 个 50 KiB 读 ≈ 30k，超过 reserve）。图片每张固定 4096 token 估。
 
-**保留窗口**：`keep_recent_tokens` 默认 20000。最新一轮永远保留，再往旧逐轮扩展直到超预算。**切点必须落在 turn 边界**（某条 `user.message`），所以永远整轮保留——不做 pi 的「turn 内切分 + 前缀摘要」。
+**保留窗口**：`keep_recent_tokens` 默认 20000。最新一轮永远保留，再往旧逐轮扩展直到超预算。**切点必须是某条 `user.message`**，不切开一批工具调用。
 
 **压缩自身的形状（代码强制，规格 §6.2）**：`context.compaction.start` 与 `...end` 之间必须恰好有一个
 `compact:true` 的 run，且该 run 以完成收尾——否则一条手写的摘要就能把历史从投影里永久抹掉；
@@ -246,7 +252,7 @@ enum Effect { None, Applied, Unknown }   // 副作用语义，见 §7.3
 
 **摘要**：一次独立 `Purpose::Compaction` 的 turn，结果写进 `context.compaction.end{summary}`。
 
-- 结构化段落，固定顺序：Goal / State / Decisions / Open items / Next step。要求引用路径、标识符、数字与错误原文，而不是转述。
+- 默认结构：Goal / State / Decisions / Open items / Next step。会话最近一次 `compaction_prompt.changed` 可替换摘要 system prompt，`null` 恢复默认。手动和自动压缩都用它；都不暴露工具。
 - **累进**：请求里带上一份旧摘要（即投影里的 `<summary>` 框架），所以是「保留旧内容 + 合并新信息」；否则每压一次就丢掉更早的历史。
 - 摘要输入是 `[floor, keep_from)` 的常规投影，并做两处裁剪：
 
@@ -321,8 +327,8 @@ enum Inject { Turn, Step, Preempt, Compact }
 
 | 注入点 | 语义 | 与 cinnamon/pi 对应 |
 |---|---|---|
-| `Turn` | 本轮结束后作为下一条 `user.message` 开新 run | pi `followUp` / cinnamon `follow_up` |
-| `Step` | 当前 assistant turn 结束、工具批次全部结算后注入 | pi `steer` 默认 / cinnamon `steer` |
+| `Turn` | 兼容命名：这是给下一次 run 的输入，不是给下一次模型 turn 的输入 | pi `followUp` / cinnamon `follow_up` |
+| `Step` | 在 step 边界注入：模型 turn 已结束，且工具批次已全部结算 | pi `steer` 默认 / cinnamon `steer` |
 | `Preempt` | 立刻打断：模型流中止，或可中断工具被取消，然后在边界注入 | 无对应 |
 | `Compact` | 边界上强制压缩一次，与上下文大小无关；不产生 `user.message` | 无对应 |
 
@@ -361,7 +367,7 @@ v1 工具的 `interruptible`：`bash = true`（杀子进程，`effect: Unknown`�
 
 ## 7. 工具面
 
-### 7.1 v1 的四个工具
+### 7.1 四个内置工具
 
 | 工具 | 参数 | 中断 | 说明 |
 |---|---|---|---|
@@ -376,7 +382,7 @@ v1 工具的 `interruptible`：`bash = true`（杀子进程，`effect: Unknown`�
 
 ### 7.2 声明与参数校验
 
-- `tools.changed` 携带完整声明：`{name, description, parameters}`。
+- `tools.changed` 携带本会话**完整**的工具表：`{name, description, parameters, mcp?}`。前三项供模型使用，`mcp` 仅供执行器路由。
 - `parameters` 只允许**受限 JSON Schema 子集**（直接沿用 cinnamon 的做法）：`type/properties/required/additionalProperties/items/minItems/maxItems/minLength/maxLength/minimum/maximum/enum/const/anyOf/oneOf/allOf` + 注解（`title/description/default/examples/format` 等）。`$ref`、`pattern`、tuple `items`、`not` 等**在声明时就拒绝**。
 - 模型给出的参数在写入 journal 前校验；不合法 ⇒ `toolcall.end{status: rejected}`，参数原样保留在 journal 里便于解释。
 - 未声明的工具名 ⇒ `toolcall.end{status: rejected, reason: "unknown tool"}`。
@@ -389,30 +395,44 @@ v1 工具的 `interruptible`：`bash = true`（杀子进程，`effect: Unknown`�
 |---|---|---|
 | `None` | 无副作用（读、查询） | 可重试 |
 | `Applied` | 有副作用且确定成功 | 不重试 |
-| `Unknown` | 有副作用且结果不确定（超时、被杀、网络中断） | **永不自动重试**，交给业务决定 |
+| `Unknown` | 无法确认是否有副作用或是否已生效（MCP、超时、被杀、网络中断） | **永不自动重试**，交给业务决定 |
 
 工具实现方声明默认值（`bash` 默认 `Unknown`，`read/write/edit` 视成败 `None`/`Applied`）。写错了也必须落 journal——不可解释的成功比失败更糟。
 
-### 7.4 ToolProvider（内部抽象）
+### 7.4 会话级 MCP
 
-```rust
-trait ToolProvider {
-    fn declarations(&self) -> Vec<ToolDecl>;
-    async fn call(&self, ctx: ToolContext, name: &str, args: Value) -> ToolOutcome;
-}
+第一版只支持 Streamable HTTP 客户端，使用官方 Rust SDK `rmcp`。stdio 已计划，作为另一种 transport，
+不改变会话和工具绑定的形状。业务服务用标准 MCP SDK 实现 `tools/list` 和 `tools/call`。
 
-struct ToolContext {
-    agent_id: String,
-    session_id: String,
-    call_seq: u64,          // toolcall.start 的 seq
-    call_index: usize,
-    idempotency_key: String, // sha256(session_id, call_seq, call_index)
-    env: EnvHandle,
-    cancel: CancelToken,
+`tools.changed` 的 journal 事件体示例（无路由的工具为内置工具）：
+
+```json
+{
+  "type": "tools_changed",
+  "mcp_servers": {
+    "tickets": { "transport": "streamable_http", "url": "https://tools.example.com/mcp" }
+  },
+  "tools": [
+    {
+      "name": "mcp__tickets__lookup",
+      "description": "查询工单",
+      "parameters": { "type": "object", "properties": { "id": { "type": "string" } }, "required": ["id"] },
+      "mcp": { "server": "tickets", "name": "lookup" }
+    }
+  ]
 }
 ```
 
-内置实现：`builtin`（read/write/edit）、`environment`（bash）、`mcp`（业务插件，v1 可只做 stdio）。`idempotency_key` 是给**远端**提供方去重用的，核心自己不重试（§7.3）。
+- SDK 的 `mcp_servers` 按会话声明，允许 `allowed_tools` 按原始 MCP 工具名筛选（省略为全选，`[]` 不暴露工具）。
+  创建或更新时分页发现并校验声明，冻结实际工具列表和路由；不支持的 schema 或找不到的显式工具名使整次操作失败。
+  提交 `mcp_servers` 会整份替换，`{}` 移除所有 MCP 服务，不动内置工具。重提配置可刷新；不会自动跟随服务端通知。
+- 执行时按需连接；同一 runner 内可复用，绝不跨会话共享。连接不存盘，重启后仍用原来的声明，不重新发现。
+  工具结果走 journal：支持文本、归一化图片，以及无文本时的结构化内容。异步结果与交互式取输入不支持。
+- MCP 调用只发送一次，不因超时、断线或服务端会话过期重发。取消是尽力而为，不能撤回已经发生的副作用；
+  MCP 注解不当作副作用证明，`effect` 保守记为 `Unknown`。
+- 配置由受信任上层提交，连接从 daemon 的网络发起，不经过工具环境。可选 `bearer_token_env` 引用
+  daemon 的 `ESCAPEMENT_MCP_TOKEN_*` 变量；token 值不进 journal，连接参数不进模型请求。不在 URL 中嵌入凭据；
+  远程连接应使用 HTTPS。客户端不跟随重定向。
 
 ---
 
@@ -483,10 +503,10 @@ trait Environment {
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| `POST` | `/agents` | 建 agent：`{name, cwd?, instructions, provider_model, reasoning?, tools, environment}`。创建即建 session（`session.created` + 配置事件），返回 agent |
+| `POST` | `/agents` | 建 agent：`{name, cwd?, instructions, provider_model, reasoning?, tools?, mcp_servers?, compaction_prompt?, environment?}`。创建即建 session（`session.created` + 配置事件），返回 agent |
 | `GET` | `/agents` | 列表，游标；`?status=&include=preview&limit=&cursor=` |
 | `GET` | `/agents/{id}` | 单个 agent（含 status / session_id / last_seq / usage） |
-| `PATCH` | `/agents/{id}` | 改配置：`{instructions?, provider_model?, reasoning?, tools?}`。**仅在空闲时允许**，否则 `409 conflict`，先 `cancel` |
+| `PATCH` | `/agents/{id}` | 改配置：`{instructions?, provider_model?, reasoning?, tools?, mcp_servers?, compaction_prompt?}`。**仅在空闲时允许**，否则 `409 conflict`，先 `cancel` |
 | `DELETE` | `/agents/{id}` | 先 `cancel` 并等 run 退出（2s 内未停则 `409 conflict`），再 `settle` 环境；session 默认保留可读（读路径不经过 agent 行），`?purge_session=true` 才删（不可逆） |
 | `POST` | `/agents/{id}/start` | 若 inbox 有 `Turn` 投递则开 run（幂等） |
 
@@ -642,8 +662,8 @@ relay：    POST /agents/{id}/deliver（带同一个 delivery_id）
 工具的远端实现跑在**业务进程**里，因此：
 
 - 副作用与业务状态在**业务自己的事务**里完成。
-- 核心提供 `idempotency_key = sha256(session_id, call_seq, call_index)`；业务按它去重，核心重放/重试都安全。
-- 工具结果必须带 `effect`（§7.3），`Unknown` 一律交人判断。
+- 每个 MCP 调用的 `toolcall.start` 先持久化一个幂等键，然后通过 `tools/call.params._meta` 传 `escapement/idempotencyKey` 和 `escapement/sessionId`。同一次调用用同一个键；回滚后的新调用用新键。
+- 重放只读 journal，不重发调用，也不撤销业务副作用。MCP 结果的 `effect` 由核心记为 `Unknown`（§7.3）。
 
 ### 11.5 禁令
 
@@ -683,7 +703,8 @@ relay：    POST /agents/{id}/deliver（带同一个 delivery_id）
 | **异步工具 / `yield_time` / `write_stdin`** | v1 四个同步工具足够 | 出现真正的长任务工具（`pi-unified-exec` 那类） |
 | **多 agent 通信 / 频道** | 属于业务 | 业务需要群聊语义时，用两个 `deliver` 组合 |
 | **`Environment::Remote`** | 先做 local + docker | 需要跨机执行 |
-| **stdio 传输 / 嵌入式** | HTTP 是正典 | 需要"业务把核心当子进程拉起"且不想开端口 |
+| **MCP stdio** | 第一版面向独立业务服务，先用 Streamable HTTP | 接入由运行时管理的 MCP 子进程 |
+| **daemon stdio 传输 / 嵌入式** | HTTP 是正典 | 需要业务把核心当子进程拉起且不想开端口 |
 | **WebSocket** | SSE 已够（核心→客户端单向） | 需要高频双向（PTY attach） |
 | **Postgres** | SQLite 够单机 | 多写入者 / 跨机 |
 | **session 归档压缩** | 单机数据量可控 | 单库膨胀 |
@@ -738,7 +759,7 @@ relay：    POST /agents/{id}/deliver（带同一个 delivery_id）
 | 中断 | 中止即整条 assistant 不进投影 | 保留 text、丢弃 reasoning/tool_calls | 用户可见的半句话有价值，reasoning 无法合法重放 |
 | 孤儿 tool call | 补 `No result provided` 的 synthetic 结果 | 整条丢 | v1 无异步工具，不会产生孤儿 |
 | 中断后的连续性 | 无 | 无（明确不做思考摘要） | 保持简单；需要连续性由下一条 user 消息自己带 |
-| 压缩切分 | 可在 turn 内切，配前缀摘要 | 只在 turn 边界切，整轮保留 | 我们的边界不变量更严，换掉一整类状态 |
+| 压缩切分 | 可在 turn 内切，配前缀摘要 | 只在 `user.message` 的 seq 上切 | 我们的边界不变量更严，换掉一整类状态 |
 | 压缩超窗恢复 | 失败后做 omission edits + 重试一次 | 不重试，`status: failed`，错误原样返回 | 不确定的副作用与重放不自动做 |
 | 模型元数据 | 内置 catalog + 每模型 `inputLimits` | 只认 magpie `/models`，一组统一图片上限 | 我们不做供应商适配层 |
 | 工具结果 spill | 临时文件（`pi-output-*`） | `$DATA_DIR/tool-output/<session>/<seq>.log` | 可被保留策略覆盖，位置可预测 |

@@ -73,13 +73,48 @@ export type ProviderModel = {
   metadata: Record<string, unknown>;
 };
 
+export type ToolDeclaration = {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown> | boolean;
+};
+
+export type McpServer = {
+  transport: "streamable_http";
+  url: string;
+  /** Operator-provisioned ESCAPEMENT_MCP_TOKEN_* variable name in the daemon. */
+  bearer_token_env?: string;
+  /** Remote tool names. Omit to expose all, or use [] to expose none. */
+  allowed_tools?: string[];
+};
+
+export type McpServers = Record<string, McpServer>;
+
 export type CreateAgent = {
   name: string;
   instructions: string;
   provider_model: number;
   reasoning?: string;
+  /** Replace the default built-ins; [] disables them. Does not include MCP tools. */
+  tools?: ToolDeclaration[];
+  /** Servers and tools visible only to this session. */
+  mcp_servers?: McpServers;
+  /** Replaces the default summarizer prompt for both manual and automatic compaction. */
+  compaction_prompt?: string | null;
   cwd?: string;
   environment?: { kind: "local" } | { kind: "docker"; image: string };
+};
+
+/** Changes are atomic and only accepted when the session is idle. Omit fields to keep them. */
+export type PatchAgent = {
+  instructions?: string;
+  provider_model?: number;
+  reasoning?: string;
+  tools?: ToolDeclaration[];
+  /** Replace the session's MCP configuration. {} removes every MCP server. */
+  mcp_servers?: McpServers;
+  /** Replace the summarizer prompt, or set null to restore the default. */
+  compaction_prompt?: string | null;
 };
 
 export type Delivery = {
@@ -180,15 +215,7 @@ export class Escapement {
     });
   }
 
-  patchAgent(
-    id: string,
-    patch: {
-      instructions?: string;
-      provider_model?: number;
-      reasoning?: string;
-      tools?: unknown[];
-    },
-  ) {
+  patchAgent(id: string, patch: PatchAgent) {
     return this.request<Agent>("PATCH", `/agents/${id}`, { body: patch });
   }
 
@@ -251,7 +278,7 @@ export class Escapement {
   messages(sessionId: string) {
     return this.request<{
       messages: unknown[];
-      tools: unknown[];
+      tools: ToolDeclaration[];
       max_output_tokens: number;
     }>("GET", `/sessions/${sessionId}/messages`);
   }

@@ -41,9 +41,9 @@ Two data flows, and only two:
 - **core → business**: nothing is pushed. Business pulls journal entries by `seq`. The
   SSE stream feeds a UI; it is not a delivery channel for logic.
 
-Tool side effects run in the business process, not here, and carry a core-computed
-`idempotency_key = sha256(session_id, call_seq, call_index)` so a retry after a crash is
-safe on their side.
+External tool side effects run in business-owned MCP servers. The core journals an
+idempotency key before the call and never automatically re-sends it. Journal replay
+and rewind do not undo business side effects.
 
 ## Run it
 
@@ -92,9 +92,10 @@ curl -s -H "$H" -H 'content-type: application/json' \
 curl -s -H "$H" "http://127.0.0.1:7411/sessions/se_.../events?from_seq=0"
 ```
 
-`inject` is `turn`, `step` or `preempt`: a turn opens a run, a step lands before the next
-request, a preempt also lands at the next turn boundary. `cancel` is separate, because
-stopping is not the same as inserting.
+A **turn** is one model request. A **step** is that turn plus all its tool calls. A
+**run** is one or more steps. The existing `inject: "turn"` schedules input for a new
+run; `inject: "step"` lands after the current tool batch, before the next model request.
+`cancel` stops a run without injecting anything.
 
 ## TypeScript client
 
@@ -125,14 +126,48 @@ for await (const entry of client.stream(agent.session.id, { fromSeq: 0 })) {
 `bun run typecheck` checks it; `bun run smoke` exercises it against a running daemon
 (`ESCAPEMENT_TOKEN`, optional `ESCAPEMENT_SMOKE_DELIVER=1` to deliver a real turn).
 
+### Session tools and prompts
+
+Register a business-owned Streamable HTTP MCP server for one session:
+
+```ts
+const agent = await client.createAgent({
+  name: "ticket-assistant",
+  provider_model: 1,
+  instructions: "You are a ticket assistant.",
+  compaction_prompt: "Keep ticket IDs, user commitments, and open items.",
+  mcp_servers: {
+    tickets: {
+      transport: "streamable_http",
+      url: "https://tools.example.com/mcp",
+      allowed_tools: ["lookup"],
+    },
+  },
+});
+
+await client.patchAgent(agent.id, {
+  instructions: "Confirm before changing a ticket.",
+  compaction_prompt: null, // reset to the default
+  mcp_servers: {},         // remove MCP servers; keep built-in tools
+});
+```
+
+Changes are atomic and only accepted when that session is idle. Omitting a field leaves it
+alone; sending `mcp_servers` replaces the whole map and rediscovers the selected tools. The
+journal holds the resulting catalog, so reconnecting or restarting does not change what the
+model sees. MCP server implementations need only the standard MCP protocol. See
+[the session format](docs/spec/core.md#74-会话级-mcp) for routing, bearer-token references,
+and idempotency metadata. MCP stdio is planned, not implemented.
+
 ## Status
 
 Done: journal + invariants, compile, SQLite store, run loop, steering, cancellation,
 crash recovery, compaction (automatic and on request), rewind to a checkpoint, image
 normalization at ingress, the four tools (`read/write/edit/bash`, pi parameter names), the
 local and docker environments,
-HTTP + SSE, spill retention and `purge_session`, 74 tests (including docker ones that
-skip when no image is available), and an end-to-end run against a real gateway.
+HTTP + SSE, spill retention and `purge_session`, session-scoped MCP registration, and
+tests for the journal, loop, HTTP MCP transport, and Docker (skipped if no image is
+available).
 
 Under load ([`docs/stress.md`](docs/stress.md)): 24 concurrent agents, 240 turns, zero
 failures; SIGKILL mid-tool recovered from the journal alone; 20 concurrent deliveries with
