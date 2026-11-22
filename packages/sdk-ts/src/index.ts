@@ -36,7 +36,7 @@ export type Content =
       detail?: "low" | "high" | "auto";
     };
 
-export type Inject = "turn" | "step" | "preempt";
+export type Inject = "turn" | "step" | "preempt" | "compact";
 
 export type Agent = {
   id: string;
@@ -85,8 +85,22 @@ export type CreateAgent = {
 export type Delivery = {
   id?: string;
   inject: Inject;
-  content: Content[];
+  /// Omitted for `compact`, which carries no message.
+  content?: Content[];
   source?: string;
+};
+
+export type Checkpoint = {
+  seq: number;
+  at: string;
+  /// `empty` (configured, no message yet) or `turn` (right after a run ended).
+  kind: "empty" | "turn" | string;
+};
+
+export type RewindAck = {
+  session_id: string;
+  last_seq: number;
+  removed: number;
 };
 
 export type DeliverAck = {
@@ -199,6 +213,17 @@ export class Escapement {
     return this.request<void>("POST", `/agents/${agentId}/cancel`, { empty: true });
   }
 
+  /**
+   * Ask for one compaction at the next run boundary, whatever the context size says.
+   *
+   * Queue work like any other delivery: it is accepted (202) and happens later, at a boundary.
+   * A session with a single turn has nothing to summarise, so the request is consumed and does
+   * nothing. Watch `context.compaction.*` entries for the outcome.
+   */
+  compact(agentId: string, id?: string) {
+    return this.deliver(agentId, { id, inject: "compact" });
+  }
+
   // ----------------------------------------------------------------- sessions
 
   getSession(id: string) {
@@ -239,6 +264,24 @@ export class Escapement {
       cache_write_tokens: number;
       cost: string;
     }>("GET", `/sessions/${sessionId}/usage`);
+  }
+
+  /** Positions this session may be rewound to, derived from the journal on demand. */
+  checkpoints(sessionId: string) {
+    return this.request<{ items: Checkpoint[] }>("GET", `/sessions/${sessionId}/checkpoints`);
+  }
+
+  /**
+   * Cut the journal back to `toSeq`: everything after it is deleted, not hidden.
+   *
+   * The target must be a checkpoint (a run boundary that still has the configuration). Returns
+   * the new head. Usage is not refunded, and a client holding a stream past the new head will
+   * simply see no more events — re-read the journal instead.
+   */
+  rewind(sessionId: string, toSeq: number) {
+    return this.request<RewindAck>("POST", `/sessions/${sessionId}/rewind`, {
+      body: { to_seq: toSeq },
+    });
   }
 
   /**

@@ -128,9 +128,10 @@ for await (const entry of client.stream(agent.session.id, { fromSeq: 0 })) {
 ## Status
 
 Done: journal + invariants, compile, SQLite store, run loop, steering, cancellation,
-crash recovery, compaction, image normalization at ingress, the four tools
-(`read/write/edit/bash`, pi parameter names), the local and docker environments,
-HTTP + SSE, spill retention and `purge_session`, 69 tests (including docker ones that
+crash recovery, compaction (automatic and on request), rewind to a checkpoint, image
+normalization at ingress, the four tools (`read/write/edit/bash`, pi parameter names), the
+local and docker environments,
+HTTP + SSE, spill retention and `purge_session`, 74 tests (including docker ones that
 skip when no image is available), and an end-to-end run against a real gateway.
 
 Under load ([`docs/stress.md`](docs/stress.md)): 24 concurrent agents, 240 turns, zero

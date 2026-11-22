@@ -310,8 +310,10 @@ struct Delivery {
     source: Option<String>, // "chat" / "calendar" / "tool:<call>"
 }
 
-enum Inject { Turn, Step, Preempt }
+enum Inject { Turn, Step, Preempt, Compact }
 ```
+
+`Compact` 是唯一不带 `content` 的投递：它不是一条消息，而是「在下个 run 边界做一次压缩」的请求。
 
 `POST /agents/{id}/deliver` 返回 `202 {delivery_id, position}`；`position` 是该 agent 当前 inbox 长度序号（仅用于展示，不是稳定游标）。
 
@@ -322,8 +324,17 @@ enum Inject { Turn, Step, Preempt }
 | `Turn` | 本轮结束后作为下一条 `user.message` 开新 run | pi `followUp` / cinnamon `follow_up` |
 | `Step` | 当前 assistant turn 结束、工具批次全部结算后注入 | pi `steer` 默认 / cinnamon `steer` |
 | `Preempt` | 立刻打断：模型流中止，或可中断工具被取消，然后在边界注入 | 无对应 |
+| `Compact` | 边界上强制压缩一次，与上下文大小无关；不产生 `user.message` | 无对应 |
 
 单独一个开关 `POST /agents/{id}/cancel {reason}`：不注入任何内容，直接中止当前 run（`run.end{status: cancelled}`）。
+
+**手动压缩**（`inject: "compact"`）走同一条 inbox：它在 run 边界执行（`context.compaction.start` →
+一个 `compact:true` 的 run → `context.compaction.end`），用和自动触发**同一套** `keep_from` 规则
+（最新一轮永远保留）。因此：
+
+- 只有一轮历史时没有可摘要的东西，请求会被消费但不产生任何事件、也不调用模型；
+- 压缩完成、失败或取消都以 journal 事件体现（`compaction.end{status}`），业务据此判断；
+- 被取消时请求留在队列里，下次 `start` 重试；其余情况一律消费（避免同一个请求反复烧模型调用）。
 
 退化阶梯（必须在 journal 里留痕）：
 
@@ -493,6 +504,8 @@ trait Environment {
 | `GET` | `/sessions/{id}` | `{id, agent_id, format_version, first_seq, last_seq, status}` |
 | `GET` | `/sessions/{id}/events` | `?from_seq=&until_seq=&limit=` → `{items: [Entry], next_seq}` |
 | `GET` | `/sessions/{id}/stream` | SSE；`?from_seq=` 或 `Last-Event-ID` 续流 |
+| `GET` | `/sessions/{id}/checkpoints` | `{items: [{seq, at, kind}]}`；`kind` 为 `empty`（配置齐全、尚无消息）或 `turn`（某个 run 结束处）。现场从 journal 推导，不落库 |
+| `POST` | `/sessions/{id}/rewind` | `{to_seq}` → `{session_id, last_seq, removed}`；把 journal 截断到 `to_seq`，删除其后的所有条目（见 §9.5） |
 | `GET` | `/sessions/{id}/messages` | 投影后的消息视图（只读便利接口，等价于 compile 的消息数组） |
 | `GET` | `/sessions/{id}/usage` | 累计用量与成本 |
 
@@ -544,6 +557,24 @@ idle ──deliver(Turn)──> starting ──> running ──run.end──> id
 `status` 是投影出来的，不是第二个真相来源。
 
 ---
+
+### 9.5 回滚（rewind）
+
+journal 是唯一真相，所以回滚不是「隐藏尾部」而是**删掉尾部**：截断后剩下的 journal 仍然是完整的真相，
+不存在指向已删除 seq 的引用。
+
+- **合法位置**：`GET /sessions/{id}/checkpoints` 给出的点，即 run 边界。实现会重放截断后的前缀，
+  复用全部 append-time 不变量，并要求 `is_boundary()`；落在半轮（assistant 没有 end、工具没有结果、
+  压缩没有 summary）上的 `to_seq` 一律 `400 invalid_argument`。
+- **配置不可丢**：截断到一个配置事件之前的点会让会话无法编译请求，因此最早的回滚点是「配置齐全、
+  尚无 `user.message`」的位置（`kind: "empty"`），不是 seq 0。
+- **inbox 对账**：`consumed_seq > to_seq` 的投递行被删除——它的消息已经不存在了，业务必须能用同一
+  `delivery.id` 重投。未消费（尚未进 journal）的投递不动，仍在队列里。
+- **不回退用量**：`usage` 记的是已经花掉的钱，回滚不能把钱退回来。
+- **派生字段**：`preview` 按截断后的尾部重算。
+- **运行中禁止**：agent 在跑时 `409 conflict`，先 `cancel`。
+- **消费者影响**：`last_seq` 会变小。用 `Last-Event-ID` 续流的客户端若游标已越过新头部，不会收到任何
+  事件（因为确实没有）；它应当重新读 `/events` 或 `/session`。
 
 ## 10. 供应商与模型
 
