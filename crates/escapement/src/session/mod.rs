@@ -345,6 +345,9 @@ pub enum Event {
     },
     ToolStart {
         call: CallRef,
+        /// Persisted before sending an external call; not reused after rewind.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        idempotency_key: Option<String>,
     },
     ToolOutput {
         call: CallRef,

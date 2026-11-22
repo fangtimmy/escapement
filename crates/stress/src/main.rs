@@ -209,7 +209,7 @@ fn provider_row(
         .expect("provider model")
 }
 
-fn make_agent(
+async fn make_agent(
     engine: &Engine<HttpFactory>,
     name: &str,
     provider_model: i64,
@@ -222,9 +222,12 @@ fn make_agent(
             provider_model,
             reasoning: None,
             tools: None,
+            mcp_servers: Default::default(),
+            compaction_prompt: None,
             cwd: None,
             environment: None,
         })
+        .await
         .expect("create agent")
 }
 
@@ -470,7 +473,8 @@ async fn concurrency(options: &Options, engine: &Arc<Engine<HttpFactory>>, repor
                 &format!("conc-{index}"),
                 provider,
                 "Be terse. Answer in one line.",
-            );
+            )
+            .await;
             let mut samples = Samples::default();
             let mut failures = Vec::new();
             for turn_index in 0..turns {
@@ -542,7 +546,8 @@ async fn long(options: &Options, engine: &Arc<Engine<HttpFactory>>, report: &mut
         "long-runner",
         provider,
         "Be terse. You are in a stability test; answer in one or two lines.",
-    );
+    )
+    .await;
     let mut samples = Samples::default();
     let mut replay = Samples::default();
     let mut failures = Vec::new();
@@ -619,7 +624,8 @@ async fn compaction(options: &Options, store: &Arc<Store>, report: &mut Value) {
         "compactor",
         provider,
         "Be terse. Answer in two or three sentences.",
-    );
+    )
+    .await;
 
     let mut failures = Vec::new();
     let mut turns = Vec::new();
@@ -708,7 +714,8 @@ async fn storm(options: &Options, engine: &Arc<Engine<HttpFactory>>, report: &mu
                 &format!("storm-{index}"),
                 provider,
                 "Be terse. Use bash when asked.",
-            );
+            )
+            .await;
             let mut cancellations = 0;
             let mut recoveries = 0;
             let mut failures = Vec::new();
@@ -880,11 +887,13 @@ async fn bigctx(options: &Options, engine: &Arc<Engine<HttpFactory>>, report: &m
         info.context_window
     );
 
-    let agent = match engine.store().list_agents(None, 200, None) {
+    let existing = match engine.store().list_agents(None, 200, None) {
         Ok((agents, _)) => agents.into_iter().find(|agent| agent.name == "bigctx"),
         Err(_) => None,
-    }
-    .unwrap_or_else(|| {
+    };
+    let agent = if let Some(agent) = existing {
+        agent
+    } else {
         engine
             .create_agent(CreateAgent {
                 name: "bigctx".into(),
@@ -894,11 +903,14 @@ async fn bigctx(options: &Options, engine: &Arc<Engine<HttpFactory>>, report: &m
                 provider_model: provider,
                 reasoning: None,
                 tools: None,
+                mcp_servers: Default::default(),
+                compaction_prompt: None,
                 cwd: Some(options.project.clone()),
                 environment: None,
             })
+            .await
             .expect("create agent")
-    });
+    };
 
     // Files already read are facts in the journal, so a second invocation continues the same
     // session instead of starting over: the interesting state (200k of context) is expensive

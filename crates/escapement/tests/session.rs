@@ -304,7 +304,13 @@ fn a_turn_cannot_start_before_tools_settle() {
         index: 0,
     };
     session
-        .append(Event::ToolStart { call: call_ref }, at())
+        .append(
+            Event::ToolStart {
+                call: call_ref,
+                idempotency_key: None,
+            },
+            at(),
+        )
         .unwrap();
     session
         .append(
@@ -610,7 +616,7 @@ fn a_rejected_call_needs_no_start_and_no_effect() {
             at(),
         )
         .unwrap();
-    assert!(session.state().is_turn_boundary());
+    assert!(session.state().is_step_boundary());
 }
 
 #[test]

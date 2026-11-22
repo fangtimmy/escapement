@@ -12,9 +12,9 @@ use super::{
     ToolOutcome, UsageReport,
 };
 
-/// Two levels of boundary. A *turn* boundary is the only place new input may enter
-/// the conversation; a *run* boundary additionally requires the run to be closed, and
-/// gates configuration changes and compaction.
+/// A step boundary (the assistant turn and its tools have settled) admits new input.
+/// A run boundary additionally requires the run and compaction to be closed; it gates
+/// configuration changes and compaction.
 fn require(condition: bool, seq: Seq, reason: &'static str) -> Result<()> {
     if condition {
         Ok(())
@@ -182,7 +182,7 @@ impl State {
         self.deliveries.contains(id)
     }
 
-    pub fn is_turn_boundary(&self) -> bool {
+    pub fn is_step_boundary(&self) -> bool {
         self.assistant.is_none()
             && self.thinking.is_none()
             && self
@@ -192,7 +192,7 @@ impl State {
     }
 
     pub fn is_boundary(&self) -> bool {
-        self.is_turn_boundary() && self.run.is_none() && self.compaction.is_none()
+        self.is_step_boundary() && self.run.is_none() && self.compaction.is_none()
     }
 
     fn open_run(&self, seq: Seq) -> Result<Seq> {
@@ -315,7 +315,7 @@ impl State {
                 source: _,
                 delivery,
             } => {
-                require(self.is_turn_boundary(), seq, "input inside a turn")?;
+                require(self.is_step_boundary(), seq, "input inside a step")?;
                 require(!content.is_empty(), seq, "empty message")?;
                 validate_content(content, seq, limits)?;
                 if let Some(DeliveryRef { id, .. }) = delivery {
@@ -335,7 +335,7 @@ impl State {
 
             Event::RunStart { compact } => {
                 require(self.run.is_none(), seq, "run already open")?;
-                require(self.is_turn_boundary(), seq, "run starts inside a turn")?;
+                require(self.is_step_boundary(), seq, "run starts inside a step")?;
                 require(
                     self.compaction.is_none() || *compact,
                     seq,
@@ -361,7 +361,7 @@ impl State {
                 elapsed_ms: _,
             } => {
                 require(self.open_run(seq)? == *run, seq, "wrong run")?;
-                require(self.is_turn_boundary(), seq, "run ends inside a turn")?;
+                require(self.is_step_boundary(), seq, "run ends inside a step")?;
                 if *status == Outcome::Completed {
                     require(
                         self.run_progress,
@@ -388,7 +388,7 @@ impl State {
                 require(self.assistant.is_none(), seq, "assistant already active")?;
                 require(self.thinking.is_none(), seq, "thinking already active")?;
                 require(
-                    self.is_turn_boundary(),
+                    self.is_step_boundary(),
                     seq,
                     "turn starts before tools settle",
                 )?;
@@ -624,7 +624,7 @@ impl State {
                 self.usage.cache_write_tokens += report.cache_write_tokens;
             }
 
-            Event::ToolStart { call } => {
+            Event::ToolStart { call, .. } => {
                 require(self.assistant.is_none(), seq, "tool starts inside a turn")?;
                 let batch = self.settle(seq, *call)?;
                 require(batch.active.is_none(), seq, "another tool is active")?;
@@ -709,7 +709,7 @@ impl State {
                     "compaction must contain exactly one compact run",
                 )?;
                 require(
-                    self.is_turn_boundary(),
+                    self.is_step_boundary(),
                     seq,
                     "compaction ends inside a turn",
                 )?;

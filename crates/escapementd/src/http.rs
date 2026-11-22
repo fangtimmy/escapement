@@ -245,7 +245,7 @@ async fn create_agent(
     State(ctx): State<Ctx>,
     Json(body): Json<CreateAgent>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    let agent = ctx.engine.create_agent(body)?;
+    let agent = ctx.engine.create_agent(body).await?;
     let view = agent_json(&ctx, &agent, true)?;
     Ok((StatusCode::CREATED, Json(view)))
 }
@@ -317,7 +317,7 @@ async fn patch_agent(
     Path(id): Path<String>,
     Json(body): Json<PatchAgent>,
 ) -> ApiResult<Json<Value>> {
-    let agent = ctx.engine.patch_agent(&id, body)?;
+    let agent = ctx.engine.patch_agent(&id, body).await?;
     Ok(Json(agent_json(&ctx, &agent, true)?))
 }
 
@@ -343,11 +343,8 @@ async fn delete_agent(
         }
     }
     let agent = agent.ok_or(Error::NotFound)?;
-    // Purge before the agent row goes away: the queue is keyed by agent id.
-    if query.purge_session {
-        escapement::retention::purge_session(ctx.engine.store(), &id, &agent.session_id)?;
-    }
-    ctx.engine.delete_agent(&id)?;
+    ctx.engine
+        .delete_agent_with_purge(&id, query.purge_session)?;
     // Best effort: a container that cannot be removed must not resurrect a deleted agent.
     if let Err(error) = ctx.engine.settle(&agent).await {
         eprintln!("settle {id}: {error}");
@@ -475,7 +472,10 @@ async fn list_messages(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiRes
     // the engine's limits rather than a second copy of the defaults.
     ctx.engine.session_of(&id)?.ok_or(Error::NotFound)?;
     let journal = ctx.engine.session(&id)?;
-    let provider_model = journal.state().provider_model_id().ok_or(Error::NotFound)?;
+    let provider_model = journal
+        .request_config()
+        .provider_model
+        .ok_or(Error::NotFound)?;
     let row = ctx
         .engine
         .store()

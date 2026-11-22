@@ -18,6 +18,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::environment::{EnvSpec, Environment};
+use crate::mcp::{self, McpClients, McpServerInputs};
 use crate::provider::{Cancel, ChatBackend, Completion, Delta, Gateway, ModelInfo, StreamSink};
 use crate::session::{
     self, Call, CallRef, Content, DeliveryRef, Effect, Event, FORMAT_VERSION, Finish, Inject,
@@ -37,6 +38,10 @@ pub struct CreateAgent {
     #[serde(default)]
     pub tools: Option<Vec<ToolDecl>>,
     #[serde(default)]
+    pub mcp_servers: McpServerInputs,
+    #[serde(default)]
+    pub compaction_prompt: Option<String>,
+    #[serde(default)]
     pub cwd: Option<String>,
     /// `{"kind":"local"}` or `{"kind":"docker","image":"..."}`. Immutable after
     /// creation: changing where an agent's tools run mid-life would make its journal
@@ -55,6 +60,17 @@ pub struct PatchAgent {
     pub reasoning: Option<String>,
     #[serde(default)]
     pub tools: Option<Vec<ToolDecl>>,
+    #[serde(default)]
+    pub mcp_servers: Option<McpServerInputs>,
+    /// Omitted = keep, null = reset, string = replace.
+    #[serde(default, deserialize_with = "nullable_patch")]
+    pub compaction_prompt: Option<Option<String>>,
+}
+
+fn nullable_patch<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Option<String>>, D::Error> {
+    Option::deserialize(deserializer).map(Some)
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -176,7 +192,7 @@ impl<F: BackendFactory> Engine<F> {
 
     // ------------------------------------------------------------- lifecycle
 
-    pub fn create_agent(&self, input: CreateAgent) -> Result<AgentRow> {
+    pub async fn create_agent(&self, input: CreateAgent) -> Result<AgentRow> {
         self.store
             .get_provider_model(input.provider_model)?
             .ok_or(Error::NotFound)?;
@@ -198,7 +214,6 @@ impl<F: BackendFactory> Engine<F> {
                 .display()
                 .to_string()
         });
-        std::fs::create_dir_all(&cwd)?;
         let env = input
             .environment
             .unwrap_or_else(|| serde_json::json!({ "kind": "local" }));
@@ -224,21 +239,20 @@ impl<F: BackendFactory> Engine<F> {
             },
             now.clone(),
         )?;
-        journal.append(
-            Event::ToolsChanged {
-                mcp_servers: Default::default(),
-                tools: input
-                    .tools
-                    .unwrap_or_else(|| tools::builtin_tools(&self.limits)),
-            },
-            now.clone(),
-        )?;
-
-        self.store
-            .insert_session(&session_id, &id, FORMAT_VERSION, &now)?;
-        for entry in journal.entries() {
-            self.store.append_entry(&session_id, entry)?;
+        let mut tools = input
+            .tools
+            .unwrap_or_else(|| tools::builtin_tools(&self.limits));
+        validate_builtin_tools(&tools)?;
+        let (mcp_servers, external) = mcp::discover(input.mcp_servers, &self.limits).await?;
+        tools.extend(external);
+        journal.append(Event::ToolsChanged { mcp_servers, tools }, now.clone())?;
+        if let Some(text) = input.compaction_prompt {
+            journal.append(
+                Event::CompactionPromptChanged { text: Some(text) },
+                now.clone(),
+            )?;
         }
+        std::fs::create_dir_all(&cwd)?;
         let agent = AgentRow {
             id,
             name: input.name,
@@ -251,69 +265,101 @@ impl<F: BackendFactory> Engine<F> {
             preview: None,
             usage: UsageTotals::default(),
         };
-        self.store.insert_agent(&agent)?;
+        self.store
+            .create_agent_session(&agent, FORMAT_VERSION, journal.entries())?;
         Ok(agent)
     }
 
-    pub fn patch_agent(&self, agent_id: &str, patch: PatchAgent) -> Result<AgentRow> {
-        let agent = self.agent(agent_id)?;
-        if agent.status == "running" {
+    pub async fn patch_agent(&self, agent_id: &str, patch: PatchAgent) -> Result<AgentRow> {
+        self.agent(agent_id)?;
+        if self.is_running(agent_id) {
             return Err(Error::Conflict(
                 "agent is running; cancel it before changing configuration".into(),
             ));
         }
+        if let Some(tools) = &patch.tools {
+            validate_builtin_tools(tools)?;
+        }
+        // Do network I/O before taking the mutation gate, then recheck the boundary.
+        let discovered = match patch.mcp_servers {
+            Some(servers) => Some(mcp::discover(servers, &self.limits).await?),
+            None => None,
+        };
+        let _gate = self.lock_idle(agent_id)?;
         let mut journal = self.load(agent_id)?;
         if !journal.state().is_boundary() {
             return Err(Error::Conflict(
                 "agent journal is not at a run boundary".into(),
             ));
         }
+        let start = journal.entries().len();
+        let at = now();
         if let Some(provider_model) = patch.provider_model {
             self.store
                 .get_provider_model(provider_model)?
                 .ok_or(Error::NotFound)?;
-            self.commit(
-                &mut journal,
-                agent_id,
-                Event::ProviderModelChanged { provider_model },
-            )?;
+            journal.append(Event::ProviderModelChanged { provider_model }, at.clone())?;
         }
         if let Some(reasoning) = patch.reasoning {
-            self.commit(
-                &mut journal,
-                agent_id,
-                Event::ReasoningChanged {
-                    effort: if reasoning.trim().is_empty() {
-                        None
-                    } else {
-                        Some(reasoning)
-                    },
-                },
-            )?;
+            let effort = (!reasoning.trim().is_empty()).then_some(reasoning);
+            journal.append(Event::ReasoningChanged { effort }, at.clone())?;
         }
-        if let Some(instructions) = patch.instructions {
-            self.commit(
-                &mut journal,
-                agent_id,
-                Event::InstructionsChanged { text: instructions },
-            )?;
+        if let Some(text) = patch.instructions {
+            journal.append(Event::InstructionsChanged { text }, at.clone())?;
         }
-        if let Some(declarations) = patch.tools {
-            self.commit(
-                &mut journal,
-                agent_id,
-                Event::ToolsChanged {
-                    mcp_servers: Default::default(),
-                    tools: declarations,
-                },
-            )?;
+        if patch.tools.is_some() || discovered.is_some() {
+            let current = journal.request_config();
+            let mut tools = patch.tools.unwrap_or_else(|| {
+                current
+                    .tools
+                    .iter()
+                    .filter(|tool| tool.mcp.is_none())
+                    .cloned()
+                    .collect()
+            });
+            let (mcp_servers, external) = discovered.unwrap_or_else(|| {
+                (
+                    current.mcp_servers.cloned().unwrap_or_default(),
+                    current
+                        .tools
+                        .iter()
+                        .filter(|tool| tool.mcp.is_some())
+                        .cloned()
+                        .collect(),
+                )
+            });
+            tools.extend(external);
+            journal.append(Event::ToolsChanged { mcp_servers, tools }, at.clone())?;
         }
+        if let Some(text) = patch.compaction_prompt {
+            journal.append(Event::CompactionPromptChanged { text }, at)?;
+        }
+        // Validate all changes on the disposable journal before writing them together.
+        self.store
+            .append_entries(journal.id(), &journal.entries()[start..])?;
         self.agent(agent_id)
     }
 
     pub fn delete_agent(&self, agent_id: &str) -> Result<()> {
-        self.agent(agent_id)?;
+        self.delete_agent_with_purge(agent_id, false)
+    }
+
+    pub fn delete_agent_with_purge(&self, agent_id: &str, purge: bool) -> Result<()> {
+        let _gate = self.lock_idle(agent_id)?;
+        let agent = self.agent(agent_id)?;
+        if purge {
+            self.store.purge_session(agent_id, &agent.session_id)?;
+        }
         self.store.delete_agent(agent_id)
+    }
+
+    /// Prevent the target runner from starting during a synchronous journal mutation.
+    fn lock_idle(&self, agent_id: &str) -> Result<std::sync::MutexGuard<'_, HashSet<String>>> {
+        let gate = self.running.lock().unwrap();
+        if gate.contains(agent_id) {
+            return Err(Error::Conflict("agent is running".into()));
+        }
+        Ok(gate)
     }
 
     /// Release what outlives a run. Called by the daemon on delete; a container is not a
@@ -478,9 +524,8 @@ impl<F: BackendFactory> Engine<F> {
     /// cannot unspend.
     pub fn rewind(&self, session_id: &str, to_seq: u64) -> Result<RewindAck> {
         let agent_id = self.session_of(session_id)?.ok_or(Error::NotFound)?;
-        if self.is_running(&agent_id) {
-            return Err(Error::Conflict("agent is running".into()));
-        }
+        let _gate = self.lock_idle(&agent_id)?;
+        self.agent(&agent_id)?;
         let journal = self.session(session_id)?;
         if to_seq >= journal.last_seq() {
             return Err(Error::InvalidArgument(
@@ -563,42 +608,39 @@ impl<F: BackendFactory> Engine<F> {
     /// "one runner per agent" safe: a delivery that lands between the loop's last read and
     /// the end of the run is picked up here instead of waiting for the next caller.
     pub async fn run(self: &Arc<Self>, agent_id: &str) -> Result<()> {
-        if !self.running.lock().unwrap().insert(agent_id.to_string()) {
-            return Err(Error::Conflict("agent is already running".into()));
+        {
+            let mut running = self.running.lock().unwrap();
+            if !running.insert(agent_id.to_string()) {
+                return Err(Error::Conflict("agent is already running".into()));
+            }
+            self.cancels
+                .lock()
+                .unwrap()
+                .insert(agent_id.into(), Cancel::default());
         }
-        let fresh = Cancel::default();
-        self.cancels
-            .lock()
-            .unwrap()
-            .insert(agent_id.to_string(), fresh);
-
-        let result = loop {
-            match self.run_inner(agent_id).await {
-                // Any unconsumed work means another pass, compaction included: it is queue
-                // work like any other, only it produces no message.
+        loop {
+            let result = self.run_inner(agent_id).await;
+            let mut running = self.running.lock().unwrap();
+            // A new delivery either lands before the check or its runner starts after
+            // we release the gate. It cannot be stranded by a conflicting runner.
+            let result = match result {
                 Ok(()) => match self.store.pending(agent_id, None) {
                     Ok(pending) if !pending.is_empty() => continue,
-                    Ok(_) => break Ok(()),
-                    Err(error) => break Err(error),
+                    Ok(_) => Ok(()),
+                    Err(error) => Err(error),
                 },
-                Err(error) => break Err(error),
-            }
-        };
-
-        self.running.lock().unwrap().remove(agent_id);
-        self.cancels.lock().unwrap().remove(agent_id);
-        match &result {
-            Ok(()) => {
-                let _ = self.store.set_status(agent_id, "idle");
-            }
-            Err(Error::Cancelled) => {
-                let _ = self.store.set_status(agent_id, "idle");
-            }
-            Err(_) => {
-                let _ = self.store.set_status(agent_id, "error");
-            }
+                Err(error) => Err(error),
+            };
+            self.cancels.lock().unwrap().remove(agent_id);
+            let status = if matches!(result, Ok(()) | Err(Error::Cancelled)) {
+                "idle"
+            } else {
+                "error"
+            };
+            let _ = self.store.set_status(agent_id, status);
+            running.remove(agent_id);
+            return result;
         }
-        result
     }
 
     pub fn is_running(&self, agent_id: &str) -> bool {
@@ -609,6 +651,7 @@ impl<F: BackendFactory> Engine<F> {
         let agent = self.agent(agent_id)?;
         let mut journal = self.load(agent_id)?;
         self.recover(&mut journal, agent_id)?;
+        let mut mcp = McpClients::default();
 
         let env = Environment::prepare(
             env_spec(&agent.cwd, &agent.env)?,
@@ -656,8 +699,8 @@ impl<F: BackendFactory> Engine<F> {
                 self.store.set_status(agent_id, "running")?;
             }
 
-            // 2. Step/Preempt deliveries land at the turn boundary, before the request.
-            if journal.state().is_turn_boundary() {
+            // 2. Step/Preempt deliveries land after the previous tool batch and before the request.
+            if journal.state().is_step_boundary() {
                 let pending = self
                     .store
                     .pending(agent_id, Some(&[Inject::Step, Inject::Preempt]))?;
@@ -814,17 +857,45 @@ impl<F: BackendFactory> Engine<F> {
                             )?;
                             continue;
                         }
-                        self.commit(&mut journal, agent_id, Event::ToolStart { call: call_ref })?;
+                        let idempotency_key = declaration.mcp.as_ref().map(|_| self.next_id("tc"));
+                        self.commit(
+                            &mut journal,
+                            agent_id,
+                            Event::ToolStart {
+                                call: call_ref,
+                                idempotency_key: idempotency_key.clone(),
+                            },
+                        )?;
                         let started = std::time::Instant::now();
-                        let result = tools::execute(
-                            &env,
-                            journal.state().tools(),
-                            &call.name,
-                            &call.arguments,
-                            &self.limits,
-                            &cancel,
-                        )
-                        .await;
+                        let result = if let Some(binding) = &declaration.mcp {
+                            let server = journal
+                                .request_config()
+                                .mcp_servers
+                                .and_then(|servers| servers.get(&binding.server))
+                                .expect("journal validates MCP bindings");
+                            mcp.call(
+                                binding,
+                                server,
+                                &call.arguments,
+                                mcp::ToolContext {
+                                    idempotency_key: idempotency_key.as_deref().unwrap(),
+                                    session_id: journal.id(),
+                                    limits: &self.limits,
+                                    cancel: &cancel,
+                                },
+                            )
+                            .await
+                        } else {
+                            tools::execute(
+                                &env,
+                                journal.state().tools(),
+                                &call.name,
+                                &call.arguments,
+                                &self.limits,
+                                &cancel,
+                            )
+                            .await
+                        };
                         // A tool returns raw bytes (e.g. `read` of a png); normalization
                         // happens here so the journal only ever holds inline-ready images.
                         let content = crate::ingress::normalize_all(
@@ -1254,7 +1325,7 @@ impl<F: BackendFactory> Engine<F> {
 
     /// Bring a journal left open by a crash back to a boundary, without inventing success.
     fn recover(&self, journal: &mut Session, agent_id: &str) -> Result<()> {
-        while !journal.state().is_turn_boundary() {
+        while !journal.state().is_step_boundary() {
             if let Some(thinking) = journal.state().active_thinking() {
                 self.commit(
                     journal,
@@ -1508,6 +1579,15 @@ impl StreamState {
         }
         Ok(())
     }
+}
+
+fn validate_builtin_tools(tools: &[ToolDecl]) -> Result<()> {
+    if tools.iter().any(|tool| tool.mcp.is_some()) {
+        return Err(Error::InvalidArgument(
+            "register MCP tools through mcp_servers".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Turn the stored `env` JSON plus the workspace into an `EnvSpec`.

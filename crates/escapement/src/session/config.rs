@@ -94,7 +94,13 @@ pub(super) fn validate_tools(servers: &McpServers, tools: &[ToolDecl]) -> Result
             if !servers.contains_key(&binding.server) {
                 return Err("MCP binding references an unknown server");
             }
-            if binding.name.trim().is_empty() || !tool.parameters.is_object() {
+            if binding.name.trim().is_empty()
+                || tool
+                    .parameters
+                    .get("type")
+                    .and_then(serde_json::Value::as_str)
+                    != Some("object")
+            {
                 return Err("invalid MCP tool declaration");
             }
             if !tool.name.starts_with("mcp__")

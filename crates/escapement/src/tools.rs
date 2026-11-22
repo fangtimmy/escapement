@@ -40,7 +40,7 @@ impl ToolResult {
         }
     }
 
-    fn failed(message: impl Into<String>) -> Self {
+    pub(crate) fn failed(message: impl Into<String>) -> Self {
         ToolResult {
             status: ToolOutcome::Failed,
             effect: Effect::Unknown,

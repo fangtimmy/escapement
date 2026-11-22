@@ -221,22 +221,27 @@ impl Store {
     // ---------------------------------------------------------------- agents
 
     pub fn insert_agent(&self, agent: &AgentRow) -> Result<()> {
-        let conn = self.lock();
-        conn.execute(
-            "INSERT INTO agents (id, name, cwd, env, session_id, status, created_at, updated_at, cost)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![
-                agent.id,
-                agent.name,
-                agent.cwd,
-                serde_json::to_string(&agent.env)?,
-                agent.session_id,
-                agent.status,
-                agent.created_at,
-                agent.updated_at,
-                agent.usage.cost,
-            ],
+        insert_agent_row(&self.lock(), agent)
+    }
+
+    pub(crate) fn create_agent_session(
+        &self,
+        agent: &AgentRow,
+        format_version: u32,
+        entries: &[Entry],
+    ) -> Result<()> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        insert_session_row(
+            &tx,
+            &agent.session_id,
+            &agent.id,
+            format_version,
+            &agent.created_at,
         )?;
+        insert_agent_row(&tx, agent)?;
+        insert_entries(&tx, &agent.session_id, entries)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -247,12 +252,13 @@ impl Store {
         format_version: u32,
         created_at: &str,
     ) -> Result<()> {
-        let conn = self.lock();
-        conn.execute(
-            "INSERT INTO sessions (id, agent_id, format_version, created_at) VALUES (?1, ?2, ?3, ?4)",
-            params![session_id, agent_id, format_version as i64, created_at],
-        )?;
-        Ok(())
+        insert_session_row(
+            &self.lock(),
+            session_id,
+            agent_id,
+            format_version,
+            created_at,
+        )
     }
 
     pub fn get_agent(&self, id: &str) -> Result<Option<AgentRow>> {
@@ -445,41 +451,23 @@ impl Store {
 
     // --------------------------------------------------------------- entries
 
-    /// Append one entry. `seq` must be the next one, which is what makes replay and
-    /// range reads safe.
+    /// Append an entry or an atomic batch, always at the head of the journal.
     pub fn append_entry(&self, session_id: &str, entry: &Entry) -> Result<()> {
-        let conn = self.lock();
-        let next: i64 = conn.query_row(
-            "SELECT COALESCE(MAX(seq), -1) + 1 FROM entries WHERE session_id = ?1",
-            params![session_id],
-            |row| row.get(0),
-        )?;
-        if entry.seq as i64 != next {
-            return Err(Error::Gap {
-                session: session_id.to_string(),
-                seq: entry.seq,
-            });
+        self.append_entries(session_id, std::slice::from_ref(entry))
+    }
+
+    pub(crate) fn append_entries(&self, session_id: &str, entries: &[Entry]) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
         }
-        conn.execute(
-            "INSERT INTO entries (session_id, seq, at, kind, body) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                session_id,
-                entry.seq as i64,
-                entry.at,
-                entry.event.kind(),
-                serde_json::to_string(entry)?,
-            ],
-        )?;
-        conn.execute(
-            "UPDATE agents SET updated_at = ?2
-             WHERE session_id = ?1 AND updated_at < ?2",
-            params![session_id, entry.at],
-        )?;
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        insert_entries(&tx, session_id, entries)?;
+        tx.commit()?;
         Ok(())
     }
 
-    /// Append an entry and consume its deliveries in one transaction: a crash can either
-    /// lose a delivery (retried by the business outbox) or record it, never both.
+    /// Append an entry and consume its deliveries in one transaction.
     pub fn append_consuming(
         &self,
         session_id: &str,
@@ -489,27 +477,7 @@ impl Store {
     ) -> Result<()> {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
-        let next: i64 = tx.query_row(
-            "SELECT COALESCE(MAX(seq), -1) + 1 FROM entries WHERE session_id = ?1",
-            params![session_id],
-            |row| row.get(0),
-        )?;
-        if entry.seq as i64 != next {
-            return Err(Error::Gap {
-                session: session_id.to_string(),
-                seq: entry.seq,
-            });
-        }
-        tx.execute(
-            "INSERT INTO entries (session_id, seq, at, kind, body) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                session_id,
-                entry.seq as i64,
-                entry.at,
-                entry.event.kind(),
-                serde_json::to_string(entry)?,
-            ],
-        )?;
+        insert_entries(&tx, session_id, std::slice::from_ref(entry))?;
         for delivery_id in delivery_ids {
             tx.execute(
                 "UPDATE inbox SET consumed_seq = ?3
@@ -517,11 +485,6 @@ impl Store {
                 params![agent_id, delivery_id, entry.seq as i64],
             )?;
         }
-        tx.execute(
-            "UPDATE agents SET updated_at = ?2
-             WHERE session_id = ?1 AND updated_at < ?2",
-            params![session_id, entry.at],
-        )?;
         tx.commit()?;
         Ok(())
     }
@@ -783,6 +746,72 @@ fn parse_inject(value: &str) -> Result<Inject> {
         "compact" => Ok(Inject::Compact),
         other => Err(Error::Store(format!("unknown inject value {other}"))),
     }
+}
+
+fn insert_agent_row(conn: &Connection, agent: &AgentRow) -> Result<()> {
+    conn.execute(
+        "INSERT INTO agents (id, name, cwd, env, session_id, status, created_at, updated_at, cost)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            agent.id,
+            agent.name,
+            agent.cwd,
+            serde_json::to_string(&agent.env)?,
+            agent.session_id,
+            agent.status,
+            agent.created_at,
+            agent.updated_at,
+            agent.usage.cost,
+        ],
+    )?;
+    Ok(())
+}
+
+fn insert_session_row(
+    conn: &Connection,
+    session_id: &str,
+    agent_id: &str,
+    format_version: u32,
+    created_at: &str,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO sessions (id, agent_id, format_version, created_at) VALUES (?1, ?2, ?3, ?4)",
+        params![session_id, agent_id, format_version as i64, created_at],
+    )?;
+    Ok(())
+}
+
+fn insert_entries(conn: &Connection, session_id: &str, entries: &[Entry]) -> Result<()> {
+    let first: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(seq), -1) + 1 FROM entries WHERE session_id = ?1",
+        params![session_id],
+        |row| row.get(0),
+    )?;
+    for (next, entry) in (first..).zip(entries) {
+        if entry.seq as i64 != next {
+            return Err(Error::Gap {
+                session: session_id.to_string(),
+                seq: entry.seq,
+            });
+        }
+        conn.execute(
+            "INSERT INTO entries (session_id, seq, at, kind, body) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                session_id,
+                next,
+                entry.at,
+                entry.event.kind(),
+                serde_json::to_string(entry)?
+            ],
+        )?;
+    }
+    if let Some(at) = entries.iter().map(|entry| &entry.at).max() {
+        conn.execute(
+            "UPDATE agents SET updated_at = ?2 WHERE session_id = ?1 AND updated_at < ?2",
+            params![session_id, at],
+        )?;
+    }
+    Ok(())
 }
 
 fn row_to_agent(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<AgentRow>> {

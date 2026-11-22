@@ -2,6 +2,9 @@
 //! These tests assert on journal facts, because that is the only thing a caller can
 //! trust (accepted ≠ completed).
 
+#[path = "support/mcp.rs"]
+mod mcp;
+
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
@@ -186,19 +189,19 @@ struct Harness {
 }
 
 impl Harness {
-    fn new(script: Vec<Scripted>) -> Harness {
-        Harness::with_window(100_000, script)
+    async fn new(script: Vec<Scripted>) -> Harness {
+        Harness::with_window(100_000, script).await
     }
 
-    fn with_window(context_window: u32, script: Vec<Scripted>) -> Harness {
-        Harness::with_limits(context_window, Limits::default(), script)
+    async fn with_window(context_window: u32, script: Vec<Scripted>) -> Harness {
+        Harness::with_limits(context_window, Limits::default(), script).await
     }
 
-    fn with_limits(context_window: u32, limits: Limits, script: Vec<Scripted>) -> Harness {
-        Harness::with_capabilities(context_window, false, limits, script)
+    async fn with_limits(context_window: u32, limits: Limits, script: Vec<Scripted>) -> Harness {
+        Harness::with_capabilities(context_window, false, limits, script).await
     }
 
-    fn with_capabilities(
+    async fn with_capabilities(
         context_window: u32,
         images: bool,
         limits: Limits,
@@ -235,9 +238,12 @@ impl Harness {
                 provider_model,
                 reasoning: None,
                 tools: None,
+                mcp_servers: Default::default(),
+                compaction_prompt: None,
                 cwd: Some(dir.join("workspace").display().to_string()),
                 environment: None,
             })
+            .await
             .unwrap();
         Harness {
             store,
@@ -318,7 +324,8 @@ async fn a_single_turn_reply_is_journalled_end_to_end() {
     let harness = Harness::new(vec![Scripted {
         text: "hello there".into(),
         ..Default::default()
-    }]);
+    }])
+    .await;
     harness.deliver(Inject::Turn, "hi");
     harness.run().await;
 
@@ -360,7 +367,8 @@ async fn dependencies_are_never_duplicated() {
     let harness = Harness::new(vec![Scripted {
         text: "ok".into(),
         ..Default::default()
-    }]);
+    }])
+    .await;
     let id = harness.deliver(Inject::Turn, "hi");
     let ack = harness
         .engine
@@ -397,7 +405,8 @@ async fn tool_calls_run_inside_the_workspace_and_land_in_the_journal() {
             text: "done".into(),
             ..Default::default()
         },
-    ]);
+    ])
+    .await;
     harness.deliver(Inject::Turn, "run it");
     harness.run().await;
 
@@ -441,7 +450,8 @@ async fn a_step_delivery_lands_at_the_next_turn_boundary() {
             text: "second".into(),
             ..Default::default()
         },
-    ]);
+    ])
+    .await;
 
     // Queue a `Step` while the first request is in flight: it must not touch that
     // request, and must land before the second one.
@@ -485,7 +495,8 @@ async fn a_preempted_turn_ends_interrupted_and_keeps_the_delivery() {
         text: "thinking".into(),
         cancel: true,
         ..Default::default()
-    }]);
+    }])
+    .await;
     let delivery = harness.deliver(Inject::Turn, "hi");
     // A cancelled run reports `cancelled` to the caller; the half-written turn inside it is
     // `interrupted`, which is the part a reader cares about.
@@ -526,7 +537,8 @@ async fn a_provider_failure_is_recorded_not_hidden() {
     let harness = Harness::new(vec![Scripted {
         fail: true,
         ..Default::default()
-    }]);
+    }])
+    .await;
     harness.deliver(Inject::Turn, "hi");
     let error = harness.engine.run(&harness.agent).await.unwrap_err();
     assert!(matches!(error, Error::Upstream(_)));
@@ -537,7 +549,7 @@ async fn a_provider_failure_is_recorded_not_hidden() {
 
 #[tokio::test]
 async fn an_empty_completion_fails_the_run_instead_of_pretending() {
-    let harness = Harness::new(vec![Scripted::default()]);
+    let harness = Harness::new(vec![Scripted::default()]).await;
     harness.deliver(Inject::Turn, "hi");
     let error = harness.engine.run(&harness.agent).await.unwrap_err();
     assert!(matches!(error, Error::Upstream(_)));
@@ -587,11 +599,23 @@ async fn compaction_replaces_old_history_with_a_summary() {
                 ..Default::default()
             },
         ],
-    );
+    )
+    .await;
     harness.deliver(Inject::Turn, "first thing");
     harness.run().await;
     harness.deliver(Inject::Turn, "second thing");
     harness.run().await;
+    harness
+        .engine
+        .patch_agent(
+            &harness.agent,
+            escapement::runtime::PatchAgent {
+                compaction_prompt: Some(Some("AUTO custom summary format".into())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
     harness.deliver(Inject::Turn, "third thing");
     harness.run().await;
 
@@ -611,6 +635,11 @@ async fn compaction_replaces_old_history_with_a_summary() {
     // The summariser saw the compacted turns, not the kept one.
     let summary_request = {
         let requests = harness.requests.lock().unwrap();
+        assert_eq!(
+            requests[2]["messages"][0]["content"],
+            "AUTO custom summary format"
+        );
+        assert!(requests[2].get("tools").is_none());
         serde_json::to_string(&requests[2]["messages"]).unwrap()
     };
     assert!(summary_request.contains("first thing"));
@@ -657,7 +686,8 @@ async fn a_failed_compaction_does_not_move_the_floor() {
                 ..Default::default()
             },
         ],
-    );
+    )
+    .await;
     harness.deliver(Inject::Turn, "first thing");
     harness.run().await;
     harness.deliver(Inject::Turn, "second thing");
@@ -691,7 +721,8 @@ async fn an_image_for_a_text_only_model_is_stored_as_text() {
     let harness = Harness::new(vec![Scripted {
         text: "saw something".into(),
         ..Default::default()
-    }]);
+    }])
+    .await;
     harness
         .engine
         .deliver(
@@ -748,7 +779,8 @@ async fn an_image_for_an_image_model_is_normalized_before_the_journal() {
             text: "saw it".into(),
             ..Default::default()
         }],
-    );
+    )
+    .await;
     harness
         .engine
         .deliver(
@@ -816,7 +848,8 @@ async fn a_read_image_is_normalized_in_the_tool_result() {
                 ..Default::default()
             },
         ],
-    );
+    )
+    .await;
     let workspace = harness.dir.join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
     std::fs::write(workspace.join("pic.png"), png_bytes(400, 200)).unwrap();
@@ -875,7 +908,7 @@ async fn an_agent_can_run_its_tools_in_a_container() {
             text: "done".into(),
             ..Default::default()
         },
-    ]);
+    ]).await;
     let agent = harness
         .engine
         .create_agent(CreateAgent {
@@ -884,9 +917,12 @@ async fn an_agent_can_run_its_tools_in_a_container() {
             provider_model: harness.provider_model,
             reasoning: None,
             tools: None,
+            mcp_servers: Default::default(),
+            compaction_prompt: None,
             cwd: None,
             environment: Some(json!({ "kind": "docker", "image": "busybox:1.36" })),
         })
+        .await
         .unwrap();
     assert_eq!(agent.env["kind"], "docker");
 
@@ -930,7 +966,7 @@ async fn an_agent_can_run_its_tools_in_a_container() {
 
 #[tokio::test]
 async fn an_unknown_environment_kind_is_refused_at_creation() {
-    let harness = Harness::new(vec![]);
+    let harness = Harness::new(vec![]).await;
     let error = harness
         .engine
         .create_agent(CreateAgent {
@@ -939,9 +975,12 @@ async fn an_unknown_environment_kind_is_refused_at_creation() {
             provider_model: harness.provider_model,
             reasoning: None,
             tools: None,
+            mcp_servers: Default::default(),
+            compaction_prompt: None,
             cwd: None,
             environment: Some(json!({ "kind": "kubernetes" })),
         })
+        .await
         .unwrap_err();
     assert!(matches!(error, Error::InvalidArgument(_)), "{error:?}");
 }
@@ -972,7 +1011,8 @@ async fn unknown_tools_are_rejected_without_a_start_event() {
             text: "recovered".into(),
             ..Default::default()
         },
-    ]);
+    ])
+    .await;
     harness.deliver(Inject::Turn, "try it");
     harness.run().await;
 
@@ -999,7 +1039,8 @@ async fn a_crashed_journal_is_recovered_at_the_next_run() {
     let harness = Harness::new(vec![Scripted {
         text: "after recovery".into(),
         ..Default::default()
-    }]);
+    }])
+    .await;
     let agent = harness.agent_row();
     let session_id = "se_crash".to_string();
     let mut session =
@@ -1175,7 +1216,8 @@ async fn one_delivery_id_is_accepted_once_even_under_concurrency() {
     let harness = Harness::new(vec![Scripted {
         text: "ok".into(),
         ..Default::default()
-    }]);
+    }])
+    .await;
     let engine = harness.engine.clone();
     let agent = harness.agent.clone();
     let mut handles = Vec::new();
@@ -1233,7 +1275,8 @@ async fn a_crash_between_inject_and_run_start_is_repaired() {
     let harness = Harness::new(vec![Scripted {
         text: "answered after all".into(),
         ..Default::default()
-    }]);
+    }])
+    .await;
     let agent = harness.agent_row();
     let session_id = "se_orphan_input".to_string();
     let mut session =
@@ -1337,15 +1380,34 @@ async fn a_manual_compaction_is_queue_work() {
                 ..Default::default()
             },
         ],
-    );
+    )
+    .await;
     harness.deliver(Inject::Turn, "first thing");
     harness.run().await;
     harness.deliver(Inject::Turn, "second thing");
     harness.run().await;
     assert_eq!(harness.journal().state().floor(), 0);
-
+    harness
+        .engine
+        .patch_agent(
+            &harness.agent,
+            escapement::runtime::PatchAgent {
+                compaction_prompt: Some(Some("MANUAL custom summary format".into())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
     harness.compact();
     harness.run().await;
+    {
+        let requests = harness.requests.lock().unwrap();
+        assert_eq!(
+            requests[2]["messages"][0]["content"],
+            "MANUAL custom summary format"
+        );
+        assert!(requests[2].get("tools").is_none());
+    }
 
     let journal = harness.journal();
     assert!(journal.state().floor() > 0);
@@ -1384,7 +1446,8 @@ async fn a_manual_compaction_on_an_empty_history_costs_nothing() {
     let harness = Harness::new(vec![Scripted {
         text: "answer one".into(),
         ..Default::default()
-    }]);
+    }])
+    .await;
     harness.deliver(Inject::Turn, "only thing");
     harness.run().await;
     harness.compact();
@@ -1417,7 +1480,8 @@ async fn a_rewind_cuts_the_journal_at_a_boundary_and_the_agent_runs_on() {
             text: "answer three".into(),
             ..Default::default()
         },
-    ]);
+    ])
+    .await;
     harness.deliver(Inject::Turn, "first thing");
     harness.run().await;
     harness.deliver(Inject::Turn, "second thing");
@@ -1464,7 +1528,8 @@ async fn a_rewind_to_a_half_turn_changes_nothing() {
     let harness = Harness::new(vec![Scripted {
         text: "answer one".into(),
         ..Default::default()
-    }]);
+    }])
+    .await;
     harness.deliver(Inject::Turn, "only thing");
     harness.run().await;
 
@@ -1508,7 +1573,8 @@ async fn a_rewind_releases_the_delivery_it_undid() {
             text: "answer two, again".into(),
             ..Default::default()
         },
-    ]);
+    ])
+    .await;
     harness.deliver(Inject::Turn, "first thing");
     harness.run().await;
 

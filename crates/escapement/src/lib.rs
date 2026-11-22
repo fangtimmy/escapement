@@ -8,6 +8,7 @@ pub mod environment;
 pub mod error;
 pub mod ingress;
 pub mod limits;
+pub mod mcp;
 pub mod provider;
 pub mod retention;
 pub mod runtime;
