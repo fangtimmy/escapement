@@ -6,6 +6,7 @@
 //! never reach a shape the runtime cannot explain.
 
 pub mod compile;
+mod compaction;
 pub mod schema;
 mod state;
 
@@ -15,6 +16,7 @@ use serde_json::Value;
 use crate::{Error, Limits, Result};
 
 pub use compile::{compile, CompiledRequest};
+pub use compaction::{compile_compaction, context_tokens, keep_from, should_compact};
 pub use state::{CompactionInfo, State};
 
 /// Validate one call's arguments against a declared tool's schema subset.

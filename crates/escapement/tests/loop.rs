@@ -10,7 +10,7 @@ use escapement::runtime::{
     BackendFactory, CreateAgent, Delivery, Engine, now, resolve_provider_model,
 };
 use escapement::session::{
-    Call, Content, Effect, Event, Finish, Inject, Outcome, ToolOutcome,
+    Call, Content, Effect, Event, Finish, Inject, Outcome, ToolOutcome, UsageReport,
 };
 use escapement::store::{ProviderModelRow, Store};
 use escapement::{Error, Limits};
@@ -20,6 +20,8 @@ use serde_json::json;
 struct Scripted {
     text: String,
     calls: Vec<Call>,
+    /// Reported prompt size, which is what drives the compaction trigger.
+    prompt_tokens: u64,
     /// Simulate a preemption: cancel the run from inside the stream.
     cancel: bool,
     /// Simulate a provider failure.
@@ -82,7 +84,11 @@ impl ChatBackend for FakeBackend {
                 reasoning: String::new(),
                 calls: turn.calls,
                 finish: Some(Finish::Stop),
-                usage: Some(Default::default()),
+                usage: Some(UsageReport {
+                    input_tokens: turn.prompt_tokens,
+                    output_tokens: 7,
+                    ..Default::default()
+                }),
                 response: Default::default(),
             })
             .map(|completion| Completion {
@@ -115,7 +121,7 @@ fn split(text: &str) -> Vec<&str> {
     vec![text]
 }
 
-fn store_with_model(store: &Store) -> i64 {
+fn store_with_model(store: &Store, context_window: u32) -> i64 {
     store
         .upsert_provider_model(
             "http://fake/v1",
@@ -123,7 +129,7 @@ fn store_with_model(store: &Store) -> i64 {
             "fake-model",
             &json!({
                 "id": "fake-model",
-                "context_window": 100_000,
+                "context_window": context_window,
                 "max_output_tokens": 4096,
                 "reasoning": false,
                 "tool_call": true,
@@ -147,6 +153,14 @@ struct Harness {
 
 impl Harness {
     fn new(script: Vec<Scripted>) -> Harness {
+        Harness::with_window(100_000, script)
+    }
+
+    fn with_window(context_window: u32, script: Vec<Scripted>) -> Harness {
+        Harness::with_limits(context_window, Limits::default(), script)
+    }
+
+    fn with_limits(context_window: u32, limits: Limits, script: Vec<Scripted>) -> Harness {
         let dir = std::env::temp_dir().join(format!(
             "escapement-test-{}-{}",
             std::process::id(),
@@ -157,7 +171,7 @@ impl Harness {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let store = Arc::new(Store::in_memory().unwrap());
-        let provider_model = store_with_model(&store);
+        let provider_model = store_with_model(&store, context_window);
         let script = Arc::new(Mutex::new(VecDeque::from(script)));
         let requests = Arc::new(Mutex::new(Vec::new()));
         let hook: Arc<Mutex<Option<Hook>>> = Arc::new(Mutex::new(None));
@@ -168,7 +182,7 @@ impl Harness {
                 requests: requests.clone(),
                 hook: hook.clone(),
             },
-            Limits::default(),
+            limits,
             &dir,
         ));
         let agent = engine
@@ -456,6 +470,134 @@ async fn an_empty_completion_fails_the_run_instead_of_pretending() {
 }
 
 #[tokio::test]
+async fn compaction_replaces_old_history_with_a_summary() {
+    // Two turns fit (a 1000-token prompt each); the third delivery finds the context over
+    // `window - reserve`, so it compacts first and keeps only the newest turn verbatim.
+    let mut limits = Limits::default();
+    limits.keep_recent_tokens = 1;
+    let harness = Harness::with_limits(
+        20_000,
+        limits,
+        vec![
+            Scripted {
+                text: "answer one".into(),
+                prompt_tokens: 1_000,
+                ..Default::default()
+            },
+            Scripted {
+                text: "answer two".into(),
+                prompt_tokens: 5_000,
+                ..Default::default()
+            },
+            // The compaction request itself.
+            Scripted {
+                text: "## Goal\nkeep going".into(),
+                prompt_tokens: 1_000,
+                ..Default::default()
+            },
+            Scripted {
+                text: "answer three".into(),
+                prompt_tokens: 2_000,
+                ..Default::default()
+            },
+        ],
+    );
+    harness.deliver(Inject::Turn, "first thing");
+    harness.run().await;
+    harness.deliver(Inject::Turn, "second thing");
+    harness.run().await;
+    harness.deliver(Inject::Turn, "third thing");
+    harness.run().await;
+
+    let journal = harness.journal();
+    let summary = journal.entries().iter().find_map(|entry| match &entry.event {
+        Event::CompactionEnd {
+            status,
+            summary,
+            ..
+        } if *status == Outcome::Completed => summary.clone(),
+        _ => None,
+    });
+    assert_eq!(summary.as_deref(), Some("## Goal\nkeep going"));
+    assert!(journal.state().floor() > 0);
+
+    // The summariser saw the compacted turns, not the kept one.
+    let summary_request = {
+        let requests = harness.requests.lock().unwrap();
+        serde_json::to_string(&requests[2]["messages"]).unwrap()
+    };
+    assert!(summary_request.contains("first thing"));
+    assert!(!summary_request.contains("third thing"));
+
+    // The request after compaction sees the summary frame instead of the compacted turn,
+    // and still sees the kept turn and the new input.
+    let requests = harness.requests.lock().unwrap();
+    let last = serde_json::to_string(&requests[requests.len() - 1]["messages"]).unwrap();
+    assert!(last.contains("<summary>"));
+    assert!(last.contains("keep going"));
+    assert!(!last.contains("first thing"));
+    assert!(last.contains("second thing"));
+    assert!(last.contains("third thing"));
+}
+
+#[tokio::test]
+async fn a_failed_compaction_does_not_move_the_floor() {
+    let mut limits = Limits::default();
+    limits.keep_recent_tokens = 1;
+    let harness = Harness::with_limits(
+        20_000,
+        limits,
+        vec![
+            Scripted {
+                text: "answer one".into(),
+                prompt_tokens: 1_000,
+                ..Default::default()
+            },
+            Scripted {
+                text: "answer two".into(),
+                prompt_tokens: 5_000,
+                ..Default::default()
+            },
+            Scripted {
+                fail: true,
+                ..Default::default()
+            },
+            Scripted {
+                text: "answer three".into(),
+                prompt_tokens: 2_000,
+                ..Default::default()
+            },
+        ],
+    );
+    harness.deliver(Inject::Turn, "first thing");
+    harness.run().await;
+    harness.deliver(Inject::Turn, "second thing");
+    harness.run().await;
+    harness.deliver(Inject::Turn, "third thing");
+    harness.run().await;
+
+    let journal = harness.journal();
+    assert_eq!(journal.state().floor(), 0);
+    let failed = journal.entries().iter().any(|entry| {
+        matches!(
+            &entry.event,
+            Event::CompactionEnd {
+                status: Outcome::Failed,
+                summary: None,
+                ..
+            }
+        )
+    });
+    assert!(failed);
+    // The run that could not compact still ran, and its history is untouched.
+    assert_eq!(harness.agent_row().status, "idle");
+    let requests = harness.requests.lock().unwrap();
+    let last = serde_json::to_string(&requests[requests.len() - 1]["messages"]).unwrap();
+    assert!(last.contains("first thing"));
+    assert!(!last.contains("<summary>"));
+}
+
+#[tokio::test]
 async fn unknown_tools_are_rejected_without_a_start_event() {
     let harness = Harness::new(vec![
         Scripted {
@@ -646,7 +788,7 @@ async fn a_crashed_journal_is_recovered_at_the_next_run() {
 #[tokio::test]
 async fn provider_metadata_is_resolved_once_and_reused() {
     let store = Store::in_memory().unwrap();
-    let id = store_with_model(&store);
+    let id = store_with_model(&store, 100_000);
     let again = store
         .upsert_provider_model(
             "http://fake/v1",

@@ -19,7 +19,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::environment::{EnvSpec, LocalEnvironment};
-use crate::provider::{Cancel, ChatBackend, Delta, Gateway, ModelInfo, StreamSink};
+use crate::provider::{Cancel, ChatBackend, Completion, Delta, Gateway, ModelInfo, StreamSink};
 use crate::session::{
     self, compile, Call, CallRef, Content, DeliveryRef, Effect, Event, Finish, Inject, Outcome,
     Purpose, Seq, Session, ToolDecl, ToolOutcome, FORMAT_VERSION,
@@ -415,6 +415,32 @@ impl<F: BackendFactory> Engine<F> {
                 if pending.is_empty() {
                     break;
                 }
+                // Compact before opening the run: a summary produced mid-run would change
+                // the context under an open turn.
+                let provider_model = journal
+                    .state()
+                    .provider_model_id()
+                    .ok_or(Error::Invalid {
+                        seq: journal.last_seq(),
+                        reason: "configuration incomplete",
+                    })?;
+                let row = self
+                    .store
+                    .get_provider_model(provider_model)?
+                    .ok_or(Error::NotFound)?;
+                let info = ModelInfo::from_metadata(&row.metadata);
+                if session::should_compact(
+                    journal.entries(),
+                    journal.state().floor(),
+                    info.context_window,
+                    &self.limits,
+                ) && let Some(keep) = session::keep_from(
+                    journal.entries(),
+                    journal.state().floor(),
+                    self.limits.keep_recent_tokens,
+                ) {
+                    self.compact(&mut journal, agent_id, &row, &info, keep).await?;
+                }
                 self.inject(&mut journal, agent_id, &pending)?;
                 self.commit(&mut journal, agent_id, Event::RunStart { compact: false })?;
                 self.store.set_status(agent_id, "running")?;
@@ -468,33 +494,9 @@ impl<F: BackendFactory> Engine<F> {
             )?;
 
             let cancel = self.cancel_token(agent_id);
-            let mut streamed = StreamState::new(assistant);
-            let mut stream_error: Option<Error> = None;
-            let (result, flush) = {
-                let store = &self.store;
-                let session_id = journal.id().to_string();
-                let agent_key = agent_id.to_string();
-                let sink = StreamSink::new(|delta| {
-                    if let Err(error) =
-                        streamed.apply(&mut journal, store, &agent_key, &session_id, delta)
-                        && stream_error.is_none()
-                    {
-                        stream_error = Some(error);
-                    }
-                });
-                let result = backend.stream(compiled, sink, cancel.clone()).await;
-                let status = if result.is_ok() {
-                    Outcome::Completed
-                } else {
-                    Outcome::Interrupted
-                };
-                let flush = streamed.finish(&mut journal, self.store_of(), agent_id, status);
-                (result, flush)
-            };
-            flush?;
-            if let Some(error) = stream_error {
-                return Err(error);
-            }
+            let result = self
+                .stream_turn(&mut journal, agent_id, assistant, &backend, compiled, cancel.clone())
+                .await;
 
             match result {
                 Ok(completion) => {
@@ -699,6 +701,216 @@ impl<F: BackendFactory> Engine<F> {
 
     fn store_of(&self) -> &Store {
         &self.store
+    }
+
+    /// Stream one assistant turn, journalling deltas as they arrive.
+    ///
+    /// Deltas are buffered (type switches and 2 KiB boundaries flush) so a fast provider
+    /// does not turn into thousands of journal rows. The returned error is the provider's:
+    /// the caller decides whether the turn ends `interrupted` or `failed`.
+    async fn stream_turn<B: ChatBackend>(
+        &self,
+        journal: &mut Session,
+        agent_id: &str,
+        assistant: Seq,
+        backend: &B,
+        compiled: session::CompiledRequest,
+        cancel: Cancel,
+    ) -> Result<Completion> {
+        let mut streamed = StreamState::new(assistant);
+        let mut stream_error: Option<Error> = None;
+        let (result, flush) = {
+            let store: &Store = &self.store;
+            let session_id = journal.id().to_string();
+            let agent_key = agent_id.to_string();
+            let sink = StreamSink::new(|delta| {
+                if let Err(error) = streamed.apply(journal, store, &agent_key, &session_id, delta)
+                    && stream_error.is_none()
+                {
+                    stream_error = Some(error);
+                }
+            });
+            let result = backend.stream(compiled, sink, cancel.clone()).await;
+            let status = if result.is_ok() {
+                Outcome::Completed
+            } else {
+                Outcome::Interrupted
+            };
+            let flush = streamed.finish(journal, self.store_of(), agent_id, status);
+            (result, flush)
+        };
+        // A journal write failure outranks the provider result: the log is the truth, and a
+        // log we could not write must not be papered over.
+        flush?;
+        if let Some(error) = stream_error {
+            return Err(error);
+        }
+        result
+    }
+
+    /// Replace history before `keep_from` with a summary.
+    ///
+    /// A compaction is a real run in the journal (`compact: true`, purpose `compaction`),
+    /// so its prompt, usage and outcome are all inspectable. If it fails, nothing moves:
+    /// the floor only advances when a summary was actually produced.
+    async fn compact(
+        &self,
+        journal: &mut Session,
+        agent_id: &str,
+        row: &ProviderModelRow,
+        info: &ModelInfo,
+        keep_from: Seq,
+    ) -> Result<()> {
+        let config = journal.state().config().ok_or(Error::Invalid {
+            seq: journal.last_seq(),
+            reason: "configuration incomplete",
+        })?;
+        let context = journal.last_seq();
+        self.commit(
+            journal,
+            agent_id,
+            Event::CompactionStart {
+                context,
+                keep_from: Some(keep_from),
+            },
+        )?;
+        let run = self.commit(journal, agent_id, Event::RunStart { compact: true })?;
+        self.store.set_status(agent_id, "running")?;
+
+        let compiled = session::compile_compaction(
+            journal.entries(),
+            journal.state(),
+            keep_from,
+            info.capabilities,
+            &self.limits,
+        )?;
+        let backend = self.factory.build(row)?;
+        let assistant = self.commit(
+            journal,
+            agent_id,
+            Event::AssistantStart {
+                run,
+                purpose: Purpose::Compaction,
+                context,
+                config,
+                request: info.snapshot(row.id),
+            },
+        )?;
+        let cancel = self.cancel_token(agent_id);
+        let result = self
+            .stream_turn(journal, agent_id, assistant, &backend, compiled, cancel)
+            .await;
+
+        let compaction = journal.state().compaction().ok_or(Error::Invalid {
+            seq: journal.last_seq(),
+            reason: "compaction lost",
+        })?;
+        let outcome = match &result {
+            Ok(completion) if !completion.text.trim().is_empty() => Outcome::Completed,
+            Ok(_) => Outcome::Failed,
+            Err(Error::Cancelled) => Outcome::Interrupted,
+            Err(_) => Outcome::Failed,
+        };
+        if let Err(error) = self.finish_compaction(
+            journal,
+            agent_id,
+            assistant,
+            run,
+            compaction,
+            outcome,
+            result.as_ref().ok(),
+        ) {
+            return Err(error);
+        }
+
+        match result {
+            Ok(completion) if outcome == Outcome::Completed => {
+                if let Some(usage) = completion.usage {
+                    self.commit(
+                        journal,
+                        agent_id,
+                        Event::UsageReport {
+                            assistant,
+                            codec: "openai-completions".into(),
+                            report: usage,
+                            raw: Value::Null,
+                        },
+                    )?;
+                    self.store.add_usage(
+                        agent_id,
+                        usage.input_tokens,
+                        usage.output_tokens,
+                        usage.cache_read_tokens,
+                        usage.cache_write_tokens,
+                        info.cost(&usage),
+                    )?;
+                }
+                Ok(())
+            }
+            // Failing to compact is not a reason to fail the agent: the next request may
+            // still fit, and if it does not, the provider says so with a specific error.
+            Err(Error::Upstream(message)) => {
+                eprintln!("compaction for {agent_id} failed: {message}");
+                Ok(())
+            }
+            Err(Error::Cancelled) => Err(Error::Cancelled),
+            _ => Ok(()),
+        }
+    }
+
+    /// Close the three open facts of a compaction, in the only legal order.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_compaction(
+        &self,
+        journal: &mut Session,
+        agent_id: &str,
+        assistant: Seq,
+        run: Seq,
+        compaction: Seq,
+        outcome: Outcome,
+        completion: Option<&Completion>,
+    ) -> Result<()> {
+        if journal.state().active_assistant() == Some(assistant) {
+            self.commit(
+                journal,
+                agent_id,
+                Event::AssistantEnd {
+                    assistant,
+                    status: outcome,
+                    finish: completion.and_then(|completion| completion.finish),
+                    calls: Vec::new(),
+                    response: completion
+                        .map(|completion| completion.response.clone())
+                        .unwrap_or_default(),
+                    elapsed_ms: None,
+                },
+            )?;
+        }
+        if journal.state().run() == Some(run) {
+            self.commit(
+                journal,
+                agent_id,
+                Event::RunEnd {
+                    run,
+                    status: outcome,
+                    elapsed_ms: None,
+                },
+            )?;
+        }
+        let summary = completion
+            .filter(|_| outcome == Outcome::Completed)
+            .map(|completion| completion.text.trim().to_string());
+        self.commit(
+            journal,
+            agent_id,
+            Event::CompactionEnd {
+                compaction,
+                status: outcome,
+                summary,
+                elapsed_ms: None,
+            },
+        )?;
+        Ok(())
     }
 
     // ------------------------------------------------------------- internals
