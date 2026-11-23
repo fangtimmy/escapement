@@ -23,7 +23,10 @@ impl<F: BackendFactory> Engine<F> {
     pub(super) async fn run_inner(&self, agent_id: &str, control: &RunControl) -> Result<()> {
         let agent = self.agent(agent_id)?;
         let mut journal = self.session(&agent.session_id)?;
-        self.recover(&mut journal, agent_id)?;
+        {
+            let _gate = control.steering.lock().unwrap();
+            self.recover(&mut journal, agent_id)?;
+        }
         let mcp = McpClients::default();
         let env = Environment::prepare(
             env_spec(&agent.cwd, &agent.env)?,
@@ -34,7 +37,7 @@ impl<F: BackendFactory> Engine<F> {
 
         loop {
             if control.stop.is_cancelled() {
-                return self.cancel_run(&mut journal, agent_id);
+                return self.cancel_run(&mut journal, agent_id, control);
             }
             if journal.state().run().is_none() {
                 match self.open_next_run(&mut journal, agent_id, control).await? {
@@ -45,27 +48,30 @@ impl<F: BackendFactory> Engine<F> {
             }
 
             let Some(operation) = self.start_step(&mut journal, agent_id, control)? else {
-                return self.cancel_run(&mut journal, agent_id);
+                return self.cancel_run(&mut journal, agent_id, control);
             };
-            let (assistant, calls, preempted, images) =
-                match self.request_reply(&mut journal, agent_id, operation).await {
-                    Ok(Step::Steered) => continue,
-                    Ok(Step::Reply {
-                        assistant,
-                        calls,
-                        preempted,
-                        images,
-                    }) => (assistant, calls, preempted, images),
-                    Err(Error::Cancelled) => return self.cancel_run(&mut journal, agent_id),
-                    Err(error) => {
-                        // A rejected request setup still closes its run. If the journal
-                        // write failed mid-step, only a later recovery may close it.
-                        if journal.state().is_step_boundary() {
-                            self.end_run(&mut journal, agent_id, Outcome::Failed)?;
-                        }
-                        return Err(error);
+            let (assistant, calls, preempted, images) = match self
+                .request_reply(&mut journal, agent_id, operation)
+                .await
+            {
+                Ok(Step::Steered) => continue,
+                Ok(Step::Reply {
+                    assistant,
+                    calls,
+                    preempted,
+                    images,
+                }) => (assistant, calls, preempted, images),
+                Err(Error::Cancelled) => return self.cancel_run(&mut journal, agent_id, control),
+                Err(error) => {
+                    // A rejected request setup still closes its run. If the journal
+                    // write failed mid-step, only a later recovery may close it.
+                    if journal.state().is_step_boundary() {
+                        let _gate = control.steering.lock().unwrap();
+                        self.end_run(&mut journal, agent_id, Outcome::Failed)?;
                     }
-                };
+                    return Err(error);
+                }
+            };
             let had_calls = !calls.is_empty();
             if had_calls {
                 let dispatch = Dispatcher {
@@ -86,11 +92,27 @@ impl<F: BackendFactory> Engine<F> {
                 .await?;
             }
             if control.stop.is_cancelled() {
-                return self.cancel_run(&mut journal, agent_id);
+                return self.cancel_run(&mut journal, agent_id, control);
             }
-            // Steering queued during a final reply may extend the same run.
-            if !had_calls && !self.store.has_steering(agent_id)? {
-                self.end_run(&mut journal, agent_id, Outcome::Completed)?;
+            if !had_calls {
+                let _gate = control.steering.lock().unwrap();
+                if control.stop.is_cancelled() {
+                    self.end_run(&mut journal, agent_id, Outcome::Cancelled)?;
+                    return Err(Error::Cancelled);
+                }
+                let steering = if journal.state().format_version()
+                    == session::COMPLETED_FORMAT_VERSION
+                {
+                    !self
+                        .store
+                        .pending_target_ids(agent_id, journal.state().run().expect("run is open"))?
+                        .is_empty()
+                } else {
+                    self.store.has_steering(agent_id)?
+                };
+                if !steering {
+                    self.end_run(&mut journal, agent_id, Outcome::Completed)?;
+                }
             }
         }
     }
@@ -152,31 +174,61 @@ impl<F: BackendFactory> Engine<F> {
         if control.stop.is_cancelled() {
             return Ok(None);
         }
-        let pending = self.store.pending_batch(
-            agent_id,
-            PendingKind::Steering,
-            self.limits.max_entry_bytes,
-        )?;
+        let kind = if journal.state().format_version() == session::COMPLETED_FORMAT_VERSION {
+            PendingKind::Target(journal.state().run().expect("run is open"))
+        } else {
+            PendingKind::Steering
+        };
+        let pending = self
+            .store
+            .pending_batch(agent_id, kind, self.limits.max_entry_bytes)?;
         self.inject(journal, agent_id, &pending, false)?;
         Ok(Some(control.operation(true)))
     }
 
+    // Called under the steering gate: reject pending targeted input and close the
+    // run in one transaction, so no accepted steer can leak into a later run.
     fn end_run(&self, journal: &mut Session, agent_id: &str, status: Outcome) -> Result<()> {
-        if let Some(run) = journal.state().run() {
-            self.commit(
+        let Some(run) = journal.state().run() else {
+            return Ok(());
+        };
+        let end = Event::RunEnd {
+            run,
+            status,
+            elapsed_ms: None,
+        };
+        if journal.state().format_version() == session::FORMAT_VERSION {
+            self.commit(journal, agent_id, end)?;
+        } else {
+            let ids = self.store.pending_target_ids(agent_id, run)?;
+            let consumption: Vec<_> = ids
+                .iter()
+                .enumerate()
+                .map(|(i, id)| (id.as_str(), i))
+                .collect();
+            let events = ids
+                .iter()
+                .map(|id| super::rejected_steer(id, "target run ended before applying steering"))
+                .chain([end]);
+            super::persist_transition(
+                &self.store,
                 journal,
                 agent_id,
-                Event::RunEnd {
-                    run,
-                    status,
-                    elapsed_ms: None,
-                },
+                events,
+                crate::store::Consumption::AtEntry(&consumption),
+                None,
             )?;
         }
         Ok(())
     }
 
-    fn cancel_run(&self, journal: &mut Session, agent_id: &str) -> Result<()> {
+    fn cancel_run(
+        &self,
+        journal: &mut Session,
+        agent_id: &str,
+        control: &RunControl,
+    ) -> Result<()> {
+        let _gate = control.steering.lock().unwrap();
         self.end_run(journal, agent_id, Outcome::Cancelled)?;
         Err(Error::Cancelled)
     }

@@ -31,7 +31,7 @@ pub fn validate_arguments(
     schema::validate_arguments(&decl.parameters, arguments)
 }
 
-/// Position of an entry in a session journal. Starts at 0 and never reuses a value.
+/// Position in a session journal, starting at 0. Only format 1 rewind can reuse a value.
 pub type Seq = u64;
 
 /// Journal format version. Bump when an event shape changes incompatibly.
@@ -599,19 +599,12 @@ impl Session {
             }
             // Replay is not a candidate append: the journal is already stored, so there is
             // nothing to roll back and no reason to validate against a copy of the state.
-            // `plan` clones the state on purpose (a failed write must not leave the journal
+            // `prepare` clones the state on purpose (a failed write must not leave the journal
             // ahead of storage), which made replaying a journal quadratic in its length.
             session.state.apply(&entry, &session.limits)?;
             session.push(entry);
         }
         Ok(session)
-    }
-
-    /// Validate an event and build its entry without touching the journal. The caller
-    /// persists it first and then calls [`Session::commit`], so a failed write cannot
-    /// leave the in-memory journal ahead of storage.
-    pub fn plan(&self, event: Event, at: String) -> Result<Entry> {
-        Ok(self.prepare([event], at)?.0.pop().expect("one event"))
     }
 
     fn prepare(
@@ -648,20 +641,6 @@ impl Session {
             self.push(entry);
         }
         Ok(())
-    }
-
-    /// Apply a previously planned entry. Must follow the matching `plan`.
-    pub fn commit(&mut self, entry: Entry) -> Result<Seq> {
-        let seq = entry.seq;
-        if seq != self.entries.len() as Seq {
-            return Err(Error::Gap {
-                session: self.id.clone(),
-                seq,
-            });
-        }
-        self.state.apply(&entry, &self.limits)?;
-        self.push(entry);
-        Ok(seq)
     }
 
     fn push(&mut self, entry: Entry) {

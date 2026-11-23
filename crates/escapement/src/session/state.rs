@@ -419,6 +419,10 @@ impl State {
                 self.run = None;
                 self.run_compact = false;
                 self.run_progress = false;
+                if self.format_version == super::COMPLETED_FORMAT_VERSION {
+                    self.input_start = None;
+                    self.has_input = false;
+                }
             }
 
             Event::AssistantStart {
@@ -631,7 +635,7 @@ impl State {
                     "usage for unknown assistant",
                 )?;
                 // Check before mutating: a rejected append must leave the state untouched,
-                // which is what lets `plan` validate against a copy and `open` replay in
+                // which is what lets `prepare` validate against a copy and `open` replay in
                 // place.
                 require(
                     !self.usage_entries.contains(assistant),

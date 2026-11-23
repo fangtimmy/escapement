@@ -502,6 +502,40 @@ impl<F: BackendFactory> Engine<F> {
 
     /// Inbox-only entry point for embedders that drive the engine with `run` themselves.
     pub fn enqueue(&self, agent_id: &str, delivery: Delivery) -> Result<DeliverAck> {
+        if matches!(delivery.inject, Inject::Step | Inject::Preempt) {
+            let agent = self.agent(agent_id)?;
+            if self.store.session_format(&agent.session_id)? == session::COMPLETED_FORMAT_VERSION {
+                return Err(Error::InvalidArgument(
+                    "use run-targeted /steer for format 2".into(),
+                ));
+            }
+        }
+        self.accept_input(agent_id, delivery, None)
+    }
+
+    /// A format 2 steering delivery is scoped to a specific run, not the next run.
+    pub fn steer(&self, agent_id: &str, run: Seq, mut delivery: Delivery) -> Result<DeliverAck> {
+        let agent = self.agent(agent_id)?;
+        if self.store.session_format(&agent.session_id)? != session::COMPLETED_FORMAT_VERSION {
+            return Err(Error::Conflict(
+                "run-targeted steering requires format 2".into(),
+            ));
+        }
+        if run > i64::MAX as u64 || delivery.id.as_ref().is_some_and(|id| id.len() > 256) {
+            return Err(Error::InvalidArgument(
+                "invalid steering run or delivery id".into(),
+            ));
+        }
+        delivery.inject = Inject::Step;
+        self.accept_input(agent_id, delivery, Some(run))
+    }
+
+    fn accept_input(
+        &self,
+        agent_id: &str,
+        delivery: Delivery,
+        target: Option<Seq>,
+    ) -> Result<DeliverAck> {
         // A compaction carries no message: the summary is written by the model, at a boundary,
         // from history that already exists.
         if delivery.inject.carries_content() {
@@ -541,9 +575,16 @@ impl<F: BackendFactory> Engine<F> {
             if stored.inject.carries_content() {
                 session::check_delivery(&user_event(&stored), &stored.accepted_at, &self.limits)?;
             }
-            if let Some((duplicate, position)) =
-                self.store.accept_delivery(agent_id, &stored, model)?
-            {
+            let control = target.and_then(|_| self.runners.lock().unwrap().get(agent_id).cloned());
+            let _gate = control
+                .as_ref()
+                .map(|control| control.steering.lock().unwrap());
+            if let Some((duplicate, position)) = self.store.accept_delivery(
+                agent_id,
+                &stored,
+                model,
+                target.map(|run| (run, control.is_some())),
+            )? {
                 return Ok(DeliverAck {
                     delivery_id: id,
                     duplicate,
@@ -568,6 +609,11 @@ impl<F: BackendFactory> Engine<F> {
     /// can be cut without leaving a half turn behind (an assistant without its end, a call
     /// without its result, a compaction without its summary).
     pub fn checkpoints(&self, session_id: &str) -> Result<Vec<Checkpoint>> {
+        if self.store.session_format(session_id)? == session::COMPLETED_FORMAT_VERSION {
+            return Err(Error::Conflict(
+                "rewind checkpoints are only available in format 1".into(),
+            ));
+        }
         let journal = self.session(session_id)?;
         Ok(journal
             .rewind_points()?
@@ -956,6 +1002,17 @@ impl<F: BackendFactory> Engine<F> {
                 usage: None,
             });
         }
+        let rejected = if !legacy && let Some(run) = state.run() {
+            self.store.pending_target_ids(agent_id, run)?
+        } else {
+            Vec::new()
+        };
+        let offset = events.len();
+        events.extend(
+            rejected
+                .iter()
+                .map(|id| rejected_steer(id, "target run interrupted by restart")),
+        );
         if let Some(run) = state.run() {
             events.push(Event::RunEnd {
                 run,
@@ -976,9 +1033,28 @@ impl<F: BackendFactory> Engine<F> {
             events.push(Event::RunStart { compact: false });
         }
         if !events.is_empty() {
-            self.commit_batch(journal, agent_id, events, &[])?;
+            let consumption: Vec<_> = rejected
+                .iter()
+                .enumerate()
+                .map(|(i, id)| (id.as_str(), offset + i))
+                .collect();
+            persist_transition(
+                &self.store,
+                journal,
+                agent_id,
+                events,
+                Consumption::AtEntry(&consumption),
+                None,
+            )?;
         }
         Ok(())
+    }
+}
+
+fn rejected_steer(id: &str, reason: &str) -> Event {
+    Event::DeliveryRejected {
+        delivery_id: id.to_owned(),
+        reason: reason.to_owned(),
     }
 }
 

@@ -2,9 +2,8 @@
 //! provider-model snapshots.
 //!
 //! The journal is the source of truth; the other tables are either runtime bookkeeping
-//! (agent status, preview, usage totals) or queue state (inbox). `append_consuming`
-//! keeps "entry written" and "delivery consumed" in one transaction, which is the only
-//! place two tables must agree.
+//! (agent status, preview, usage totals) or queue state (inbox). `append_transition`
+//! atomically appends journal facts, settles inbox rows and accounts for usage.
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -76,6 +75,7 @@ CREATE TABLE IF NOT EXISTS inbox (
   -- primary key stays a durable idempotency gate: two concurrent `deliver` calls with the same
   -- id can never both be "fresh", even if the journal entry is written in between.
   consumed_seq INTEGER,
+  target_run INTEGER,
   PRIMARY KEY (agent_id, delivery_id)
 );
 "#;
@@ -114,6 +114,15 @@ fn migrate(conn: &Connection) -> Result<()> {
                 consumed_seq = COALESCE(inbox.consumed_seq, excluded.consumed_seq);
         "#)?;
         tx.pragma_update(None, "user_version", 1)?;
+    }
+    if schema_version < 2 {
+        if !tx
+            .prepare("SELECT 1 FROM pragma_table_info('inbox') WHERE name = 'target_run'")?
+            .exists([])?
+        {
+            tx.execute("ALTER TABLE inbox ADD COLUMN target_run INTEGER", [])?;
+        }
+        tx.pragma_update(None, "user_version", 2)?;
     }
     tx.commit()?;
     Ok(())
@@ -443,6 +452,19 @@ impl Store {
     pub fn rewind_session(&self, session_id: &str, agent_id: &str, to_seq: u64) -> Result<usize> {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
+        if tx
+            .query_row(
+                "SELECT format_version FROM sessions WHERE id = ?1",
+                [session_id],
+                |row| row.get::<_, u32>(0),
+            )
+            .optional()?
+            == Some(crate::session::COMPLETED_FORMAT_VERSION)
+        {
+            return Err(Error::Conflict(
+                "format 2 sessions cannot be rewound in place".into(),
+            ));
+        }
         let removed = tx.execute(
             "DELETE FROM entries WHERE session_id = ?1 AND seq > ?2",
             params![session_id, to_seq as i64],
@@ -471,23 +493,6 @@ impl Store {
         insert_entries(&tx, session_id, entries)?;
         tx.commit()?;
         Ok(())
-    }
-
-    /// Append an entry and consume its deliveries in one transaction.
-    pub fn append_consuming(
-        &self,
-        session_id: &str,
-        agent_id: &str,
-        entry: &Entry,
-        delivery_ids: &[&str],
-    ) -> Result<()> {
-        self.append_transition(
-            session_id,
-            agent_id,
-            std::slice::from_ref(entry),
-            Consumption::AtTail(delivery_ids),
-            None,
-        )
     }
 
     /// A vetted transition commits the journal, inbox settlements and accounting together.
@@ -663,6 +668,7 @@ impl Store {
         agent_id: &str,
         delivery: &StoredDelivery,
         model: Option<i64>,
+        target_run: Option<(u64, bool)>,
     ) -> Result<Option<(bool, u64)>> {
         let json = serde_json::to_string(&delivery.content)?;
         let mut conn = self.lock();
@@ -670,8 +676,33 @@ impl Store {
         if delivery_model(&tx, agent_id)? != model {
             return Ok(None);
         }
+        if let Some((target, runner_present)) = target_run {
+            let existing: Option<Option<i64>> = tx
+                .query_row(
+                    "SELECT target_run FROM inbox WHERE agent_id = ?1 AND delivery_id = ?2",
+                    params![agent_id, delivery.id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            match existing {
+                Some(Some(seen)) if seen == target as i64 => {}
+                Some(_) => {
+                    return Err(Error::Conflict(
+                        "delivery id belongs to a different target".into(),
+                    ));
+                }
+                None if runner_present && open_run(&tx, agent_id)? == Some(target) => {}
+                None => return Err(Error::Conflict("target run is no longer active".into())),
+            }
+        }
         let inserted = insert_delivery(&tx, agent_id, delivery, &json)?;
         if inserted {
+            if let Some((run, _)) = target_run {
+                tx.execute(
+                    "UPDATE inbox SET target_run = ?3 WHERE agent_id = ?1 AND delivery_id = ?2",
+                    params![agent_id, delivery.id, run as i64],
+                )?;
+            }
             tx.execute(
                 "UPDATE agents SET updated_at = MAX(updated_at, ?2) WHERE id = ?1",
                 params![agent_id, delivery.accepted_at],
@@ -734,8 +765,11 @@ impl Store {
     ) -> Result<Vec<StoredDelivery>> {
         let conn = self.lock();
         let filter = match kind {
-            Some(PendingKind::Messages) => " AND inject <> 'compact'",
-            Some(PendingKind::Steering) => " AND inject IN ('step', 'preempt')",
+            Some(PendingKind::Messages) => " AND inject <> 'compact' AND target_run IS NULL",
+            Some(PendingKind::Steering) => {
+                " AND inject IN ('step', 'preempt') AND target_run IS NULL"
+            }
+            Some(PendingKind::Target(_)) => " AND target_run = ?3",
             Some(PendingKind::Compaction) => " AND inject = 'compact'",
             None => "",
         };
@@ -744,7 +778,12 @@ impl Store {
              FROM inbox WHERE agent_id = ?1 AND consumed_seq IS NULL{filter} ORDER BY rowid ASC LIMIT ?2"
         );
         let mut stmt = conn.prepare_cached(&statement)?;
-        let mut rows = stmt.query(params![agent_id, if kind.is_some() { 32 } else { -1 }])?;
+        let limit = if kind.is_some() { 32 } else { -1 };
+        let mut rows = if let Some(PendingKind::Target(run)) = kind {
+            stmt.query(params![agent_id, limit, run as i64])?
+        } else {
+            stmt.query(params![agent_id, limit])?
+        };
         let mut total = 0usize;
         let mut deliveries = Vec::new();
         while let Some(row) = rows.next()? {
@@ -769,6 +808,15 @@ impl Store {
             });
         }
         Ok(deliveries)
+    }
+
+    /// Pending target IDs, without reading their content. Caller holds the steering gate.
+    pub(crate) fn pending_target_ids(&self, agent: &str, run: u64) -> Result<Vec<String>> {
+        let conn = self.lock();
+        let mut query = conn.prepare_cached("SELECT delivery_id FROM inbox WHERE agent_id = ?1 AND target_run = ?2 AND consumed_seq IS NULL ORDER BY rowid")?;
+        Ok(query
+            .query_map(params![agent, run as i64], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
     }
 
     /// Mark a delivery as journalled. The row stays, so a later `deliver` with the same id is
@@ -872,7 +920,22 @@ impl Store {
 pub(crate) enum PendingKind {
     Messages,
     Steering,
+    Target(u64),
     Compaction,
+}
+
+fn open_run(conn: &Connection, agent: &str) -> Result<Option<u64>> {
+    let latest = |kind| {
+        conn.query_row(
+        "SELECT (SELECT MAX(seq) FROM entries WHERE session_id = agents.session_id AND kind = ?2) FROM agents WHERE id = ?1",
+        params![agent, kind], |row| row.get::<_, Option<i64>>(0),
+    )
+    };
+    let start = latest("run.start")?;
+    let end = latest("run.end")?;
+    Ok(start
+        .filter(|start| end.is_none_or(|end| *start > end))
+        .map(|seq| seq as u64))
 }
 
 fn delivery_model(conn: &Connection, agent_id: &str) -> Result<Option<i64>> {
@@ -1257,7 +1320,7 @@ mod tests {
         let version: u32 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 1);
+        assert_eq!(version, 2);
     }
 
     #[test]
@@ -1306,14 +1369,14 @@ mod tests {
         };
         assert_eq!(
             store
-                .accept_delivery(&agent.id, &delivery, original)
+                .accept_delivery(&agent.id, &delivery, original, None)
                 .unwrap(),
             None
         );
         assert!(store.pending(&agent.id, None).unwrap().is_empty());
         assert_eq!(
             store
-                .accept_delivery(&agent.id, &delivery, Some(2))
+                .accept_delivery(&agent.id, &delivery, Some(2), None)
                 .unwrap(),
             Some((false, 1))
         );
@@ -1321,7 +1384,7 @@ mod tests {
             .delete_agent_and_purge(&agent.id, &agent.session_id)
             .unwrap();
         assert!(matches!(
-            store.accept_delivery(&agent.id, &delivery, Some(2)),
+            store.accept_delivery(&agent.id, &delivery, Some(2), None),
             Err(Error::NotFound)
         ));
         assert!(store.pending(&agent.id, None).unwrap().is_empty());

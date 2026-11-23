@@ -178,9 +178,22 @@ journal 里只有 1 条 `user.message`，队列里那一行标记为已消费而
 实测 3 个 50 KiB 读 = 约 30k token，已经超过默认 reserve（16,384），
 所以越窗一拍是可能发生的——见 §4。
 
+## 重构后的真实网关验收
+
+使用 Cinnamon Reborn `.env` 指向的网关，临时启动 `escapementd`，每次运行使用隔离的 SQLite 和工作区，不修改调用方配置或模型目录。测试时网关公布的完整模型 ID 包括 `chainreactors/deepseek-v4.1-flash` 和 `chainreactors/gpt-6.2-sol`。
+
+| 场景 | 验证结果 |
+|---|---|
+| 格式 1 HTTP | 两条 delivery 在同一轮各产生一条 `user.message`，ID、来源分别保留；重复 ID 不会产生第三条；SSE 从 `Last-Event-ID` 恢复的记录和 `/events` 相同。 |
+| 两种模型的格式 2 HTTP | 新建默认使用 Code Mode 实际读取随机内容；Patch 为 `code_mode: false` 后通过直接 `read` 读到更新内容；可查用量，`/live` 有临时 delta 而 `/events` 只持久化完成项。 |
+| 同一 run 内压缩 | 只在临时数据库将模型窗口钳到 10,000 token、输出上限设为 1,000，以确定性文件链产生多步工具结果。两种模型各成功读取 5 个文件并回复末尾标记；DeepSeek 完成了 4 次 checkpoint，GPT 完成了 2 次；没有嵌套 run。两次工具目录不完全相同，次数不作为模型效率对比。 |
+| 格式 2 目标引导 | 两种模型均验证：工具运行期间接受 steer，工具结束后在原 run 应用；取消与 SIGKILL 时未应用的 steer 写 `delivery.rejected`，不会进入下个 run；旧 ID 重投去重，新 ID 指向已关闭 run 返回 409。另在同一 SQLite 启动两种格式的会话，SIGKILL 重启后仍可重放。 |
+| `storm durability --agents 1` | 真实模型 3 次取消、3 次续跑，0 回放失败、0 残留 running，SQLite 完整性通过。 |
+| 投递热路径 | 本机 HTTP / SQLite，分别向空历史和 20,003 条历史投递各 100 条小文本（不唤醒模型；另有 10 次预热）。p50/p95 分别为 1.27/2.94 ms、1.20/2.64 ms。这是同版长短历史对照，不直接与旧版重放耗时相除。 |
+
 ## 4. 剩余风险（不修，但要写下来）
 
-1. **单轮增长可以超过 reserve**：默认 reserve 16,384，而 3 个满额 `read` 就是 ~30k。
+1. **格式 1 单轮增长可以超过 reserve**：默认 reserve 16,384，而 3 个满额 `read` 就是 ~30k。
    修复 #4 让峰值落在窗口内，但如果某个 run 在边界之间连续多轮大工具调用，仍可能越窗，
    此时网关会返回 4xx，运行以 `error` 结束（可恢复，不脏）。要彻底解决需要放宽
    "压缩只在 run 边界"的规则，或把 reserve 与单轮产出上限绑定。

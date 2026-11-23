@@ -50,7 +50,7 @@ export type Agent = {
   cwd: string;
   created_at: string;
   updated_at: string;
-  session: { id: string; last_seq: number };
+  session: { id: string; last_seq: number; format_version?: number };
   usage: {
     input: number;
     output: number;
@@ -240,6 +240,11 @@ export class Escapement {
   /// Queue input. 202 means accepted, not done: watch the session for completion.
   deliver(agentId: string, delivery: Delivery) {
     return this.request<DeliverAck>("POST", `/agents/${agentId}/deliver`, { body: delivery });
+  }
+
+  /** Queue input for one active format 2 run. The run is its run.start sequence. */
+  steer(agentId: string, delivery: { run: number; id?: string; content: Content[]; source?: string }) {
+    return this.request<DeliverAck>("POST", `/agents/${agentId}/steer`, { body: delivery });
   }
 
   /// Drive an agent that already has queued input (idempotent).

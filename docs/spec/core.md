@@ -98,7 +98,7 @@ $ESCAPEMENT_DATA_DIR/
 
 ```rust
 struct Entry {
-    seq: u64,          // 0..n，连续，永不复用
+    seq: u64,          // 0..n，连续；仅格式 1 的原地 rewind 可能复用
     at: String,        // RFC3339，UTC
     event: Event,      // 严格枚举，deny_unknown_fields
 }
@@ -325,6 +325,9 @@ enum Inject { Turn, Step, Preempt, Compact }
 `POST /agents/{id}/deliver` 返回 `202 {delivery_id, position}`；`position` 是该 agent 当前 inbox 长度序号（仅用于展示，不是稳定游标）。
 
 ### 6.2 注入点与退化阶梯
+
+格式 2 的 `deliver` 接收 `turn` 和 `compact`；使用 `POST /agents/{id}/steer` 投递引导。
+请求体为 `{run, id?, content, source?}`，其中 `run` 是目标 `run.start` 的 seq。引导只在目标 run 的安全边界应用，不中断当前请求或工具；目标已结束时新投递返回 409，同 ID 同目标重投仍去重。若接受后目标先取消或因重启结束，写入 `delivery.rejected` 而不是传到下一 run。下表是格式 1 的兼容控制面。
 
 | 注入点 | 语义 | 与 cinnamon/pi 对应 |
 |---|---|---|

@@ -57,6 +57,7 @@ where
             get(get_agent).patch(patch_agent).delete(delete_agent),
         )
         .route("/agents/{id}/deliver", post(deliver))
+        .route("/agents/{id}/steer", post(steer))
         .route("/agents/{id}/cancel", post(cancel))
         .route("/agents/{id}/start", post(start))
         .route("/sessions/{id}", get(get_session))
@@ -309,7 +310,7 @@ fn agent_json(ctx: &Ctx, agent: &crate::store::AgentRow, preview: bool) -> ApiRe
         "cwd": agent.cwd,
         "created_at": agent.created_at,
         "updated_at": agent.updated_at,
-        "session": { "id": agent.session_id, "last_seq": last_seq },
+        "session": { "id": agent.session_id, "last_seq": last_seq, "format_version": ctx.store().session_format(&agent.session_id)? },
         "usage": {
             "input": agent.usage.input_tokens,
             "output": agent.usage.output_tokens,
@@ -376,15 +377,36 @@ async fn deliver(
     Path(id): Path<String>,
     Json(body): Json<Delivery>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    let ack = ctx.deliver(&id, body)?;
     Ok((
         StatusCode::ACCEPTED,
-        Json(json!({
-            "delivery_id": ack.delivery_id,
-            "duplicate": ack.duplicate,
-            "position": ack.position,
-        })),
+        Json(serde_json::to_value(ctx.deliver(&id, body)?)?),
     ))
+}
+
+#[derive(Deserialize)]
+struct Steering {
+    run: Seq,
+    id: Option<String>,
+    content: Vec<crate::session::Content>,
+    source: Option<String>,
+}
+
+async fn steer(
+    State(ctx): State<Ctx>,
+    Path(id): Path<String>,
+    Json(body): Json<Steering>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let ack = ctx.steer(
+        &id,
+        body.run,
+        Delivery {
+            id: body.id,
+            inject: crate::session::Inject::Step,
+            content: body.content,
+            source: body.source,
+        },
+    )?;
+    Ok((StatusCode::ACCEPTED, Json(serde_json::to_value(ack)?)))
 }
 
 async fn start(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult<StatusCode> {
