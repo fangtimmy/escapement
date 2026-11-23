@@ -1,0 +1,180 @@
+//! Run scheduling: choose work at a boundary, request one reply, settle its tools.
+
+use super::{
+    BackendFactory, Engine,
+    control::{Operation, RunControl},
+    dispatch::Dispatcher,
+    env_spec,
+    model::Step,
+};
+use crate::environment::Environment;
+use crate::mcp::McpClients;
+use crate::session::{self, Event, Outcome, Session};
+use crate::store::PendingKind;
+use crate::{Error, Result};
+
+enum BoundaryWork {
+    Idle,
+    Retry,
+    RunOpened,
+}
+
+impl<F: BackendFactory> Engine<F> {
+    pub(super) async fn run_inner(&self, agent_id: &str, control: &RunControl) -> Result<()> {
+        let agent = self.agent(agent_id)?;
+        let mut journal = self.session(&agent.session_id)?;
+        self.recover(&mut journal, agent_id)?;
+        let mcp = McpClients::default();
+        let env = Environment::prepare(
+            env_spec(&agent.cwd, &agent.env)?,
+            self.data_dir.join("tool-output").join(&agent.session_id),
+            control.stop.clone(),
+        )
+        .await?;
+
+        loop {
+            if control.stop.is_cancelled() {
+                return self.cancel_run(&mut journal, agent_id);
+            }
+            if journal.state().run().is_none() {
+                match self.open_next_run(&mut journal, agent_id, control).await? {
+                    BoundaryWork::Idle => return Ok(()),
+                    BoundaryWork::Retry => continue,
+                    BoundaryWork::RunOpened => {}
+                }
+            }
+
+            let Some(operation) = self.start_step(&mut journal, agent_id, control)? else {
+                return self.cancel_run(&mut journal, agent_id);
+            };
+            let (assistant, calls, preempted, images) =
+                match self.request_reply(&mut journal, agent_id, operation).await {
+                    Ok(Step::Steered) => continue,
+                    Ok(Step::Reply {
+                        assistant,
+                        calls,
+                        preempted,
+                        images,
+                    }) => (assistant, calls, preempted, images),
+                    Err(Error::Cancelled) => return self.cancel_run(&mut journal, agent_id),
+                    Err(error) => {
+                        // A rejected request setup still closes its run. If the journal
+                        // write failed mid-step, only a later recovery may close it.
+                        if journal.state().is_step_boundary() {
+                            self.end_run(&mut journal, agent_id, Outcome::Failed)?;
+                        }
+                        return Err(error);
+                    }
+                };
+            let had_calls = !calls.is_empty();
+            if had_calls {
+                let dispatch = Dispatcher {
+                    env: &env,
+                    mcp: &mcp,
+                    limits: &self.limits,
+                    images,
+                };
+                self.execute_batch(
+                    &mut journal,
+                    agent_id,
+                    control,
+                    dispatch,
+                    assistant,
+                    calls,
+                    preempted,
+                )
+                .await?;
+            }
+            if control.stop.is_cancelled() {
+                return self.cancel_run(&mut journal, agent_id);
+            }
+            // Steering queued during a final reply may extend the same run.
+            if !had_calls && !self.store.has_steering(agent_id)? {
+                self.end_run(&mut journal, agent_id, Outcome::Completed)?;
+            }
+        }
+    }
+
+    async fn open_next_run(
+        &self,
+        journal: &mut Session,
+        agent_id: &str,
+        control: &RunControl,
+    ) -> Result<BoundaryWork> {
+        let budget = self.limits.max_entry_bytes;
+        let manual = self
+            .store
+            .pending_batch(agent_id, PendingKind::Compaction, budget)?;
+        if !manual.is_empty() {
+            self.manual_compact(journal, agent_id, &manual, &control.stop)
+                .await?;
+            return Ok(BoundaryWork::Retry);
+        }
+        let pending = self
+            .store
+            .pending_batch(agent_id, PendingKind::Messages, budget)?;
+        if pending.is_empty() {
+            return Ok(BoundaryWork::Idle);
+        }
+        let (row, info) = self.model_row(journal)?;
+        if session::should_compact(
+            journal.entries(),
+            journal.state().floor(),
+            info.context_window,
+            &self.limits,
+        ) && let Some(keep) = session::keep_from(
+            journal.entries(),
+            journal.state().floor(),
+            self.limits.keep_recent_tokens,
+        ) {
+            self.compact(journal, agent_id, &row, &info, keep, &[], &control.stop)
+                .await?;
+            self.store.set_status(agent_id, "idle")?;
+        }
+        if control.stop.is_cancelled() || !self.inject(journal, agent_id, &pending, true)? {
+            return Ok(BoundaryWork::Retry);
+        }
+        self.store.set_status(agent_id, "running")?;
+        Ok(BoundaryWork::RunOpened)
+    }
+
+    fn start_step<'a>(
+        &self,
+        journal: &mut Session,
+        agent_id: &str,
+        control: &'a RunControl,
+    ) -> Result<Option<Operation<'a>>> {
+        // Pair selection and signaling: a delivery included in this request must not interrupt it.
+        let _gate = control.steering.lock().unwrap();
+        if control.stop.is_cancelled() {
+            return Ok(None);
+        }
+        let pending = self.store.pending_batch(
+            agent_id,
+            PendingKind::Steering,
+            self.limits.max_entry_bytes,
+        )?;
+        self.inject(journal, agent_id, &pending, false)?;
+        Ok(Some(control.operation(true)))
+    }
+
+    fn end_run(&self, journal: &mut Session, agent_id: &str, status: Outcome) -> Result<()> {
+        if let Some(run) = journal.state().run() {
+            self.commit(
+                journal,
+                agent_id,
+                Event::RunEnd {
+                    run,
+                    status,
+                    elapsed_ms: None,
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    fn cancel_run(&self, journal: &mut Session, agent_id: &str) -> Result<()> {
+        self.end_run(journal, agent_id, Outcome::Cancelled)?;
+        Err(Error::Cancelled)
+    }
+}
