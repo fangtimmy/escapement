@@ -6,6 +6,9 @@
 //! * cancellation stops the runner and leaves unconsumed deliveries in the inbox.
 
 mod control;
+mod dispatch;
+
+use dispatch::{Dispatcher, Surface, Target};
 
 use control::{RunControl, RunnerLease};
 use futures_util::future::BoxFuture;
@@ -24,8 +27,8 @@ use crate::environment::{EnvSpec, Environment};
 use crate::mcp::{self, McpClients, McpServerInputs};
 use crate::provider::{Cancel, ChatBackend, Completion, Delta, Gateway, ModelInfo, StreamSink};
 use crate::session::{
-    self, CallRef, Content, DeliveryRef, Effect, Event, FORMAT_VERSION, Finish, Inject, McpServers,
-    Outcome, Purpose, Seq, Session, ToolDecl, ToolOutcome, compile,
+    self, CallRef, Content, DeliveryRef, Effect, Event, FORMAT_VERSION, Finish, Inject, Outcome,
+    Purpose, Seq, Session, ToolDecl, ToolOutcome, compile,
 };
 use crate::store::{
     AgentRow, Consumption, Cursor, PendingKind, ProviderModelRow, Store, StoredDelivery,
@@ -812,6 +815,12 @@ impl<F: BackendFactory> Engine<F> {
                     }
 
                     // 4. Tools, one at a time, each call a journal fact.
+                    let dispatch = Dispatcher {
+                        env: &env,
+                        mcp: &mcp,
+                        limits: &self.limits,
+                        images: info.capabilities.images,
+                    };
                     for (index, call) in calls.iter().enumerate() {
                         let call_ref = CallRef { assistant, index };
                         if preempted || control.stop.is_cancelled() {
@@ -822,52 +831,32 @@ impl<F: BackendFactory> Engine<F> {
                             )?;
                             break;
                         }
-                        let declaration = journal
-                            .request_config()
-                            .tools
-                            .iter()
-                            .find(|tool| {
-                                tool.name == call.name
-                                    && (!codemode::is_enabled(journal.request_config().tools)
-                                        || tool.name == codemode::TOOL_NAME)
-                            })
-                            .cloned();
-                        let Some(declaration) = declaration else {
-                            self.commit(
-                                &mut journal,
-                                agent_id,
-                                Event::ToolEnd {
-                                    call: call_ref,
-                                    status: ToolOutcome::Rejected,
-                                    effect: Effect::None,
-                                    content: vec![Content::text(format!(
-                                        "unknown tool {:?}",
-                                        call.name
-                                    ))],
-                                    store: Default::default(),
-                                    elapsed_ms: None,
-                                },
-                            )?;
-                            continue;
+                        let config = journal.request_config();
+                        let target = match dispatch::prepare(
+                            config.tools,
+                            config.mcp_servers,
+                            Surface::Model,
+                            &call.name,
+                            &call.arguments,
+                        ) {
+                            Ok(target) => target,
+                            Err(result) => {
+                                self.commit(
+                                    &mut journal,
+                                    agent_id,
+                                    Event::ToolEnd {
+                                        call: call_ref,
+                                        status: result.status,
+                                        effect: result.effect,
+                                        content: result.content,
+                                        store: Default::default(),
+                                        elapsed_ms: None,
+                                    },
+                                )?;
+                                continue;
+                            }
                         };
-                        if session::validate_arguments(&declaration, &call.arguments).is_err() {
-                            self.commit(
-                                &mut journal,
-                                agent_id,
-                                Event::ToolEnd {
-                                    call: call_ref,
-                                    status: ToolOutcome::Rejected,
-                                    effect: Effect::None,
-                                    content: vec![Content::text("invalid arguments")],
-                                    store: Default::default(),
-                                    elapsed_ms: None,
-                                },
-                            )?;
-                            continue;
-                        }
-                        let idempotency_key = (declaration.mcp.is_some()
-                            || declaration.name == codemode::TOOL_NAME)
-                            .then(|| self.next_id("tc"));
+                        let idempotency_key = target.uses_key().then(|| self.next_id("tc"));
                         self.commit(
                             &mut journal,
                             agent_id,
@@ -877,66 +866,36 @@ impl<F: BackendFactory> Engine<F> {
                             },
                         )?;
                         let started = std::time::Instant::now();
-                        let operation = control.operation(
-                            declaration.mcp.is_some()
-                                || call.name == "bash"
-                                || call.name == codemode::TOOL_NAME,
-                        );
+                        let operation = control.operation(target.preemptible());
                         let cancel = &operation.cancel;
-                        let mut codemode_store = std::collections::BTreeMap::new();
-                        let result = if call.name == codemode::TOOL_NAME {
+                        let (result, codemode_store) = if matches!(target, Target::Codemode) {
                             let output = self
                                 .run_codemode(
                                     &mut journal,
                                     agent_id,
-                                    &env,
-                                    &mcp,
+                                    dispatch,
                                     call_ref,
                                     &call.arguments,
-                                    idempotency_key.as_deref(),
-                                    info.capabilities.images,
+                                    idempotency_key.as_deref().expect("codemode uses a key"),
                                     cancel,
                                 )
                                 .await?;
-                            codemode_store = output.store;
-                            output.result
-                        } else if let Some(binding) = &declaration.mcp {
-                            let server = journal
-                                .request_config()
-                                .mcp_servers
-                                .and_then(|servers| servers.get(&binding.server))
-                                .expect("journal validates MCP bindings");
-                            mcp.call(
-                                binding,
-                                server,
-                                &call.arguments,
-                                mcp::ToolContext {
-                                    idempotency_key: idempotency_key.as_deref().unwrap(),
-                                    session_id: journal.id(),
-                                    limits: &self.limits,
-                                    cancel,
-                                },
-                            )
-                            .await
+                            (dispatch.normalize(output.result), output.store)
                         } else {
-                            tools::execute(
-                                &env,
-                                journal.request_config().tools,
-                                &call.name,
-                                &call.arguments,
-                                &self.limits,
-                                cancel,
+                            (
+                                dispatch
+                                    .execute(
+                                        target,
+                                        &call.arguments,
+                                        journal.id(),
+                                        idempotency_key.as_deref(),
+                                        cancel,
+                                    )
+                                    .await,
+                                Default::default(),
                             )
-                            .await
                         };
                         preempted = operation.finish();
-                        // A tool returns raw bytes (e.g. `read` of a png); normalization
-                        // happens here so the journal only ever holds inline-ready images.
-                        let content = crate::ingress::normalize_all(
-                            &result.content,
-                            info.capabilities.images,
-                            &self.limits,
-                        );
                         self.commit(
                             &mut journal,
                             agent_id,
@@ -944,7 +903,7 @@ impl<F: BackendFactory> Engine<F> {
                                 call: call_ref,
                                 status: result.status,
                                 effect: result.effect,
-                                content,
+                                content: result.content,
                                 store: codemode_store,
                                 elapsed_ms: Some(started.elapsed().as_millis() as u64),
                             },
@@ -992,12 +951,10 @@ impl<F: BackendFactory> Engine<F> {
         &self,
         journal: &mut Session,
         agent_id: &str,
-        env: &Environment,
-        mcp: &McpClients,
+        dispatch: Dispatcher<'_>,
         call: CallRef,
         arguments: &Value,
-        idempotency_key: Option<&str>,
-        images: bool,
+        idempotency_key: &str,
         cancel: &Cancel,
     ) -> Result<CodemodeOutput> {
         let Some(code) = arguments.get("code").and_then(Value::as_str) else {
@@ -1089,69 +1046,43 @@ impl<F: BackendFactory> Engine<F> {
                     }
                     codemode::Step::Call(nested_call) => {
                         started += 1;
-                        let nested_key = idempotency_key.map(|key| format!("{key}/{started}"));
-                        if traced < MAX_NESTED_TRACES {
-                            traced += 1;
-                            let trace = if catalog
-                                .iter()
-                                .find(|tool| tool.name == nested_call.name)
-                                .and_then(|tool| tool.mcp.as_ref())
-                                .is_some()
-                            {
-                                format!(
-                                    "nested {started}: {} key={} args={}",
-                                    nested_call.name,
-                                    nested_key.as_deref().unwrap_or("-"),
-                                    preview(&nested_call.arguments),
-                                )
+                        let prepared = serde_json::from_str::<Value>(&nested_call.arguments)
+                            .map_err(|error| tools::ToolResult::rejected(format!("arguments are not JSON: {error}")))
+                            .and_then(|arguments| {
+                                dispatch::prepare(&catalog, servers.as_ref(), Surface::Script, &nested_call.name, &arguments)
+                                    .map(|target| (target, arguments))
+                            });
+                        let nested_key = prepared.as_ref().ok().filter(|(target, _)| target.uses_key())
+                            .map(|_| format!("{idempotency_key}/{started}"));
+                        if nested_key.is_some() || traced < MAX_NESTED_TRACES {
+                            let details = if traced < MAX_NESTED_TRACES {
+                                traced += 1;
+                                format!(" args={}", preview(&nested_call.arguments))
                             } else {
-                                format!(
-                                    "nested {started}: {} args={}",
-                                    nested_call.name,
-                                    preview(&nested_call.arguments),
-                                )
+                                String::new()
                             };
-                            self.commit(
-                                journal,
-                                agent_id,
-                                Event::ToolOutput {
-                                    call,
-                                    text: trace,
-                                },
-                            )?;
+                            let key = nested_key.as_ref().map_or_else(String::new, |key| format!(" key={key}"));
+                            self.commit(journal, agent_id, Event::ToolOutput {
+                                call,
+                                text: format!("nested {started}: {}{key}{details}", nested_call.name),
+                            })?;
                         }
-                        let catalog = &catalog;
-                        let servers = servers.as_ref();
                         let session_id = &session_id;
                         let script_cancel = &script_cancel;
-                        let arguments = nested_call.arguments.clone();
-                        let name = nested_call.name.clone();
-                        let key = nested_key.clone();
                         in_flight.push(Box::pin(async move {
-                            let result = self
-                                .run_nested(
-                                    catalog,
-                                    servers,
-                                    session_id,
-                                    env,
-                                    mcp,
-                                    &name,
-                                    &arguments,
-                                    key.as_deref(),
-                                    images,
-                                    script_cancel,
-                                )
-                                .await;
-                            NestedCompletion {
-                                call: nested_call,
-                                result,
-                            }
+                            let result = match prepared {
+                                Ok((target, arguments)) => dispatch.execute(target, &arguments, session_id, nested_key.as_deref(), script_cancel).await,
+                                Err(result) => result,
+                            };
+                            NestedCompletion { call: nested_call, result, key: nested_key }
                         }));
                     }
                 },
                 Some(completion) = in_flight.next(), if !in_flight.is_empty() => {
                     effect = merge_effect(effect, completion.result.effect);
-                    if traced < MAX_NESTED_TRACES {
+                    if completion.key.is_some() || traced < MAX_NESTED_TRACES {
+                        traced += usize::from(traced < MAX_NESTED_TRACES);
+                        let key = completion.key.as_ref().map_or_else(String::new, |key| format!(" key={key}"));
                         let status = format!("{:?}", completion.result.status).to_lowercase();
                         self.commit(
                             journal,
@@ -1159,7 +1090,7 @@ impl<F: BackendFactory> Engine<F> {
                             Event::ToolOutput {
                                 call,
                                 text: format!(
-                                    "nested: {} -> {status}",
+                                    "nested: {}{key} -> {status}",
                                     completion.call.name
                                 ),
                             },
@@ -1168,65 +1099,6 @@ impl<F: BackendFactory> Engine<F> {
                     responder.send(&completion.call, &completion.result);
                 }
             }
-        }
-    }
-
-    /// Dispatch one call made from inside a script. It is validated exactly like a
-    /// model-issued call; the difference is only that it is not a journal tool call.
-    #[allow(clippy::too_many_arguments)]
-    async fn run_nested(
-        &self,
-        tools: &[ToolDecl],
-        servers: Option<&McpServers>,
-        session_id: &str,
-        env: &Environment,
-        mcp: &McpClients,
-        name: &str,
-        arguments: &str,
-        idempotency_key: Option<&str>,
-        images: bool,
-        cancel: &Cancel,
-    ) -> tools::ToolResult {
-        let arguments = match serde_json::from_str::<Value>(arguments) {
-            Ok(arguments) => arguments,
-            Err(error) => {
-                return tools::ToolResult::rejected(format!("arguments are not JSON: {error}"));
-            }
-        };
-        let declaration = tools
-            .iter()
-            .find(|tool| tool.name == name && tool.name != codemode::TOOL_NAME)
-            .cloned();
-        let Some(declaration) = declaration else {
-            return tools::ToolResult::rejected(format!("unknown tool {name:?}"));
-        };
-        if let Err(reason) = session::validate_arguments(&declaration, &arguments) {
-            return tools::ToolResult::rejected(format!("invalid arguments for {name}: {reason}"));
-        }
-        let result = if let Some(binding) = &declaration.mcp {
-            let server = servers
-                .and_then(|servers| servers.get(&binding.server))
-                .expect("journal validates MCP bindings");
-            mcp.call(
-                binding,
-                server,
-                &arguments,
-                mcp::ToolContext {
-                    idempotency_key: idempotency_key.unwrap_or("codemode"),
-                    session_id,
-                    limits: &self.limits,
-                    cancel,
-                },
-            )
-            .await
-        } else {
-            tools::execute(env, tools, name, &arguments, &self.limits, cancel).await
-        };
-        let content = crate::ingress::normalize_all(&result.content, images, &self.limits);
-        tools::ToolResult {
-            status: result.status,
-            effect: result.effect,
-            content,
         }
     }
 
@@ -1812,13 +1684,13 @@ fn assistant_end(assistant: Seq, status: Outcome, result: Option<&Completion>) -
     }
 }
 
-/// How many nested-call trace lines one script may add to the journal. A script that
-/// calls thousands of tools still runs; the audit trail just stops growing.
+/// Bound diagnostic traces; external call keys and outcomes are always recorded.
 const MAX_NESTED_TRACES: usize = 256;
 
 struct NestedCompletion {
     call: codemode::NestedCall,
     result: tools::ToolResult,
+    key: Option<String>,
 }
 
 struct CodemodeOutput {

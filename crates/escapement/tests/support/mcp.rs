@@ -467,3 +467,70 @@ async fn code_mode_calls_mcp_only_from_scripts() {
         Event::ToolOutput { text, .. } if text.contains("nested 1: mcp__tickets__lookup")
     )));
 }
+
+#[tokio::test]
+async fn nested_mcp_keys_outlive_the_diagnostic_trace_budget() {
+    let fixture = Fixture::start("ticket result", Behavior::Reply).await;
+    let h = Harness::new(vec![
+        Scripted {
+            calls: vec![Call {
+                name: "codemode".into(),
+                wire_id: "w1".into(),
+                arguments: json!({"code": r#"
+                for (let i = 0; i < 128; i++) { try { await tools.read({}); } catch (_) {} }
+                return await tools.mcp__tickets__lookup({id: "T1"});
+            "#}),
+            }],
+            ..Default::default()
+        },
+        done(),
+    ])
+    .await
+    .with_code_mode()
+    .await;
+    attach(&h, &fixture).await;
+    h.deliver(Inject::Turn, "Find the ticket");
+    h.run().await;
+    let journal = h.journal();
+    assert_result(&journal, ToolOutcome::Completed, "ticket result");
+    let calls = fixture.server.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    let key = calls[0].1["_meta"]["escapement/idempotencyKey"]
+        .as_str()
+        .unwrap();
+    assert!(key.ends_with("/129"));
+    let records: Vec<_> = journal
+        .entries()
+        .iter()
+        .filter_map(|entry| match &entry.event {
+            Event::ToolOutput { text, .. } if text.contains(key) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(records.len(), 2);
+    assert!(records[0].starts_with("nested 129:"));
+    assert!(!records[0].contains("args="));
+    assert!(records[1].ends_with(" -> completed"));
+}
+
+#[tokio::test]
+async fn patching_mcp_keeps_an_explicit_mode_until_toggled() {
+    let h = Harness::new(Vec::new()).await;
+    let fixture = Fixture::start("ticket result", Behavior::Reply).await;
+    let mode = || escapement::codemode::is_enabled(h.journal().request_config().tools);
+    assert!(!mode(), "explicitly disabled on create");
+    attach(&h, &fixture).await;
+    assert!(!mode(), "patch omitting code_mode keeps disabled");
+    h.engine
+        .patch_agent(
+            &h.agent,
+            PatchAgent {
+                code_mode: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    attach(&h, &fixture).await;
+    assert!(mode(), "patch omitting code_mode keeps enabled");
+}

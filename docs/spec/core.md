@@ -376,7 +376,7 @@ core 管理 runner 唤醒和停止。`turn`、`compact` 或显式 `start` 可唤
 
 - 运行时实现：每个脚本一个独立线程，宿主与脚本用 channel 通信；一次脚本是一个 `toolcall.start/end`。
   嵌套调用不新增事件类型，而是在该 `toolcall` 上顺序写 `toolcall.output` 轨迹（调用名、参数摘要、
-  MCP 幂等键、结果状态，最多 256 条）。父调用的幂等键在 `toolcall.start` 落下，嵌套 MCP 用
+  MCP 幂等键、结果状态）。诊断 trace 最多 256 条，但外部调用的幂等键及已收到的结果仍会落盘。父调用的幂等键在 `toolcall.start` 落下，嵌套 MCP 用
   `<parent>/<n>` 派生。
 - 嵌套调用并行执行（`tools.x()` 返回真正的 Promise）；`Promise.allSettled()` 会同时发起所有调用。
   脚本结束时仍在运行的调用被取消，`effect` 记为 `Unknown`（可能已经发生副作用）。

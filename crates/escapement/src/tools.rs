@@ -173,6 +173,16 @@ pub async fn execute(
     if let Err(reason) = validate_arguments(decl, arguments) {
         return ToolResult::rejected(format!("invalid arguments for {name}: {reason}"));
     }
+    execute_builtin(env, name, arguments, limits, cancel).await
+}
+
+pub(crate) async fn execute_builtin(
+    env: &Environment,
+    name: &str,
+    arguments: &Value,
+    limits: &Limits,
+    cancel: &Cancel,
+) -> ToolResult {
     match name {
         "read" => read(env, arguments, limits).await,
         "write" => write(env, arguments).await,
