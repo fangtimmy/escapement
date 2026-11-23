@@ -825,6 +825,74 @@
               "minimum": 0
             },
             "keep_from": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "request": {
+              "$ref": "#/definitions/RequestSnapshot"
+            },
+            "type": {
+              "type": "string",
+              "const": "checkpoint_start"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "context",
+            "keep_from",
+            "request"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "checkpoint": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "status": {
+              "$ref": "#/definitions/Outcome"
+            },
+            "summary": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "type": "string",
+              "const": "checkpoint_end"
+            },
+            "usage": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/UsageReport"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "checkpoint",
+            "status"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "context": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "keep_from": {
               "type": [
                 "integer",
                 "null"

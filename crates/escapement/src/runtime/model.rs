@@ -5,7 +5,7 @@ use super::{BackendFactory, Engine, control::Operation, persist_transition, turn
 use serde_json::Value;
 
 use crate::provider::{Cancel, ChatBackend, Completion, Delta, ModelInfo, StreamSink};
-use crate::session::{self, Call, Event, Finish, Outcome, Purpose, Seq, Session, compile};
+use crate::session::{self, Call, Event, Finish, Outcome, Purpose, Seq, Session};
 use crate::store::{Consumption, ProviderModelRow, Store};
 use crate::{Error, Result};
 
@@ -31,8 +31,23 @@ impl<F: BackendFactory> Engine<F> {
             reason: "configuration incomplete",
         })?;
         let (row, info) = self.model_row(journal)?;
-        let snapshot = info.snapshot(row.id);
-        let compiled = compile(journal, info.capabilities, snapshot.max_output_tokens)?;
+        let mut snapshot = info.snapshot(row.id);
+        if journal.state().format_version() == session::COMPLETED_FORMAT_VERSION {
+            snapshot.max_output_tokens = snapshot
+                .max_output_tokens
+                .min(info.context_window / 4)
+                .max(1);
+        }
+        let compiled = self
+            .compile_reply_with_budget(
+                journal,
+                agent_id,
+                &row,
+                &info,
+                snapshot.max_output_tokens,
+                &operation.cancel,
+            )
+            .await?;
         let backend = self.factory.build(&row)?;
         let run = journal.state().run().expect("run is open");
         let context = journal.last_seq();

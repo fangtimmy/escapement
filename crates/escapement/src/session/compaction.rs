@@ -64,6 +64,21 @@ pub fn compile_compaction(
     compile_summary(journal, keep_from, capabilities, false)
 }
 
+pub(crate) fn compile_checkpoint(
+    journal: &Session,
+    keep_from: Seq,
+    request: super::RequestSnapshot,
+) -> Result<CompiledRequest> {
+    let mut compiled = compile_summary(
+        journal,
+        keep_from,
+        request.capabilities,
+        request.compile_version == 1,
+    )?;
+    compiled.max_output_tokens = request.max_output_tokens;
+    Ok(compiled)
+}
+
 pub(super) fn compile_summary(
     journal: &Session,
     keep_from: Seq,
@@ -112,6 +127,89 @@ pub(super) fn compile_summary(
     };
     check_request_size(&request, entries, limits)?;
     Ok(request)
+}
+
+/// Choose a safe cut at a request or input boundary, retaining the pending input
+/// and at least the latest completed step when there is no pending input.
+pub(crate) fn checkpoint_cut(journal: &Session, budget: u32) -> Option<Seq> {
+    let floor = journal.state().floor();
+    let pending = journal.state().pending_input_start();
+    let mut boundary = pending;
+    let mut tokens = 0u32;
+    for entry in journal
+        .entries()
+        .iter()
+        .rev()
+        .take_while(|entry| entry.seq > floor)
+    {
+        tokens = tokens.saturating_add(estimate_tokens(&entry.event));
+        if pending.is_some_and(|seq| entry.seq > seq) {
+            continue;
+        }
+        if !matches!(
+            entry.event,
+            Event::AssistantStart { .. } | Event::UserMessage { .. }
+        ) {
+            continue;
+        }
+        if boundary.is_some() && tokens > budget {
+            break;
+        }
+        boundary = Some(entry.seq);
+    }
+    let boundary = boundary?;
+    journal
+        .entries()
+        .iter()
+        .any(|entry| {
+            entry.seq >= floor
+                && entry.seq < boundary
+                && matches!(
+                    entry.event,
+                    Event::AssistantFinished {
+                        status: super::Outcome::Completed,
+                        ..
+                    }
+                )
+        })
+        .then_some(boundary)
+}
+
+/// Estimate the next request from the visible projection, not summary-model usage
+/// or the size of base64-encoded images. This is a budget guard, not a tokenizer.
+pub(crate) fn projected_tokens(request: &CompiledRequest) -> u32 {
+    fn bytes(value: &Value) -> usize {
+        match value {
+            Value::Object(parts)
+                if parts.get("type").and_then(Value::as_str) == Some("image_url") =>
+            {
+                4096 * 3
+            }
+            Value::Object(parts) => parts
+                .iter()
+                .map(|(key, part)| key.len().saturating_add(bytes(part)))
+                .fold(0, usize::saturating_add),
+            Value::Array(parts) => parts.iter().map(bytes).fold(0, usize::saturating_add),
+            Value::String(text) => text.len(),
+            _ => 8,
+        }
+    }
+    let messages = request
+        .messages
+        .iter()
+        .map(bytes)
+        .fold(0, usize::saturating_add);
+    let tools = request
+        .tools
+        .iter()
+        .map(|tool| {
+            tool.name
+                .len()
+                .saturating_add(tool.description.len())
+                .saturating_add(bytes(&tool.parameters))
+        })
+        .fold(0, usize::saturating_add);
+    (messages.saturating_add(tools) / 3).min(u32::MAX as usize) as u32
 }
 
 fn truncate_for_summary(messages: &mut [Value]) {

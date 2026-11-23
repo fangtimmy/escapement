@@ -237,6 +237,10 @@ enum Effect { None, Applied, Unknown }   // 副作用语义，见 §7.4
 
 ### 5.3 预算与压缩
 
+**格式 2**：每次模型请求前估算实际投影（包含工具声明及刚完成的工具结果，不使用上次摘要调用的用量）。超过软预算时可在已结算的模型步骤之间写 `checkpoint_start` / `checkpoint_end`；不会另开 `compact` run，不裁待回答的输入，也不切开工具批次。只有成功摘要推进 floor；重新投影仍超过硬预算时明确失败，而不是继续发送或自动重试。手动压缩复用同一个 checkpoint 路径。
+
+**以下是格式 1 的兼容行为。**
+
 **触发**：`context_tokens > context_window - reserve_tokens`（`reserve_tokens` 默认 16384）。检查只发生在 **run 边界**：有投递待处理、尚未开 run 时，先压缩再开 run。不在 turn 中途、不在工具批次中间压缩——否则摘要会切在一轮里，下一次请求结构就不合法了。
 
 **context_tokens 来源**：取两者较大者——最近一条 `usage.report` 的 `input_tokens + cache_read_tokens`（缓存命中的 token 仍是提示的一部分，各家是否计入 `input_tokens` 不一致，所以两者相加，宁高不低），以及 floor 之后 journal 事件的 chars/4 估算。只信用量报告会落后一轮：实测 300k 窗口的模型曾被顶到 312,159 token 才压缩（一轮 3 个 50 KiB 读 ≈ 30k，超过 reserve）。图片每张固定 4096 token 估。

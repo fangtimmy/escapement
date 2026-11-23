@@ -504,7 +504,11 @@ impl Store {
         insert_entries(&tx, session_id, entries)?;
         if let Some(cost) = usage_cost {
             let mut reports = entries.iter().filter_map(|entry| match &entry.event {
-                Event::UsageReport { report, .. } => Some(report),
+                Event::UsageReport { report, .. }
+                | Event::CheckpointEnd {
+                    usage: Some(report),
+                    ..
+                } => Some(report),
                 _ => None,
             });
             let report = reports

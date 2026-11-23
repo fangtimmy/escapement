@@ -17,6 +17,7 @@ use std::collections::BTreeMap;
 
 use crate::{Error, Limits, Result};
 
+pub(crate) use compaction::{checkpoint_cut, compile_checkpoint, projected_tokens};
 pub use compaction::{compile_compaction, context_tokens, keep_from, should_compact};
 pub use compile::{CompiledRequest, compile, compile_at};
 pub use config::{McpBinding, McpServer, McpServers, RequestConfig};
@@ -408,6 +409,19 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         elapsed_ms: Option<u64>,
     },
+    CheckpointStart {
+        context: Seq,
+        keep_from: Seq,
+        request: RequestSnapshot,
+    },
+    CheckpointEnd {
+        checkpoint: Seq,
+        status: Outcome,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<UsageReport>,
+    },
     CompactionStart {
         context: Seq,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -447,8 +461,10 @@ impl Event {
             Event::ToolStart { .. } => "toolcall.start",
             Event::ToolOutput { .. } => "toolcall.output",
             Event::ToolEnd { .. } => "toolcall.end",
-            Event::CompactionStart { .. } => "context.compaction.start",
-            Event::CompactionEnd { .. } => "context.compaction.end",
+            Event::CompactionStart { .. } | Event::CheckpointStart { .. } => {
+                "context.compaction.start"
+            }
+            Event::CompactionEnd { .. } | Event::CheckpointEnd { .. } => "context.compaction.end",
         }
     }
 }

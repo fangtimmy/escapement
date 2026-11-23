@@ -146,6 +146,19 @@ export type Event =
     }
   | {
       context: number;
+      keep_from: number;
+      request: RequestSnapshot;
+      type: "checkpoint_start";
+    }
+  | {
+      checkpoint: number;
+      status: Outcome;
+      summary?: string | null;
+      type: "checkpoint_end";
+      usage?: UsageReport | null;
+    }
+  | {
+      context: number;
       keep_from?: number | null;
       type: "compaction_start";
     }

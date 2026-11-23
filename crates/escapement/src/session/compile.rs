@@ -69,6 +69,18 @@ pub fn compile_at(journal: &Session, assistant: Seq) -> Result<CompiledRequest> 
         reason,
     };
     let index = usize::try_from(assistant).map_err(|_| invalid("assistant seq out of range"))?;
+    if let Some(Event::CheckpointStart {
+        context,
+        keep_from,
+        request,
+    }) = journal.entries().get(index).map(|entry| &entry.event)
+    {
+        return super::compaction::compile_checkpoint(
+            &journal.prefix(*context)?,
+            *keep_from,
+            *request,
+        );
+    }
     let Some(Event::AssistantStart {
         context,
         purpose,

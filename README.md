@@ -132,7 +132,8 @@ of every streamed text/thinking chunk. The durable `/events` and `/stream` still
 same sequence. `GET /sessions/{id}/live` sends temporary frames without SSE IDs; after a
 `gap` or a reconnect, reconcile with durable events. A crash before settlement may lose
 partial text, not the recorded start of the attempt. Format 1 is still the default.
-Format 2 does not permit in-place rewind; compaction is not enabled for format 2 at this stage.
+Format 2 does not permit in-place rewind. It compacts between settled model steps, including
+inside a long run; a failed summary never replaces existing context.
 
 ## TypeScript client
 

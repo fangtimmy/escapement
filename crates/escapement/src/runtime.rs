@@ -5,6 +5,7 @@
 //! * preemption interrupts an operation, not the run; the step settles before injection;
 //! * cancellation stops the runner and leaves unconsumed deliveries in the inbox.
 
+mod checkpoint;
 mod control;
 mod dispatch;
 mod live;
@@ -512,14 +513,6 @@ impl<F: BackendFactory> Engine<F> {
                 "a compaction delivery carries no content".into(),
             ));
         }
-        if delivery.inject == Inject::Compact {
-            let agent = self.agent(agent_id)?;
-            if self.store.session_format(&agent.session_id)? == session::COMPLETED_FORMAT_VERSION {
-                return Err(Error::InvalidArgument(
-                    "compaction is not available in format 2 yet".into(),
-                ));
-            }
-        }
         let id = delivery.id.unwrap_or_else(|| self.next_id("dl"));
         if id.trim().is_empty() {
             return Err(Error::InvalidArgument("empty delivery id".into()));
@@ -857,13 +850,27 @@ impl<F: BackendFactory> Engine<F> {
         let (row, info) = self.model_row(journal)?;
         // `keep_from` is the same rule the automatic trigger uses: the newest turn is always
         // kept, so "nothing droppable" means there is no conversation to summarise yet.
-        if let Some(keep) = session::keep_from(
-            journal.entries(),
-            journal.state().floor(),
-            self.limits.keep_recent_tokens,
-        ) {
-            self.compact(journal, agent_id, &row, &info, keep, &asked, cancel)
-                .await?;
+        let completed = journal.state().format_version() == session::COMPLETED_FORMAT_VERSION;
+        let keep = if completed {
+            session::checkpoint_cut(
+                journal,
+                self.limits.keep_recent_tokens.min(info.context_window / 4),
+            )
+        } else {
+            session::keep_from(
+                journal.entries(),
+                journal.state().floor(),
+                self.limits.keep_recent_tokens,
+            )
+        };
+        if let Some(keep) = keep {
+            if completed {
+                self.checkpoint(journal, agent_id, &row, &info, keep, &asked, cancel)
+                    .await?;
+            } else {
+                self.compact(journal, agent_id, &row, &info, keep, &asked, cancel)
+                    .await?;
+            }
         } else {
             self.store.append_transition(
                 journal.id(),
@@ -940,6 +947,15 @@ impl<F: BackendFactory> Engine<F> {
         let state = journal.state();
         let mut events = turn_end_events(state, Outcome::Interrupted);
         events.extend(interrupted_tools(state, "interrupted by restart"));
+        let legacy = state.format_version() == FORMAT_VERSION;
+        if !legacy && let Some(checkpoint) = state.compaction() {
+            events.push(Event::CheckpointEnd {
+                checkpoint,
+                status: Outcome::Interrupted,
+                summary: None,
+                usage: None,
+            });
+        }
         if let Some(run) = state.run() {
             events.push(Event::RunEnd {
                 run,
@@ -947,7 +963,7 @@ impl<F: BackendFactory> Engine<F> {
                 elapsed_ms: None,
             });
         }
-        if let Some(compaction) = state.compaction() {
+        if legacy && let Some(compaction) = state.compaction() {
             events.push(Event::CompactionEnd {
                 compaction,
                 status: Outcome::Interrupted,
@@ -956,7 +972,7 @@ impl<F: BackendFactory> Engine<F> {
             });
         }
         // Legacy writes could consume input before run.start. Do not reopen an interrupted run.
-        if state.has_input() && state.run().is_none() {
+        if legacy && state.has_input() && state.run().is_none() {
             events.push(Event::RunStart { compact: false });
         }
         if !events.is_empty() {

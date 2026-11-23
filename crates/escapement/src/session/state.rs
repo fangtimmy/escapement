@@ -81,6 +81,7 @@ pub struct State {
     run_progress: bool,
     run_compact: bool,
     has_input: bool,
+    input_start: Option<Seq>,
 
     assistant: Option<Seq>,
     thinking: Option<Seq>,
@@ -144,6 +145,10 @@ impl State {
 
     pub fn has_input(&self) -> bool {
         self.has_input
+    }
+
+    pub(super) fn pending_input_start(&self) -> Option<Seq> {
+        self.input_start
     }
 
     pub fn active_assistant(&self) -> Option<Seq> {
@@ -266,6 +271,23 @@ impl State {
                 seq,
                 "deltas are not durable in this format",
             )?;
+            require(
+                !matches!(
+                    entry.event,
+                    Event::CompactionStart { .. }
+                        | Event::CompactionEnd { .. }
+                        | Event::RunStart { compact: true }
+                ),
+                seq,
+                "legacy compaction in format 2",
+            )?;
+            if self.compaction.is_some() {
+                require(
+                    matches!(entry.event, Event::CheckpointEnd { .. }),
+                    seq,
+                    "checkpoint must finish before other events",
+                )?;
+            }
         }
         match &entry.event {
             Event::SessionCreated { .. } => {
@@ -340,6 +362,7 @@ impl State {
                 }
                 self.user_messages.insert(seq);
                 self.has_input = true;
+                self.input_start.get_or_insert(seq);
             }
 
             Event::DeliveryRejected { .. } => {
@@ -462,6 +485,7 @@ impl State {
                 self.assistant = Some(seq);
                 self.batch = None;
                 if *purpose == Purpose::Reply {
+                    self.input_start = None;
                     self.has_input = false;
                 }
             }
@@ -696,6 +720,111 @@ impl State {
                 }
             }
 
+            Event::CheckpointStart {
+                context,
+                keep_from,
+                request,
+            } => {
+                require(
+                    self.format_version == super::COMPLETED_FORMAT_VERSION,
+                    seq,
+                    "checkpoint requires format 2",
+                )?;
+                require(
+                    self.is_step_boundary() && self.compaction.is_none(),
+                    seq,
+                    "checkpoint requires a settled step",
+                )?;
+                require(
+                    *context == seq - 1,
+                    seq,
+                    "checkpoint context is not the current head",
+                )?;
+                require(
+                    *keep_from > self.floor && *keep_from <= *context,
+                    seq,
+                    "checkpoint cut does not advance the floor",
+                )?;
+                require(
+                    self.user_messages.contains(keep_from)
+                        || self.assistants.contains_key(keep_from),
+                    seq,
+                    "checkpoint cut is not a message or model boundary",
+                )?;
+                require(
+                    self.input_start.is_none_or(|start| *keep_from <= start),
+                    seq,
+                    "checkpoint cuts unprocessed input",
+                )?;
+                require(
+                    (1..=super::COMPILE_VERSION).contains(&request.compile_version),
+                    seq,
+                    "unsupported checkpoint projection",
+                )?;
+                self.compaction = Some(seq);
+                self.compaction_keep_from = Some(*keep_from);
+            }
+            Event::CheckpointEnd {
+                checkpoint,
+                status,
+                summary,
+                usage,
+            } => {
+                require(
+                    self.format_version == super::COMPLETED_FORMAT_VERSION,
+                    seq,
+                    "checkpoint requires format 2",
+                )?;
+                require(
+                    self.compaction == Some(*checkpoint),
+                    seq,
+                    "no checkpoint open",
+                )?;
+                let keep_from = self
+                    .compaction_keep_from
+                    .expect("open checkpoint has a cut");
+                match (status, summary) {
+                    (Outcome::Completed, Some(summary)) => {
+                        require(!summary.trim().is_empty(), seq, "empty summary")?;
+                        require_limit(
+                            summary.len() <= limits.max_summary_bytes,
+                            seq,
+                            "summary bytes",
+                        )?;
+                        self.floor = keep_from;
+                        self.latest_compaction = Some(CompactionInfo {
+                            end: seq,
+                            summary: summary.clone(),
+                            keep_from: Some(keep_from),
+                        });
+                    }
+                    (Outcome::Completed, None) | (_, Some(_)) => {
+                        return Err(Error::Invalid {
+                            seq,
+                            reason: "checkpoint outcome and summary disagree",
+                        });
+                    }
+                    _ => {}
+                }
+                if let Some(report) = usage {
+                    self.usage.input_tokens =
+                        self.usage.input_tokens.saturating_add(report.input_tokens);
+                    self.usage.output_tokens = self
+                        .usage
+                        .output_tokens
+                        .saturating_add(report.output_tokens);
+                    self.usage.cache_read_tokens = self
+                        .usage
+                        .cache_read_tokens
+                        .saturating_add(report.cache_read_tokens);
+                    self.usage.cache_write_tokens = self
+                        .usage
+                        .cache_write_tokens
+                        .saturating_add(report.cache_write_tokens);
+                }
+                self.compaction = None;
+                self.compaction_keep_from = None;
+            }
             Event::CompactionStart { context, keep_from } => {
                 require(self.is_boundary(), seq, "compaction starts mid-run")?;
                 require(
