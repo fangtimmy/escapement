@@ -967,6 +967,71 @@ mod tests {
     }
 
     #[test]
+    fn failed_inbox_write_leaves_storage_and_live_projection_unchanged() {
+        let store = Store::in_memory().unwrap();
+        let mut journal =
+            crate::Session::create("session", "/tmp", "a", crate::Limits::default()).unwrap();
+        store
+            .append_entries(journal.id(), journal.entries())
+            .unwrap();
+        let delivery = StoredDelivery {
+            id: "d1".into(),
+            inject: Inject::Turn,
+            content: vec![Content::text("question")],
+            source: None,
+            accepted_at: "b".into(),
+        };
+        store.enqueue("agent", &delivery).unwrap();
+        let event = Event::UserMessage {
+            content: delivery.content,
+            source: None,
+            delivery: Some(crate::session::DeliveryRef {
+                id: delivery.id.clone(),
+                inject: delivery.inject,
+            }),
+        };
+        let persist = |id: &str, entries: &[Entry]| {
+            store.append_transition(id, "agent", entries, &[&delivery.id], None)
+        };
+        store.lock().execute_batch("CREATE TRIGGER fail_consumption BEFORE UPDATE OF consumed_seq ON inbox BEGIN SELECT RAISE(ABORT, 'forced fault'); END;").unwrap();
+        assert!(
+            journal
+                .transition(
+                    [event.clone(), Event::RunStart { compact: false }],
+                    "b".into(),
+                    persist
+                )
+                .is_err()
+        );
+        assert_eq!(journal.last_seq(), 0);
+        assert!(!journal.state().delivered(&delivery.id));
+        assert!(journal.state().run().is_none());
+        assert_eq!(store.all_entries(journal.id()).unwrap(), journal.entries());
+        assert!(store.is_pending("agent", &delivery.id).unwrap());
+        store
+            .lock()
+            .execute_batch("DROP TRIGGER fail_consumption")
+            .unwrap();
+        journal
+            .transition(
+                [event, Event::RunStart { compact: false }],
+                "b".into(),
+                persist,
+            )
+            .unwrap();
+        let replay = crate::Session::open(
+            journal.id(),
+            store.all_entries(journal.id()).unwrap(),
+            journal.limits().clone(),
+        )
+        .unwrap();
+        assert_eq!(replay.entries(), journal.entries());
+        assert_eq!(replay.state().run(), journal.state().run());
+        assert!(journal.state().delivered(&delivery.id));
+        assert!(!store.is_pending("agent", &delivery.id).unwrap());
+    }
+
+    #[test]
     fn money_is_written_as_plain_decimal_text() {
         assert_eq!(decimal(0.0), "0");
         assert_eq!(decimal(1.6e-5), "0.000016");

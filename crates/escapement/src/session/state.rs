@@ -797,6 +797,26 @@ impl State {
             .any(|turn| turn.calls.iter().any(|call| call.wire_id == id))
     }
 
+    /// Report the unclosed calls and whether each entered execution.
+    pub(crate) fn unsettled_calls(&self) -> impl Iterator<Item = (CallRef, bool)> + '_ {
+        self.batch.iter().flat_map(|batch| {
+            batch
+                .settled
+                .iter()
+                .enumerate()
+                .filter(|(_, done)| !**done)
+                .map(|(index, _)| {
+                    (
+                        CallRef {
+                            assistant: batch.assistant,
+                            index,
+                        },
+                        batch.active == Some(index),
+                    )
+                })
+        })
+    }
+
     /// Calls of the current batch, in order.
     pub fn batch_calls(&self) -> Option<(Seq, Vec<Call>, Vec<bool>)> {
         self.batch

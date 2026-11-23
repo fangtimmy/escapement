@@ -559,15 +559,14 @@ impl Session {
     /// persists it first and then calls [`Session::commit`], so a failed write cannot
     /// leave the in-memory journal ahead of storage.
     pub fn plan(&self, event: Event, at: String) -> Result<Entry> {
-        Ok(self.plan_batch([event], at)?.pop().expect("one event"))
+        Ok(self.prepare([event], at)?.0.pop().expect("one event"))
     }
 
-    /// Validate a complete transition without advancing the live journal.
-    pub(crate) fn plan_batch(
+    fn prepare(
         &self,
         events: impl IntoIterator<Item = Event>,
         at: String,
-    ) -> Result<Vec<Entry>> {
+    ) -> Result<(Vec<Entry>, State)> {
         let mut probe = self.state.clone();
         let mut planned = Vec::new();
         for (seq, event) in (self.entries.len() as Seq..).zip(events) {
@@ -580,7 +579,23 @@ impl Session {
             probe.apply(&entry, &self.limits)?;
             planned.push(entry);
         }
-        Ok(planned)
+        Ok((planned, probe))
+    }
+
+    /// Prepare once, persist atomically, then publish the exact state that was validated.
+    pub(crate) fn transition(
+        &mut self,
+        events: impl IntoIterator<Item = Event>,
+        at: String,
+        persist: impl FnOnce(&str, &[Entry]) -> Result<()>,
+    ) -> Result<()> {
+        let (entries, next) = self.prepare(events, at)?;
+        persist(&self.id, &entries)?;
+        self.state = next;
+        for entry in entries {
+            self.push(entry);
+        }
+        Ok(())
     }
 
     /// Apply a previously planned entry. Must follow the matching `plan`.
@@ -609,8 +624,8 @@ impl Session {
 
     /// Validate and append. A rejected append changes nothing.
     pub fn append(&mut self, event: Event, at: String) -> Result<Seq> {
-        let entry = self.plan(event, at)?;
-        self.commit(entry)
+        self.transition([event], at, |_, _| Ok(()))?;
+        Ok(self.last_seq())
     }
 
     pub fn id(&self) -> &str {

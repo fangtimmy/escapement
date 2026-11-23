@@ -24,8 +24,8 @@ use crate::environment::{EnvSpec, Environment};
 use crate::mcp::{self, McpClients, McpServerInputs};
 use crate::provider::{Cancel, ChatBackend, Completion, Delta, Gateway, ModelInfo, StreamSink};
 use crate::session::{
-    self, Call, CallRef, Content, DeliveryRef, Effect, Event, FORMAT_VERSION, Finish, Inject,
-    McpServers, Outcome, Purpose, Seq, Session, ToolDecl, ToolOutcome, compile,
+    self, CallRef, Content, DeliveryRef, Effect, Event, FORMAT_VERSION, Finish, Inject, McpServers,
+    Outcome, Purpose, Seq, Session, ToolDecl, ToolOutcome, compile,
 };
 use crate::store::{AgentRow, Cursor, ProviderModelRow, Store, StoredDelivery, UsageTotals};
 use crate::tools::{self};
@@ -812,9 +812,6 @@ impl<F: BackendFactory> Engine<F> {
                             self.settle_remaining(
                                 &mut journal,
                                 agent_id,
-                                assistant,
-                                &calls,
-                                index,
                                 if preempted { "preempted" } else { "cancelled" },
                             )?;
                             break;
@@ -1264,12 +1261,9 @@ impl<F: BackendFactory> Engine<F> {
         let mut streamed = StreamState::new(assistant);
         let mut stream_error: Option<Error> = None;
         let (result, flush) = {
-            let store: &Store = &self.store;
-            let session_id = journal.id().to_string();
-            let agent_key = agent_id.to_string();
             let sink = StreamSink::new(|delta| {
-                if let Err(error) = streamed.apply(journal, store, &agent_key, &session_id, delta)
-                    && stream_error.is_none()
+                if stream_error.is_none()
+                    && let Err(error) = streamed.apply(journal, &self.store, agent_id, delta)
                 {
                     stream_error = Some(error);
                 }
@@ -1445,13 +1439,7 @@ impl<F: BackendFactory> Engine<F> {
         deliveries: &[&str],
         cost: Option<f64>,
     ) -> Result<()> {
-        let entries = journal.plan_batch(events, now())?;
-        self.store
-            .append_transition(journal.id(), agent_id, &entries, deliveries, cost)?;
-        for entry in entries {
-            journal.commit(entry)?;
-        }
-        Ok(())
+        persist_transition(&self.store, journal, agent_id, events, deliveries, cost)
     }
 
     fn commit(&self, journal: &mut Session, agent_id: &str, event: Event) -> Result<Seq> {
@@ -1575,31 +1563,8 @@ impl<F: BackendFactory> Engine<F> {
     /// Settle open facts from a crashed runner (including legacy half-written compaction).
     fn recover(&self, journal: &mut Session, agent_id: &str) -> Result<()> {
         let state = journal.state();
-        let mut events = Vec::new();
-        if let Some(thinking) = state.active_thinking() {
-            events.push(Event::ThinkingEnd {
-                thinking,
-                status: Outcome::Interrupted,
-                elapsed_ms: None,
-            });
-        }
-        if let Some(assistant) = state.active_assistant() {
-            events.push(assistant_end(assistant, Outcome::Interrupted, None));
-        }
-        if let Some((assistant, _, settled)) = state.batch_calls() {
-            for (index, _) in settled.into_iter().enumerate().filter(|(_, done)| !done) {
-                events.push(Event::ToolEnd {
-                    call: CallRef { assistant, index },
-                    status: ToolOutcome::Interrupted,
-                    effect: Effect::Unknown,
-                    content: vec![Content::text(
-                        "interrupted by restart; the command may or may not have run",
-                    )],
-                    store: Default::default(),
-                    elapsed_ms: None,
-                });
-            }
-        }
+        let mut events = turn_end_events(state, Outcome::Interrupted);
+        events.extend(interrupted_tools(state, "interrupted by restart"));
         if let Some(run) = state.run() {
             events.push(Event::RunEnd {
                 run,
@@ -1633,60 +1598,69 @@ impl<F: BackendFactory> Engine<F> {
         assistant: Seq,
         status: Outcome,
     ) -> Result<()> {
-        if journal.state().active_thinking().is_some() {
-            let thinking = journal.state().active_thinking().expect("checked");
-            self.commit(
-                journal,
-                agent_id,
-                Event::ThinkingEnd {
-                    thinking,
-                    status: Outcome::Interrupted,
-                    elapsed_ms: None,
-                },
-            )?;
+        if journal.state().active_assistant() != Some(assistant) {
+            return Ok(());
         }
-        if journal.state().active_assistant() == Some(assistant) {
-            self.commit(
-                journal,
-                agent_id,
-                Event::AssistantEnd {
-                    assistant,
-                    status,
-                    finish: None,
-                    calls: Vec::new(),
-                    response: Default::default(),
-                    elapsed_ms: None,
-                },
-            )?;
-        }
-        Ok(())
+        let events = turn_end_events(journal.state(), status);
+        self.commit_batch(journal, agent_id, events, &[])
     }
 
-    fn settle_remaining(
-        &self,
-        journal: &mut Session,
-        agent_id: &str,
-        assistant: Seq,
-        calls: &[Call],
-        from: usize,
-        reason: &str,
-    ) -> Result<()> {
-        for index in from..calls.len() {
-            self.commit(
-                journal,
-                agent_id,
-                Event::ToolEnd {
-                    call: CallRef { assistant, index },
-                    status: ToolOutcome::Interrupted,
-                    effect: Effect::Unknown,
-                    content: vec![Content::text(reason.to_string())],
-                    store: Default::default(),
-                    elapsed_ms: None,
-                },
-            )?;
-        }
-        Ok(())
+    fn settle_remaining(&self, journal: &mut Session, agent_id: &str, reason: &str) -> Result<()> {
+        let events: Vec<_> = interrupted_tools(journal.state(), reason).collect();
+        self.commit_batch(journal, agent_id, events, &[])
     }
+}
+
+fn persist_transition(
+    store: &Store,
+    journal: &mut Session,
+    agent_id: &str,
+    events: impl IntoIterator<Item = Event>,
+    deliveries: &[&str],
+    cost: Option<f64>,
+) -> Result<()> {
+    journal.transition(events, now(), |session_id, entries| {
+        store.append_transition(session_id, agent_id, entries, deliveries, cost)
+    })
+}
+
+fn turn_end_events(state: &session::State, status: Outcome) -> Vec<Event> {
+    let mut events = Vec::new();
+    if let Some(thinking) = state.active_thinking() {
+        events.push(Event::ThinkingEnd {
+            thinking,
+            status: Outcome::Interrupted,
+            elapsed_ms: None,
+        });
+    }
+    if let Some(assistant) = state.active_assistant() {
+        events.push(assistant_end(assistant, status, None));
+    }
+    events
+}
+
+fn interrupted_tools<'a>(
+    state: &'a session::State,
+    reason: &'a str,
+) -> impl Iterator<Item = Event> + 'a {
+    state.unsettled_calls().map(move |(call, started)| {
+        let (effect, text) = if started {
+            (
+                Effect::Unknown,
+                format!("{reason}; the tool may or may not have run"),
+            )
+        } else {
+            (Effect::None, format!("{reason}; the tool did not start"))
+        };
+        Event::ToolEnd {
+            call,
+            status: ToolOutcome::Interrupted,
+            effect,
+            content: vec![Content::text(text)],
+            store: Default::default(),
+            elapsed_ms: None,
+        }
+    })
 }
 
 /// Streamed text that has not reached the journal yet. Deltas are flushed on a type
@@ -1712,7 +1686,6 @@ impl StreamState {
         journal: &mut Session,
         store: &Store,
         agent_id: &str,
-        session_id: &str,
         delta: Delta,
     ) -> Result<()> {
         let (reasoning, text) = match delta {
@@ -1720,49 +1693,37 @@ impl StreamState {
             Delta::Reasoning(text) => (true, text),
         };
         if reasoning && self.thinking.is_none() {
-            let entry = journal.plan(
-                Event::ThinkingStart {
+            persist_transition(
+                store,
+                journal,
+                agent_id,
+                [Event::ThinkingStart {
                     assistant: self.assistant,
                     source: None,
-                },
-                now(),
+                }],
+                &[],
+                None,
             )?;
-            store.append_consuming(session_id, agent_id, &entry, &[])?;
-            let seq = journal.commit(entry)?;
-            self.thinking = Some(seq);
+            self.thinking = Some(journal.last_seq());
         }
         if self
             .pending
             .as_ref()
             .is_some_and(|(kind, _)| *kind != reasoning)
         {
-            self.flush(journal, store, agent_id, session_id)?;
+            self.flush(journal, store, agent_id)?;
         }
-        let buffer = &mut self.pending;
-        let mut taken = match buffer.take() {
-            Some((kind, text)) if kind == reasoning => text,
-            other => {
-                debug_assert!(other.is_none());
-                String::new()
-            }
-        };
-        taken.push_str(&text);
-        if taken.len() >= 2048 {
-            *buffer = Some((reasoning, taken));
-            self.flush(journal, store, agent_id, session_id)?;
-        } else {
-            *buffer = Some((reasoning, taken));
+        let (_, pending) = self
+            .pending
+            .get_or_insert_with(|| (reasoning, String::new()));
+        pending.push_str(&text);
+        if pending.len() >= 2048 {
+            self.flush(journal, store, agent_id)?;
         }
         Ok(())
     }
 
-    fn flush(
-        &mut self,
-        journal: &mut Session,
-        store: &Store,
-        agent_id: &str,
-        session_id: &str,
-    ) -> Result<()> {
+    fn flush(&mut self, journal: &mut Session, store: &Store, agent_id: &str) -> Result<()> {
         let Some((reasoning, text)) = self.pending.take() else {
             return Ok(());
         };
@@ -1780,10 +1741,7 @@ impl StreamState {
                 text,
             }
         };
-        let entry = journal.plan(event, now())?;
-        store.append_consuming(session_id, agent_id, &entry, &[])?;
-        journal.commit(entry)?;
-        Ok(())
+        persist_transition(store, journal, agent_id, [event], &[], None)
     }
 
     fn finish(
@@ -1793,19 +1751,20 @@ impl StreamState {
         agent_id: &str,
         status: Outcome,
     ) -> Result<()> {
-        let session_id = journal.id().to_string();
-        self.flush(journal, store, agent_id, &session_id)?;
+        self.flush(journal, store, agent_id)?;
         if let Some(thinking) = self.thinking.take() {
-            let entry = journal.plan(
-                Event::ThinkingEnd {
+            persist_transition(
+                store,
+                journal,
+                agent_id,
+                [Event::ThinkingEnd {
                     thinking,
                     status,
                     elapsed_ms: None,
-                },
-                now(),
+                }],
+                &[],
+                None,
             )?;
-            store.append_consuming(&session_id, agent_id, &entry, &[])?;
-            journal.commit(entry)?;
         }
         Ok(())
     }

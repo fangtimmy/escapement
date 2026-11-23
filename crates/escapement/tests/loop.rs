@@ -1243,6 +1243,97 @@ async fn provider_metadata_is_resolved_once_and_reused() {
 }
 
 #[tokio::test]
+async fn recovery_distinguishes_started_and_never_started_tools() {
+    use escapement::session::{CallRef, Purpose};
+    let harness = Harness::new(Vec::new()).await;
+    let mut journal = harness.journal();
+    let first = journal.entries().len();
+    journal
+        .append(
+            Event::UserMessage {
+                content: vec![Content::text("write files")],
+                source: None,
+                delivery: None,
+            },
+            now(),
+        )
+        .unwrap();
+    let run = journal
+        .append(Event::RunStart { compact: false }, now())
+        .unwrap();
+    let row = harness
+        .store
+        .get_provider_model(harness.provider_model)
+        .unwrap()
+        .unwrap();
+    let assistant = journal
+        .append(
+            Event::AssistantStart {
+                run,
+                purpose: Purpose::Reply,
+                context: journal.last_seq(),
+                config: journal.state().config().unwrap(),
+                request: escapement::provider::ModelInfo::from_metadata(&row.metadata)
+                    .snapshot(row.id),
+            },
+            now(),
+        )
+        .unwrap();
+    journal
+        .append(
+            Event::AssistantEnd {
+                assistant,
+                status: Outcome::Completed,
+                finish: Some(Finish::ToolCalls),
+                calls: ["first", "second"]
+                    .map(|name| Call {
+                        name: "write".into(),
+                        wire_id: name.into(),
+                        arguments: json!({"path":name,"content":"no"}),
+                    })
+                    .to_vec(),
+                response: Default::default(),
+                elapsed_ms: None,
+            },
+            now(),
+        )
+        .unwrap();
+    journal
+        .append(
+            Event::ToolStart {
+                call: CallRef {
+                    assistant,
+                    index: 0,
+                },
+                idempotency_key: None,
+            },
+            now(),
+        )
+        .unwrap();
+    for entry in &journal.entries()[first..] {
+        harness.store.append_entry(journal.id(), entry).unwrap();
+    }
+    harness.run().await;
+    let journal = harness.journal();
+    assert!(journal.state().is_boundary());
+    let effects: Vec<_> = journal
+        .entries()
+        .iter()
+        .filter_map(|entry| match entry.event {
+            Event::ToolEnd {
+                call,
+                status: ToolOutcome::Interrupted,
+                effect,
+                ..
+            } => Some((call.index, effect)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(effects, [(0, Effect::Unknown), (1, Effect::None)]);
+    assert!(harness.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn incomplete_responses_settle_without_executing_even_valid_calls() {
     for finish in [
         None,
