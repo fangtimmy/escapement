@@ -125,6 +125,15 @@ statuses after a restart, as `escapementd` does. Use `Auth::HostManaged` only wh
 host protects the mounted API itself; `Auth::Bearer` leaves only health public within
 the mount.
 
+## Opt-in completed-item journal
+
+Set `format_version: 2` when creating an agent to persist completed assistant items instead
+of every streamed text/thinking chunk. The durable `/events` and `/stream` still share the
+same sequence. `GET /sessions/{id}/live` sends temporary frames without SSE IDs; after a
+`gap` or a reconnect, reconcile with durable events. A crash before settlement may lose
+partial text, not the recorded start of the attempt. Format 1 is still the default.
+Format 2 does not permit in-place rewind; compaction is not enabled for format 2 at this stage.
+
 ## TypeScript client
 
 `packages/sdk-ts` is a dependency-free client: agents, delivery, journal reads, and an SSE

@@ -88,8 +88,14 @@ export type McpServer = {
 
 export type McpServers = Record<string, McpServer>;
 
+export type LiveFrame =
+  | { type: "assistant_delta" | "thinking_delta"; assistant: number; text: string }
+  | { type: "gap" };
+
 export type CreateAgent = {
   name: string;
+  /** Opt in to completed-item history and the separate live stream. Defaults to 1. */
+  format_version?: 1 | 2;
   instructions: string;
   provider_model: number;
   reasoning?: string;
@@ -322,16 +328,24 @@ export class Escapement {
    * Yields journal entries in seq order. The stream is a convenience: a caller that needs to
    * be certain it saw everything should poll `entries()` and treat the stream as an accelerator.
    */
-  async *stream(
+  stream(
     sessionId: string,
     options: { fromSeq?: number; signal?: AbortSignal } = {},
   ): AsyncGenerator<Entry, void, void> {
     const query = new URLSearchParams();
     if (options.fromSeq !== undefined) query.set("from_seq", String(options.fromSeq));
-    const url = `${this.baseUrl}/sessions/${sessionId}/stream?${query}`;
-    const response = await fetch(url, {
+    return this.sse<Entry>(`/sessions/${sessionId}/stream?${query}`, options.signal);
+  }
+
+  /** Best-effort frames for format 2. Read the journal after a gap or reconnect. */
+  live(sessionId: string, options: { signal?: AbortSignal } = {}): AsyncGenerator<LiveFrame, void, void> {
+    return this.sse<LiveFrame>(`/sessions/${sessionId}/live`, options.signal);
+  }
+
+  private async *sse<T>(path: string, signal?: AbortSignal): AsyncGenerator<T, void, void> {
+    const response = await fetch(this.baseUrl + path, {
       headers: this.headers(true),
-      signal: options.signal,
+      signal,
     });
     if (!response.ok || !response.body) {
       throw await toError(response);
@@ -348,7 +362,7 @@ export class Escapement {
         buffer = buffer.slice(index + 1);
         if (line === "") {
           if (data) {
-            const entry = JSON.parse(data) as Entry;
+            const entry = JSON.parse(data) as T;
             data = "";
             yield entry;
           }

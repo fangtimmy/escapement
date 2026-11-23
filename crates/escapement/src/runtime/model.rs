@@ -1,5 +1,6 @@
 //! Model request setup, streaming and settlement. No tool execution happens here.
 
+use super::live::LiveFrame;
 use super::{BackendFactory, Engine, control::Operation, persist_transition, turn_end_events};
 use serde_json::Value;
 
@@ -46,29 +47,49 @@ impl<F: BackendFactory> Engine<F> {
                 request: snapshot,
             },
         )?;
-        let result = self
-            .stream_turn(
-                journal,
-                agent_id,
+        let completed_items = journal.state().format_version() == session::COMPLETED_FORMAT_VERSION;
+        let (result, text, reasoning) = if completed_items {
+            self.capture_turn(
+                journal.id(),
                 assistant,
                 &backend,
                 compiled,
                 operation.cancel.clone(),
             )
-            .await;
+            .await
+        } else {
+            let result = self
+                .stream_turn(
+                    journal,
+                    agent_id,
+                    assistant,
+                    &backend,
+                    compiled,
+                    operation.cancel.clone(),
+                )
+                .await;
+            (result, String::new(), String::new())
+        };
         let preempted = operation.finish();
         let completion = match result {
             Ok(completion) => completion,
             Err(error) => {
                 let interrupted = matches!(error, Error::Cancelled);
-                let events = turn_end_events(
-                    journal.state(),
-                    if interrupted {
-                        Outcome::Interrupted
-                    } else {
-                        Outcome::Failed
-                    },
-                );
+                let status = if interrupted {
+                    Outcome::Interrupted
+                } else {
+                    Outcome::Failed
+                };
+                let events = if completed_items {
+                    vec![interrupted_assistant(
+                        journal.state().format_version(),
+                        assistant,
+                        status,
+                        text,
+                    )]
+                } else {
+                    turn_end_events(journal.state(), status)
+                };
                 self.commit_batch(journal, agent_id, events, &[])?;
                 return if interrupted && preempted {
                     Ok(Step::Steered)
@@ -90,14 +111,30 @@ impl<F: BackendFactory> Engine<F> {
             Vec::new()
         };
         let end = journal.last_seq() + 1;
-        let events = [Event::AssistantEnd {
-            assistant,
-            status,
-            finish: completion.finish,
-            calls: calls.clone(),
-            response: completion.response,
-            elapsed_ms: None,
-        }];
+        let event = if completed_items {
+            Event::AssistantFinished {
+                assistant,
+                status,
+                finish: completion.finish,
+                text,
+                reasoning: if validation.is_ok() {
+                    reasoning
+                } else {
+                    String::new()
+                },
+                calls: calls.clone(),
+                response: completion.response,
+            }
+        } else {
+            Event::AssistantEnd {
+                assistant,
+                status,
+                finish: completion.finish,
+                calls: calls.clone(),
+                response: completion.response,
+                elapsed_ms: None,
+            }
+        };
         let (usage, cost) = completion
             .usage
             .map(|report| usage_event(assistant, report, &info))
@@ -105,7 +142,7 @@ impl<F: BackendFactory> Engine<F> {
         self.persist(
             journal,
             agent_id,
-            events.into_iter().chain(usage),
+            std::iter::once(event).chain(usage),
             &[],
             cost,
         )?;
@@ -121,6 +158,80 @@ impl<F: BackendFactory> Engine<F> {
             preempted,
             images: info.capabilities.images,
         })
+    }
+
+    /// Keep the bounded aggregate for settlement and publish deltas only to live readers.
+    pub(super) async fn capture_turn<B: ChatBackend>(
+        &self,
+        session_id: &str,
+        assistant: Seq,
+        backend: &B,
+        compiled: session::CompiledRequest,
+        cancel: Cancel,
+    ) -> (Result<Completion>, String, String) {
+        let mut text = String::new();
+        let mut reasoning = String::new();
+        let mut over_limit = false;
+        let sink = StreamSink::new(|delta| {
+            if over_limit {
+                return;
+            }
+            let (is_reasoning, chunk) = match delta {
+                Delta::Text(chunk) => (false, chunk),
+                Delta::Reasoning(chunk) => (true, chunk),
+            };
+            if text
+                .len()
+                .saturating_add(reasoning.len())
+                .saturating_add(chunk.len())
+                > self.limits.max_assistant_bytes
+            {
+                over_limit = true;
+                cancel.cancel();
+                return;
+            }
+            if is_reasoning {
+                reasoning.push_str(&chunk);
+            } else {
+                text.push_str(&chunk);
+            }
+            // Bound bytes as well as the number of pending live frames.
+            let mut rest = chunk.as_str();
+            while !rest.is_empty() {
+                let mut len = rest.len().min(4096);
+                while !rest.is_char_boundary(len) {
+                    len -= 1;
+                }
+                let chunk = rest[..len].to_owned();
+                self.live.send(
+                    session_id,
+                    if is_reasoning {
+                        LiveFrame::ThinkingDelta {
+                            assistant,
+                            text: chunk,
+                        }
+                    } else {
+                        LiveFrame::AssistantDelta {
+                            assistant,
+                            text: chunk,
+                        }
+                    },
+                );
+                rest = &rest[len..];
+            }
+        });
+        let mut result = backend.stream(compiled, sink, cancel.clone()).await;
+        if over_limit {
+            result = Err(Error::Limit {
+                seq: assistant,
+                which: "assistant bytes",
+            });
+        } else if let Ok(completion) = &mut result {
+            // A custom backend must not turn unobserved output into durable context.
+            completion.text.clone_from(&text);
+            completion.reasoning.clone_from(&reasoning);
+        }
+        (result, text, reasoning)
     }
 
     /// Stream one assistant turn, journalling deltas as they arrive.
@@ -316,6 +427,27 @@ pub(super) fn usage_event(
         },
         cost,
     )
+}
+
+pub(super) fn interrupted_assistant(
+    format: u32,
+    assistant: Seq,
+    status: Outcome,
+    text: String,
+) -> Event {
+    if format == session::COMPLETED_FORMAT_VERSION {
+        Event::AssistantFinished {
+            assistant,
+            status,
+            finish: None,
+            text,
+            reasoning: String::new(),
+            calls: Vec::new(),
+            response: Default::default(),
+        }
+    } else {
+        assistant_end(assistant, status, None)
+    }
 }
 
 pub(super) fn assistant_end(assistant: Seq, status: Outcome, result: Option<&Completion>) -> Event {

@@ -212,6 +212,12 @@ pub(super) fn project_messages(
                 status,
                 calls,
                 ..
+            }
+            | Event::AssistantFinished {
+                assistant,
+                status,
+                calls,
+                ..
             } => {
                 if open != Some(*assistant) {
                     continue;
@@ -228,6 +234,12 @@ pub(super) fn project_messages(
                         batch = Some((messages.len(), wire_calls.len()));
                     }
                 }
+                let (text, reasoning) = match &entry.event {
+                    Event::AssistantFinished {
+                        text, reasoning, ..
+                    } => (text, reasoning),
+                    _ => (&text, &reasoning),
+                };
                 let content = if text.is_empty() {
                     Value::Null
                 } else {

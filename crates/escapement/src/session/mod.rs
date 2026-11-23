@@ -35,6 +35,12 @@ pub type Seq = u64;
 
 /// Journal format version. Bump when an event shape changes incompatibly.
 pub const FORMAT_VERSION: u32 = 1;
+/// The opt-in format for completed assistant messages and non-durable live frames.
+pub const COMPLETED_FORMAT_VERSION: u32 = 2;
+
+pub(crate) fn supports_format(version: u32) -> bool {
+    matches!(version, FORMAT_VERSION | COMPLETED_FORMAT_VERSION)
+}
 
 /// Projection rules version. Bump when `compile` output for the same journal changes.
 pub const COMPILE_VERSION: u32 = 2;
@@ -344,6 +350,20 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         elapsed_ms: Option<u64>,
     },
+    /// Format 2 commits the full assistant output once, not individual chunks.
+    AssistantFinished {
+        assistant: Seq,
+        status: Outcome,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        finish: Option<Finish>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        text: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        reasoning: String,
+        calls: Vec<Call>,
+        #[serde(default)]
+        response: ResponseMeta,
+    },
     ThinkingStart {
         assistant: Seq,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -419,7 +439,7 @@ impl Event {
             Event::RunEnd { .. } => "run.end",
             Event::AssistantStart { .. } => "assistant.start",
             Event::AssistantDelta { .. } => "assistant.delta",
-            Event::AssistantEnd { .. } => "assistant.end",
+            Event::AssistantEnd { .. } | Event::AssistantFinished { .. } => "assistant.end",
             Event::ThinkingStart { .. } => "thinking.start",
             Event::ThinkingDelta { .. } => "thinking.delta",
             Event::ThinkingEnd { .. } => "thinking.end",
@@ -489,6 +509,22 @@ impl std::fmt::Debug for Session {
 impl Session {
     /// Create a brand-new session journal: `session.created` followed by nothing else.
     pub fn create(id: &str, cwd: &str, at: &str, limits: Limits) -> Result<Self> {
+        Self::create_with_format(id, cwd, at, limits, FORMAT_VERSION)
+    }
+
+    pub fn create_with_format(
+        id: &str,
+        cwd: &str,
+        at: &str,
+        limits: Limits,
+        format_version: u32,
+    ) -> Result<Self> {
+        if !supports_format(format_version) {
+            return Err(Error::FormatVersion {
+                found: format_version,
+                expected: COMPLETED_FORMAT_VERSION,
+            });
+        }
         let entries = Vec::new();
         let mut session = Session {
             id: id.to_string(),
@@ -499,7 +535,7 @@ impl Session {
         };
         session.append(
             Event::SessionCreated {
-                format_version: FORMAT_VERSION,
+                format_version,
                 id: id.to_string(),
                 cwd: cwd.to_string(),
             },
@@ -524,10 +560,10 @@ impl Session {
                 reason: "first event must create session",
             });
         };
-        if *format_version != FORMAT_VERSION {
+        if !supports_format(*format_version) {
             return Err(Error::FormatVersion {
                 found: *format_version,
-                expected: FORMAT_VERSION,
+                expected: COMPLETED_FORMAT_VERSION,
             });
         }
         let cwd = cwd.clone();

@@ -7,10 +7,12 @@
 
 mod control;
 mod dispatch;
+mod live;
 mod model;
 mod runner;
 mod tool_batch;
 
+pub use live::{LiveFrame, LiveSubscription};
 use model::{assistant_end, usage_event};
 
 use control::{RunControl, RunnerLease};
@@ -156,6 +158,7 @@ pub struct Engine<F: BackendFactory> {
     data_dir: PathBuf,
     runners: Mutex<HashMap<String, Arc<RunControl>>>,
     counter: AtomicU64,
+    live: live::Live,
 }
 
 impl<F: BackendFactory> Engine<F> {
@@ -176,6 +179,7 @@ impl<F: BackendFactory> Engine<F> {
             data_dir: data_dir.into(),
             runners: Mutex::new(HashMap::new()),
             counter: AtomicU64::new(0),
+            live: live::Live::default(),
         }
     }
 
@@ -207,6 +211,20 @@ impl<F: BackendFactory> Engine<F> {
     // ------------------------------------------------------------- lifecycle
 
     pub async fn create_agent(&self, input: CreateAgent) -> Result<AgentRow> {
+        self.create_agent_with_format(input, FORMAT_VERSION).await
+    }
+
+    pub async fn create_agent_with_format(
+        &self,
+        input: CreateAgent,
+        format_version: u32,
+    ) -> Result<AgentRow> {
+        if !session::supports_format(format_version) {
+            return Err(Error::FormatVersion {
+                found: format_version,
+                expected: session::COMPLETED_FORMAT_VERSION,
+            });
+        }
         self.store
             .get_provider_model(input.provider_model)?
             .ok_or(Error::NotFound)?;
@@ -234,7 +252,13 @@ impl<F: BackendFactory> Engine<F> {
         // Reject an unusable environment at creation, not on the first tool call.
         env_spec(&cwd, &env)?;
 
-        let mut journal = Session::create(&session_id, &cwd, &now, self.limits.clone())?;
+        let mut journal = Session::create_with_format(
+            &session_id,
+            &cwd,
+            &now,
+            self.limits.clone(),
+            format_version,
+        )?;
         journal.append(
             Event::ProviderModelChanged {
                 provider_model: input.provider_model,
@@ -281,7 +305,7 @@ impl<F: BackendFactory> Engine<F> {
             usage: UsageTotals::default(),
         };
         self.store
-            .create_agent_session(&agent, FORMAT_VERSION, journal.entries())?;
+            .create_agent_session(&agent, format_version, journal.entries())?;
         Ok(agent)
     }
 
@@ -488,6 +512,14 @@ impl<F: BackendFactory> Engine<F> {
                 "a compaction delivery carries no content".into(),
             ));
         }
+        if delivery.inject == Inject::Compact {
+            let agent = self.agent(agent_id)?;
+            if self.store.session_format(&agent.session_id)? == session::COMPLETED_FORMAT_VERSION {
+                return Err(Error::InvalidArgument(
+                    "compaction is not available in format 2 yet".into(),
+                ));
+            }
+        }
         let id = delivery.id.unwrap_or_else(|| self.next_id("dl"));
         if id.trim().is_empty() {
             return Err(Error::InvalidArgument("empty delivery id".into()));
@@ -565,6 +597,11 @@ impl<F: BackendFactory> Engine<F> {
         let agent_id = self.session_of(session_id)?.ok_or(Error::NotFound)?;
         let _gate = self.lock_idle(&agent_id)?;
         self.agent(&agent_id)?;
+        if self.store.session_format(session_id)? == session::COMPLETED_FORMAT_VERSION {
+            return Err(Error::Conflict(
+                "completed-item sessions cannot be rewound in place".into(),
+            ));
+        }
         let journal = self.session(session_id)?;
         if to_seq >= journal.last_seq() {
             return Err(Error::InvalidArgument(
@@ -593,7 +630,8 @@ impl<F: BackendFactory> Engine<F> {
         let mut text = String::new();
         for entry in journal.entries().iter().rev() {
             match &entry.event {
-                Event::AssistantDelta { text: delta, .. } => text.insert_str(0, delta),
+                Event::AssistantDelta { text: delta, .. }
+                | Event::AssistantFinished { text: delta, .. } => text.insert_str(0, delta),
                 Event::AssistantStart { .. } => break,
                 _ => {}
             }
@@ -951,7 +989,12 @@ fn turn_end_events(state: &session::State, status: Outcome) -> Vec<Event> {
         });
     }
     if let Some(assistant) = state.active_assistant() {
-        events.push(assistant_end(assistant, status, None));
+        events.push(model::interrupted_assistant(
+            state.format_version(),
+            assistant,
+            status,
+            String::new(),
+        ));
     }
     events
 }

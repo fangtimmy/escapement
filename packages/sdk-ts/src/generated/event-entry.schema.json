@@ -564,6 +564,61 @@
           ]
         },
         {
+          "description": "Format 2 commits the full assistant output once, not individual chunks.",
+          "type": "object",
+          "properties": {
+            "assistant": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "calls": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/Call"
+              }
+            },
+            "finish": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/Finish"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "reasoning": {
+              "type": "string"
+            },
+            "response": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/ResponseMeta"
+                }
+              ]
+            },
+            "status": {
+              "$ref": "#/definitions/Outcome"
+            },
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "assistant_finished"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "assistant",
+            "status",
+            "calls",
+            "response"
+          ]
+        },
+        {
           "type": "object",
           "properties": {
             "assistant": {

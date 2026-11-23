@@ -718,6 +718,7 @@ relay：    POST /agents/{id}/deliver（带同一个 delivery_id）
 | schema 版本 | 数据库 | 表结构 |
 
 - 未知 `format_version` ⇒ **拒绝打开**该 session（不猜、不降级）。
+- 新建默认格式 1；HTTP 创建时可选 `format_version: 2`。格式 2 将文本和 reasoning 一次写入 `assistant_finished`（kind 仍为 `assistant.end`），不写入 assistant/thinking delta。`/events` 与 `/stream` 仍只读持久 journal；`/live` 是无 SSE ID 的临时输出，发生 `gap`、断流或重启时读持久事件校正。崩溃时未提交的文本可丢，已写入的开始事件仍会按中断结算。格式 2 不支持原地 rewind。
 - 旧 session 永远可读：`provider_models` 只增不删、`format_version` 记录在 seq 0。
 - 事件枚举的扩展是加性的（新事件类型 = bump `format_version`）；不保留"忽略未知事件"的兼容模式。
 - 迁移策略：单机、测试数据为主，允许**基线重写**（cinnamon 的做法：只保留一份从当前 schema 生成的全量 DDL，旧库不做升级）。写清楚"不做在线迁移"比写一套迁移框架便宜。

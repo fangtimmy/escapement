@@ -213,6 +213,9 @@ fn file_appendix(entries: &[Entry]) -> String {
 pub fn estimate_tokens(event: &Event) -> u32 {
     let bytes = match event {
         Event::UserMessage { content, .. } => content_text_len(content),
+        Event::AssistantFinished {
+            text, reasoning, ..
+        } => text.len().saturating_add(reasoning.len()),
         Event::AssistantDelta { text, .. }
         | Event::ThinkingDelta { text, .. }
         | Event::InstructionsChanged { text } => text.len(),
@@ -305,7 +308,10 @@ pub fn keep_from(entries: &[Entry], floor: Seq, keep_recent: u32) -> Option<Seq>
             && entry.seq < chosen
             && matches!(
                 entry.event,
-                Event::UserMessage { .. } | Event::AssistantDelta { .. } | Event::ToolEnd { .. }
+                Event::UserMessage { .. }
+                    | Event::AssistantDelta { .. }
+                    | Event::AssistantFinished { .. }
+                    | Event::ToolEnd { .. }
             )
     });
     droppable.then_some(chosen)

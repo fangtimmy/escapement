@@ -66,6 +66,7 @@ where
         .route("/sessions/{id}/rewind", post(rewind_session))
         .route("/sessions/{id}/usage", get(get_usage))
         .route("/sessions/{id}/stream", get(stream))
+        .route("/sessions/{id}/live", get(live_stream))
         // axum's default body limit is 2 MB, which would reject the images the spec allows
         // (4 MiB each) before the core ever sees them. The core still enforces its own
         // limits; this one only has to be at least as large as `Limits::max_request_bytes`.
@@ -174,6 +175,7 @@ async fn health() -> Json<Value> {
         "api_version": API_VERSION,
         "format_version": crate::session::FORMAT_VERSION,
         "compile_version": crate::session::COMPILE_VERSION,
+        "supported_format_versions": [crate::session::FORMAT_VERSION, crate::session::COMPLETED_FORMAT_VERSION],
         "time": now(),
     }))
 }
@@ -240,11 +242,24 @@ async fn get_provider_model(State(ctx): State<Ctx>, Path(id): Path<i64>) -> ApiR
 
 // ------------------------------------------------------------------- agents
 
+#[derive(Deserialize)]
+struct NewAgent {
+    #[serde(flatten)]
+    agent: CreateAgent,
+    format_version: Option<u32>,
+}
+
 async fn create_agent(
     State(ctx): State<Ctx>,
-    Json(body): Json<CreateAgent>,
+    Json(body): Json<NewAgent>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    let agent = ctx.create_agent(body).await?;
+    let agent = ctx
+        .create_agent_with_format(
+            body.agent,
+            body.format_version
+                .unwrap_or(crate::session::FORMAT_VERSION),
+        )
+        .await?;
     let view = agent_json(&ctx, &agent, true)?;
     Ok((StatusCode::CREATED, Json(view)))
 }
@@ -401,7 +416,7 @@ async fn get_session(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResul
         "status": status,
         "first_seq": 0,
         "last_seq": head,
-        "format_version": crate::session::FORMAT_VERSION,
+        "format_version": ctx.store().session_format(&id)?,
     })))
 }
 
@@ -553,6 +568,20 @@ async fn stream(
         }
     });
 
+    Ok(SseResponse::new(frames).keep_alive(KeepAlive::default()))
+}
+
+/// Live frames are lossy and carry no persistent cursor. Durable reads stay on /stream.
+async fn live_stream(
+    State(ctx): State<Ctx>,
+    Path(id): Path<String>,
+) -> ApiResult<SseResponse<impl Stream<Item = std::result::Result<Sse, Infallible>>>> {
+    let subscription = ctx.subscribe_live(&id)?;
+    let frames = stream::unfold(subscription, |mut subscription| async move {
+        let frame = subscription.recv().await?;
+        let event = Sse::default().event("live").json_data(frame).ok()?;
+        Some((Ok(event), subscription))
+    });
     Ok(SseResponse::new(frames).keep_alive(KeepAlive::default()))
 }
 

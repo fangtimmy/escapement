@@ -614,6 +614,17 @@ impl Store {
         )?)
     }
 
+    pub(crate) fn session_format(&self, session_id: &str) -> Result<u32> {
+        self.lock()
+            .query_row(
+                "SELECT format_version FROM sessions WHERE id = ?1",
+                [session_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(Error::NotFound)
+    }
+
     pub fn agent_of_session(&self, session_id: &str) -> Result<Option<String>> {
         let conn = self.lock();
         Ok(conn

@@ -235,7 +235,7 @@ impl State {
                 });
             };
             require(
-                *format_version == super::FORMAT_VERSION,
+                super::supports_format(*format_version),
                 seq,
                 "unsupported session format version",
             )?;
@@ -254,6 +254,19 @@ impl State {
             });
         }
 
+        if self.format_version == super::COMPLETED_FORMAT_VERSION {
+            require(
+                !matches!(
+                    entry.event,
+                    Event::AssistantDelta { .. }
+                        | Event::ThinkingStart { .. }
+                        | Event::ThinkingDelta { .. }
+                        | Event::ThinkingEnd { .. }
+                ),
+                seq,
+                "deltas are not durable in this format",
+            )?;
+        }
         match &entry.event {
             Event::SessionCreated { .. } => {
                 return Err(Error::Invalid {
@@ -479,76 +492,49 @@ impl State {
                 status,
                 finish,
                 calls,
-                response: _,
-                elapsed_ms: _,
+                ..
             } => {
                 require(
-                    self.assistant == Some(*assistant),
+                    self.format_version == super::FORMAT_VERSION,
                     seq,
-                    "wrong active assistant",
+                    "legacy assistant result in completed-item format",
                 )?;
-                require(self.thinking.is_none(), seq, "thinking must end first")?;
-                let incomplete = self
-                    .assistants
-                    .get(assistant)
-                    .map(|turn| turn.incomplete_thinking)
-                    .unwrap_or(false);
-                let mut wire_ids = Vec::with_capacity(calls.len());
-                for call in calls {
-                    require(!call.name.trim().is_empty(), seq, "empty tool name in call")?;
-                    require(
-                        call.arguments.is_object(),
-                        seq,
-                        "tool arguments must be an object",
-                    )?;
-                    require(!call.wire_id.trim().is_empty(), seq, "empty wire id")?;
-                    require(
-                        !self.wire_ids_contains(&call.wire_id),
-                        seq,
-                        "duplicate wire id",
-                    )?;
-                    require(
-                        !wire_ids.contains(&call.wire_id),
-                        seq,
-                        "duplicate wire id in one turn",
-                    )?;
-                    validate_arguments_size(&call.arguments, seq, limits)?;
-                    wire_ids.push(call.wire_id.clone());
-                }
-                if *status == Outcome::Completed {
-                    require(
-                        !incomplete,
-                        seq,
-                        "completed assistant has interrupted thinking",
-                    )?;
-                    let expected = if calls.is_empty() {
-                        super::Finish::Stop
-                    } else {
-                        super::Finish::ToolCalls
-                    };
-                    require(*finish == Some(expected), seq, "inconsistent finish")?;
-                    require(
-                        self.assistants
-                            .get(assistant)
-                            .is_some_and(|turn| turn.generated > 0 || !calls.is_empty()),
-                        seq,
-                        "completed assistant has no content",
-                    )?;
-                }
-                if let Some(turn) = self.assistants.get_mut(assistant) {
-                    turn.status = Some(*status);
-                    turn.calls = calls.clone();
-                }
-                self.assistant = None;
-                if *status == Outcome::Completed {
-                    self.run_progress = true;
-                    self.batch = Some(ToolBatch {
-                        assistant: *assistant,
-                        calls: calls.clone(),
-                        settled: vec![false; calls.len()],
-                        active: None,
-                    });
-                }
+                self.finish_assistant(seq, *assistant, *status, *finish, calls, None, limits)?;
+            }
+            Event::AssistantFinished {
+                assistant,
+                status,
+                finish,
+                text,
+                reasoning,
+                calls,
+                ..
+            } => {
+                require(
+                    self.format_version == super::COMPLETED_FORMAT_VERSION,
+                    seq,
+                    "completed-item result in legacy format",
+                )?;
+                let generated = text.len().saturating_add(reasoning.len());
+                require_limit(
+                    generated <= limits.max_assistant_bytes,
+                    seq,
+                    "assistant bytes",
+                )?;
+                require(
+                    *status == Outcome::Completed || (reasoning.is_empty() && calls.is_empty()),
+                    seq,
+                    "incomplete assistant contains reasoning or calls",
+                )?;
+                self.finish_assistant(
+                    seq,
+                    *assistant,
+                    *status,
+                    *finish,
+                    calls,
+                    Some(generated),
+                    limits,
+                )?;
             }
             Event::ThinkingStart {
                 assistant,
@@ -788,6 +774,87 @@ impl State {
             }
         }
 
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_assistant(
+        &mut self,
+        seq: Seq,
+        assistant: Seq,
+        status: Outcome,
+        finish: Option<super::Finish>,
+        calls: &[Call],
+        generated: Option<usize>,
+        limits: &Limits,
+    ) -> Result<()> {
+        require(
+            self.assistant == Some(assistant),
+            seq,
+            "wrong active assistant",
+        )?;
+        require(self.thinking.is_none(), seq, "thinking must end first")?;
+        let incomplete = self
+            .assistants
+            .get(&assistant)
+            .map(|turn| turn.incomplete_thinking)
+            .unwrap_or(false);
+        let mut wire_ids = Vec::with_capacity(calls.len());
+        for call in calls {
+            require(!call.name.trim().is_empty(), seq, "empty tool name in call")?;
+            require(
+                call.arguments.is_object(),
+                seq,
+                "tool arguments must be an object",
+            )?;
+            require(!call.wire_id.trim().is_empty(), seq, "empty wire id")?;
+            require(
+                !self.wire_ids_contains(&call.wire_id),
+                seq,
+                "duplicate wire id",
+            )?;
+            require(
+                !wire_ids.contains(&call.wire_id),
+                seq,
+                "duplicate wire id in one turn",
+            )?;
+            validate_arguments_size(&call.arguments, seq, limits)?;
+            wire_ids.push(call.wire_id.clone());
+        }
+        if status == Outcome::Completed {
+            require(
+                !incomplete,
+                seq,
+                "completed assistant has interrupted thinking",
+            )?;
+            let expected = if calls.is_empty() {
+                super::Finish::Stop
+            } else {
+                super::Finish::ToolCalls
+            };
+            require(finish == Some(expected), seq, "inconsistent finish")?;
+            require(
+                self.assistants.get(&assistant).is_some_and(|turn| {
+                    generated.unwrap_or(turn.generated) > 0 || !calls.is_empty()
+                }),
+                seq,
+                "completed assistant has no content",
+            )?;
+        }
+        if let Some(turn) = self.assistants.get_mut(&assistant) {
+            turn.status = Some(status);
+            turn.calls = calls.to_vec();
+        }
+        self.assistant = None;
+        if status == Outcome::Completed {
+            self.run_progress = true;
+            self.batch = Some(ToolBatch {
+                assistant,
+                calls: calls.to_vec(),
+                settled: vec![false; calls.len()],
+                active: None,
+            });
+        }
         Ok(())
     }
 

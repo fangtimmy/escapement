@@ -85,6 +85,16 @@ export type Event =
     }
   | {
       assistant: number;
+      calls: Call[];
+      finish?: Finish | null;
+      reasoning?: string;
+      response: ResponseMeta;
+      status: Outcome;
+      text?: string;
+      type: "assistant_finished";
+    }
+  | {
+      assistant: number;
       source?: string | null;
       type: "thinking_start";
     }
