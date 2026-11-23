@@ -45,6 +45,13 @@ External tool side effects run in business-owned MCP servers. The core journals 
 idempotency key before the call and never automatically re-sends it. Journal replay
 and rewind do not undo business side effects.
 
+The default tool surface is a single `codemode` tool: the model writes a short
+JavaScript program and calls the built-ins and MCP tools from it as `await tools.*`.
+Only what the script emits (`text()`, `image()`, `console.log()`, `return`) goes back
+to the model, and MCP tools are never projected directly. Scripts run in an embedded
+QuickJS sandbox; nested calls execute in parallel. Set `code_mode: false` to restore
+direct tool calls. See spec §7.1.
+
 ## Run it
 
 ```sh

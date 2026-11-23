@@ -125,6 +125,13 @@ export type Event =
       effect: Effect;
       elapsed_ms?: number | null;
       status: ToolOutcome;
+      /**
+       * `codemode` store writes: `Some` sets a key, `None` deletes it. Empty for every
+       * other tool. Replay applies these in order, so a rewind also rewinds the store.
+       */
+      store?: {
+        [k: string]: unknown;
+      };
       type: "tool_end";
     }
   | {

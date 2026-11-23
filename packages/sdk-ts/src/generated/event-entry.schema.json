@@ -742,6 +742,11 @@
             "status": {
               "$ref": "#/definitions/ToolOutcome"
             },
+            "store": {
+              "description": "`codemode` store writes: `Some` sets a key, `None` deletes it. Empty for every\nother tool. Replay applies these in order, so a rewind also rewinds the store.",
+              "type": "object",
+              "additionalProperties": true
+            },
             "type": {
               "type": "string",
               "const": "tool_end"

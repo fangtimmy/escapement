@@ -5,6 +5,8 @@
 
 use std::collections::{BTreeMap, HashSet};
 
+use serde_json::Value;
+
 use crate::{Error, Limits, Result};
 
 use super::{
@@ -32,6 +34,11 @@ fn require_limit(condition: bool, seq: Seq, which: &'static str) -> Result<()> {
         Err(Error::Limit { seq, which })
     }
 }
+
+/// One `store()` value, and the sum of all values, stay small enough that replay and a
+/// single journal entry remain cheap. The numbers follow pi's codemode limits.
+const MAX_STORE_VALUE_BYTES: usize = 256 * 1024;
+const MAX_STORE_TOTAL_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Debug)]
 struct AssistantTurn {
@@ -92,6 +99,9 @@ pub struct State {
     deliveries: HashSet<String>,
     usage_entries: HashSet<Seq>,
     usage: UsageReport,
+    /// Values kept by `store()` in codemode scripts. Journal facts, not runner memory:
+    /// every `toolcall.end` may carry the writes that produced the current state.
+    codemode_store: BTreeMap<String, Value>,
 }
 
 impl State {
@@ -115,6 +125,12 @@ impl State {
             tools: self.tools?,
             compaction_prompt: self.compaction_prompt,
         })
+    }
+
+    /// Values kept across codemode calls by `store()`. Read-only; writes arrive through
+    /// `toolcall.end`.
+    pub fn codemode_store(&self) -> &BTreeMap<String, Value> {
+        &self.codemode_store
     }
 
     pub fn run(&self) -> Option<Seq> {
@@ -640,6 +656,7 @@ impl State {
                 status,
                 effect,
                 content,
+                store,
                 elapsed_ms: _,
             } => {
                 require(self.assistant.is_none(), seq, "tool ends inside a turn")?;
@@ -657,6 +674,35 @@ impl State {
                     )?;
                 }
                 validate_content(content, seq, limits)?;
+                if !store.is_empty() {
+                    let mut codemode_store = self.codemode_store.clone();
+                    for (key, value) in store {
+                        require(!key.is_empty(), seq, "codemode store key is empty")?;
+                        require(key.len() <= 256, seq, "codemode store key is too long")?;
+                        match value {
+                            Some(value) => {
+                                let bytes = serde_json::to_vec(value)?.len();
+                                require_limit(
+                                    bytes <= MAX_STORE_VALUE_BYTES,
+                                    seq,
+                                    "codemode store value bytes",
+                                )?;
+                                codemode_store.insert(key.clone(), value.clone());
+                            }
+                            None => {
+                                codemode_store.remove(key);
+                            }
+                        }
+                    }
+                    let total: usize = codemode_store
+                        .iter()
+                        .map(|(key, value)| {
+                            key.len() + serde_json::to_vec(value).map(|v| v.len()).unwrap_or(0)
+                        })
+                        .sum();
+                    require_limit(total <= MAX_STORE_TOTAL_BYTES, seq, "codemode store bytes")?;
+                    self.codemode_store = codemode_store;
+                }
                 let batch = self.batch.as_mut().expect("checked above");
                 batch.settled[call.index] = true;
                 if batch.active == Some(call.index) {

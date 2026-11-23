@@ -95,6 +95,11 @@ export type CreateAgent = {
   reasoning?: string;
   /** Replace the default built-ins; [] disables them. Does not include MCP tools. */
   tools?: ToolDeclaration[];
+  /**
+   * Expose one `codemode` tool instead of the tools above; scripts call them directly.
+   * Defaults to true. `false` restores direct calls.
+   */
+  code_mode?: boolean;
   /** Servers and tools visible only to this session. */
   mcp_servers?: McpServers;
   /** Replaces the default summarizer prompt for both manual and automatic compaction. */
@@ -109,6 +114,8 @@ export type PatchAgent = {
   provider_model?: number;
   reasoning?: string;
   tools?: ToolDeclaration[];
+  /** Omitted = keep the current mode; true adds `codemode`, false removes it. */
+  code_mode?: boolean;
   /** Replace the session's MCP configuration. {} removes every MCP server. */
   mcp_servers?: McpServers;
   /** Replace the summarizer prompt, or set null to restore the default. */

@@ -2,6 +2,7 @@
 //! a runner owns its own live MCP clients and opens them only when needed.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use rmcp::ServiceExt;
@@ -15,6 +16,7 @@ use rmcp::transport::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tokio::sync::OnceCell;
 use tokio::time::timeout;
 
 use crate::provider::Cancel;
@@ -242,8 +244,10 @@ async fn discover_server(
 }
 
 /// Dropping a client shuts down its transport, including best-effort HTTP session deletion.
+/// The map is behind a mutex only for lookup/insertion; calls run on cloned handles and
+/// therefore overlap, which is what makes parallel `codemode` tool calls real.
 #[derive(Default)]
-pub(crate) struct McpClients(BTreeMap<String, Client>);
+pub(crate) struct McpClients(tokio::sync::Mutex<BTreeMap<String, Arc<OnceCell<Arc<Client>>>>>);
 
 pub(crate) struct ToolContext<'a> {
     pub idempotency_key: &'a str,
@@ -254,7 +258,7 @@ pub(crate) struct ToolContext<'a> {
 
 impl McpClients {
     pub async fn call(
-        &mut self,
+        &self,
         binding: &McpBinding,
         server: &McpServer,
         arguments: &Value,
@@ -263,11 +267,20 @@ impl McpClients {
         let Some(arguments) = arguments.as_object() else {
             return ToolResult::failed("MCP tool arguments must be an object");
         };
-        let request = async {
-            if !self.0.contains_key(&binding.server) {
-                let client = connect(server).await?;
-                self.0.insert(binding.server.clone(), client);
+        let cell = {
+            let mut clients = self.0.lock().await;
+            clients.entry(binding.server.clone()).or_default().clone()
+        };
+        let client = match cell
+            .get_or_try_init(|| async { connect(server).await.map(Arc::new) })
+            .await
+        {
+            Ok(client) => client.clone(),
+            Err(reason) => {
+                return ToolResult::failed(format!("MCP {}: {reason}", binding.server));
             }
+        };
+        let request = async {
             let mut params =
                 CallToolRequestParams::new(binding.name.clone()).with_arguments(arguments.clone());
             params.meta = json!({
@@ -277,7 +290,7 @@ impl McpClients {
             .as_object()
             .cloned()
             .map(Into::into);
-            match self.0[&binding.server].call_tool_once(params).await {
+            match client.call_tool_once(params).await {
                 Ok(CallToolResponse::Complete(result)) => Ok(result),
                 Ok(_) => Err("interactive or asynchronous tool results are not supported"),
                 Err(_) => Err("tools/call failed; the tool may already have run"),
@@ -292,7 +305,7 @@ impl McpClients {
             return render_result(result, ctx.limits);
         }
         // A subsequent, distinct model call can reconnect. Never resend this call.
-        self.0.remove(&binding.server);
+        self.0.lock().await.remove(&binding.server);
         match outcome {
             None => ToolResult {
                 status: ToolOutcome::Interrupted,

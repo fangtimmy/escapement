@@ -60,14 +60,17 @@ pub fn compile(
     max_output_tokens: u32,
 ) -> Result<CompiledRequest> {
     let config = journal.request_config();
-    let request = CompiledRequest {
-        messages: project_messages(
-            journal.entries(),
-            journal.state(),
-            capabilities,
-            system_message(journal.cwd(), config.instructions),
-        ),
-        tools: config
+    // Code mode replaces the model-facing tool surface with one `codemode` declaration.
+    // Every other tool stays in the journal so scripts (and a later patch) can call it;
+    // only the model stops seeing it directly.
+    let tools = if config
+        .tools
+        .iter()
+        .any(|tool| tool.name == crate::codemode::TOOL_NAME)
+    {
+        vec![crate::codemode::declaration(config.tools, journal.limits())]
+    } else {
+        config
             .tools
             .iter()
             .cloned()
@@ -75,7 +78,16 @@ pub fn compile(
                 tool.mcp = None;
                 tool
             })
-            .collect(),
+            .collect()
+    };
+    let request = CompiledRequest {
+        messages: project_messages(
+            journal.entries(),
+            journal.state(),
+            capabilities,
+            system_message(journal.cwd(), config.instructions),
+        ),
+        tools,
         max_output_tokens,
         reasoning_effort: config.reasoning_effort.map(str::to_owned),
     };

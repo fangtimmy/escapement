@@ -113,16 +113,28 @@ impl LocalEnvironment {
         cancel: &Cancel,
     ) -> Result<ExecOutcome> {
         let started = Instant::now();
-        let mut child = tokio::process::Command::new(&self.spec.shell)
+        let mut shell = tokio::process::Command::new(&self.spec.shell);
+        shell
             .arg("-c")
             .arg(command)
             .current_dir(&self.spec.root)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
+            .kill_on_drop(true);
+        // A shell's children do not share its pid. Put the whole command in its own
+        // process group so cancellation and timeouts can kill `sleep`, pipelines and
+        // background jobs too, not just the shell that spawned them.
+        #[cfg(unix)]
+        shell.process_group(0);
+        let mut child = shell
             .spawn()
             .map_err(|error| Error::InvalidArgument(format!("spawn shell: {error}")))?;
+        // `kill_on_drop` only kills the shell. This guard kills the whole group even
+        // when the future is dropped by a caller that is unwinding (for example, a
+        // codemode script cancelled while a nested `bash` call is still running).
+        #[cfg(unix)]
+        let mut group = child.id().map(ProcessGroup::new);
 
         let mut stdout = child.stdout.take().expect("piped stdout");
         let mut stderr = child.stderr.take().expect("piped stderr");
@@ -142,8 +154,12 @@ impl LocalEnvironment {
             tokio::select! {
                 biased;
                 _ = cancel.wait() => {
-                    let _ = child.start_kill();
+                    kill_tree(&mut child);
                     let _ = child.wait().await;
+                    #[cfg(unix)]
+                    if let Some(group) = group.as_mut() {
+                        group.disarm();
+                    }
                     return Err(Error::Cancelled);
                 }
                 _ = async {
@@ -153,7 +169,7 @@ impl LocalEnvironment {
                     }
                 } => {
                     timed_out = true;
-                    let _ = child.start_kill();
+                    kill_tree(&mut child);
                     break;
                 }
                 result = stdout.read(&mut out_chunk), if !out_done => {
@@ -173,10 +189,13 @@ impl LocalEnvironment {
             }
         }
 
-        let status = child
-            .wait()
-            .await
-            .map_err(|error| Error::InvalidArgument(format!("wait shell: {error}")))?;
+        let waited = child.wait().await;
+        #[cfg(unix)]
+        if let Some(group) = group.as_mut() {
+            group.disarm();
+        }
+        let status =
+            waited.map_err(|error| Error::InvalidArgument(format!("wait shell: {error}")))?;
         let elapsed_ms = started.elapsed().as_millis() as u64;
         let exit_code = if timed_out {
             -1
@@ -205,5 +224,85 @@ impl LocalEnvironment {
             .join(format!("tool-output-{stamp}-{}.log", std::process::id()));
         std::fs::write(&path, text)?;
         Ok(path.display().to_string())
+    }
+}
+
+/// Kills the process group when dropped, unless the child was already reaped and the
+/// guard was disarmed. This is what makes `kill_on_drop` cover grandchildren too.
+#[cfg(unix)]
+struct ProcessGroup(Option<i32>);
+
+#[cfg(unix)]
+impl ProcessGroup {
+    fn new(pid: u32) -> Self {
+        ProcessGroup(Some(pid as i32))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0 {
+            // SAFETY: same as `kill_tree`; a negative pid targets the group.
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+/// Kill the command and everything in its process group. On non-Unix systems we can
+/// only kill the direct child; Docker cancels by killing the container instead.
+fn kill_tree(child: &mut tokio::process::Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        // SAFETY: `kill` is a plain syscall; a negative pid targets the process group
+        // created by `process_group(0)`. The pid is still ours at this point; if the
+        // shell already exited the call is a harmless ESRCH.
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+    }
+    let _ = child.start_kill();
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancellation_kills_background_children_too() {
+        let root = std::env::temp_dir().join(format!("escapement-kill-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let env = LocalEnvironment::new(EnvSpec::local(root.join("ws")), root.join("out")).unwrap();
+        let pid_path = root.join("child.pid");
+        let command = format!("sleep 30 & echo $! > {}; wait", pid_path.display());
+        let cancel = Cancel::default();
+        let worker_cancel = cancel.clone();
+        let handle = tokio::spawn(async move { env.exec(&command, None, &worker_cancel).await });
+
+        let mut child = None;
+        for _ in 0..100 {
+            if let Ok(text) = std::fs::read_to_string(&pid_path)
+                && let Ok(pid) = text.trim().parse::<i32>()
+            {
+                child = Some(pid);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let child = child.expect("background child wrote its pid");
+
+        cancel.cancel();
+        assert!(matches!(handle.await.unwrap(), Err(Error::Cancelled)));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // SIGKILL makes the child disappear; signal 0 only probes for existence.
+        let alive = unsafe { libc::kill(child, 0) } == 0;
+        assert!(!alive, "background child {child} survived cancellation");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

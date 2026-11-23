@@ -187,7 +187,7 @@ async fn mcp_catalog_is_frozen_in_one_tools_event_and_connections_are_session_sc
     attach(&h, &fixture).await;
     let b = h.engine.create_agent(serde_json::from_value(json!({
         "name":"another", "instructions":"another prompt", "provider_model":h.provider_model,
-        "tools":[], "mcp_servers":fixture.input(&["lookup"]), "compaction_prompt":"another summary"
+        "code_mode":false, "tools":[], "mcp_servers":fixture.input(&["lookup"]), "compaction_prompt":"another summary"
     })).unwrap()).await.unwrap();
     for agent in [a, &b.id] {
         h.engine
@@ -409,4 +409,61 @@ async fn a_busy_session_rejects_configuration_changes_and_can_cancel_mcp() {
             .instructions,
         Some("new")
     );
+}
+
+#[tokio::test]
+async fn code_mode_calls_mcp_only_from_scripts() {
+    let fixture = Fixture::start("ticket result", Behavior::Reply).await;
+    let h = Harness::new(vec![
+        Scripted {
+            calls: vec![Call {
+                name: "codemode".into(),
+                arguments: json!({
+                    "code": "const ticket = await tools.mcp__tickets__lookup({ id: \"T1\" }); return ticket;"
+                }),
+                wire_id: "w1".into(),
+            }],
+            ..Default::default()
+        },
+        done(),
+    ])
+    .await
+    .with_code_mode()
+    .await;
+    attach(&h, &fixture).await;
+    h.deliver(Inject::Turn, "Find the ticket");
+    h.run().await;
+
+    let journal = h.engine.load(&h.agent).unwrap();
+    assert_result(&journal, ToolOutcome::Completed, "ticket result");
+    let parent_key = journal
+        .entries()
+        .iter()
+        .find_map(|entry| match &entry.event {
+            Event::ToolStart {
+                idempotency_key, ..
+            } => idempotency_key.clone(),
+            _ => None,
+        })
+        .unwrap();
+    let calls = fixture.server.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].1["_meta"]["escapement/idempotencyKey"],
+        format!("{parent_key}/1")
+    );
+    let requests = h.requests.lock().unwrap();
+    let declared = requests[0]["tools"].as_array().unwrap();
+    assert_eq!(declared.len(), 1);
+    assert_eq!(declared[0]["function"]["name"], "codemode");
+    assert!(
+        declared[0]["function"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("mcp__tickets__lookup")
+    );
+    assert!(journal.entries().iter().any(|entry| matches!(
+        &entry.event,
+        Event::ToolOutput { text, .. } if text.contains("nested 1: mcp__tickets__lookup")
+    )));
 }

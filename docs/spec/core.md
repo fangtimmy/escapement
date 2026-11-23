@@ -134,14 +134,14 @@ struct Entry {
 | `usage.report` | `assistant, codec, report, raw` | turn 结束前后 |
 | `toolcall.start` | `call: CallRef {assistant, index}, idempotency_key?`（MCP 调用持有该 key） | 工具批次 |
 | `toolcall.output` | `call: CallRef, text` | 工具执行中（可选） |
-| `toolcall.end` | `call: CallRef, status: ToolOutcome, effect: Effect, content: Vec<Content>, elapsed_ms?` | 工具结束（被拒绝的调用可无 start） |
+| `toolcall.end` | `call: CallRef, status, effect, content: Vec<Content>, store?（codemode 成功脚本的写入）, elapsed_ms?` | 工具结束（被拒绝的调用可无 start） |
 | `context.compaction.start` | `context: Seq, keep_from: Option<Seq>`（`keep_from` 是一条 `user.message` 的 seq） | 边界 |
 | `context.compaction.end` | `compaction: Seq, status: Outcome, summary: Option<String>, elapsed_ms?` | 边界 |
 
 ```rust
 enum Purpose { Reply, Compaction, Summary }
 enum Finish { Stop, ToolCalls, Length, Error }
-enum Effect { None, Applied, Unknown }   // 副作用语义，见 §7.3
+enum Effect { None, Applied, Unknown }   // 副作用语义，见 §7.4
 ```
 
 ### 4.3 状态机不变量（append 时强制）
@@ -223,7 +223,8 @@ enum Effect { None, Applied, Unknown }   // 副作用语义，见 §7.3
 配置与消息是两次独立的查找。配置从目标前缀末尾倒序查找：每一类 change 只取第一条，找齐即停。
 当前请求用 journal head；重建历史请求用 `assistant.start.context`（含该 seq）。
 `provider_model.changed` 指向不可变的模型记录；`tools.changed` 总是整份替换，空数组不回退；
-`compaction_prompt.changed` 的 `null` 是一次明确重置。`context_floor` 只裁消息，不裁配置，
+`compaction_prompt.changed` 的 `null` 是一次明确重置。工具表含保留项 `codemode` 时，请求只投影
+这一个声明（§7.1），其余工具仍留在 journal 里供脚本调用。`context_floor` 只裁消息，不裁配置，
 因此较早的 change 仍能生效。回滚截断 journal，也恢复相同前缀下的配置。
 
 ### 5.2 中断策略（关键规则）
@@ -355,7 +356,7 @@ enum Inject { Turn, Step, Preempt, Compact }
 core 管理 runner 唤醒和停止。`turn`、`compact` 或显式 `start` 可唤醒空闲会话；`step` / `preempt` 不单独唤醒。
 显式 `cancel` 不启动下一轮，未消费队列留给下一次唤醒。重启后不自动跑 backlog；下一次唤醒时先收尾旧 run，再处理待办。
 
-`bash` 和 MCP 调用可尝试中断；前者停止子进程，后者不能保证远端副作用被取消。`read/write/edit` 不被 `preempt` 打断。
+`bash` 和 MCP 调用可尝试中断；前者停止整个进程组（本地环境），后者不能保证远端副作用被取消。`read/write/edit` 不被 `preempt` 打断。
 
 ### 6.3 幂等与顺序
 
@@ -372,7 +373,32 @@ core 管理 runner 唤醒和停止。`turn`、`compact` 或显式 `start` 可唤
 
 ## 7. 工具面
 
-### 7.1 四个内置工具
+### 7.1 codemode（默认）
+
+新会话默认把工具面收到一个 `codemode` 工具：模型提交 `{code}`，在 QuickJS 沙箱里作为 async 函数体执行。
+脚本通过 `await tools.<name>({...})` 调用本会话的其它工具（内置与 MCP 都只能这样调用），只有脚本的
+`text()/image()/console.log()/return` 回到模型。
+
+- 运行时实现：每个脚本一个独立线程，宿主与脚本用 channel 通信；一次脚本是一个 `toolcall.start/end`。
+  嵌套调用不新增事件类型，而是在该 `toolcall` 上顺序写 `toolcall.output` 轨迹（调用名、参数摘要、
+  MCP 幂等键、结果状态，最多 256 条）。父调用的幂等键在 `toolcall.start` 落下，嵌套 MCP 用
+  `<parent>/<n>` 派生。
+- 嵌套调用并行执行（`tools.x()` 返回真正的 Promise）；`Promise.allSettled()` 会同时发起所有调用。
+  脚本结束时仍在运行的调用被取消，`effect` 记为 `Unknown`（可能已经发生副作用）。
+- 取消：`preempt`/`cancel` 置沙箱取消标志并由 QuickJS 中断处理器停下执行；正在执行的嵌套工具收到同一取消。
+- 限额：256 MB 堆、脚本输出 50 KiB（超出保留头尾并 spill 到 `tool-output/<session>/`）、
+  16 MiB 文本/base64 硬上限、10 万次 `text()/image()/console` 调用、单图 4 MiB、最多 8 张图。首行可写 `// @options: {"max_output_tokens": 10000, "timeout_ms": 60000}`；`timeout_ms` 无默认值。
+- 脚本可用 `store(key, value)` / `load(key)` 跨调用保存小型 JSON 状态。成功脚本的写入随
+  `toolcall.end.store` 落 journal（`null` 表示删除），重放/回滚自然恢复；失败/取消的脚本不写。
+  单值 ≤256 KiB、总量 ≤1 MiB。
+- 可发现性：`ALL_TOOLS`、`searchTools(query, {limit?, namespace?})`、`describeTool(name)`、
+  `describeNamespace(name)`；`codemode` 的 description 只列出预算内的工具，其余用这些函数查。
+- 代码模式由工具表中的保留工具 `codemode` 表示：`code_mode: true`（新 agent 默认）追加它，
+  `false` 删除它并恢复直调。旧 journal 没有它，重放行为不变。
+- 不做：`models.classify/generateImages`（核心没有非对话模型目录）、全局 VM 并发上限
+  （每个脚本一个线程；并发由 agent 数决定）。
+
+### 7.2 四个内置工具
 
 | 工具 | 参数 | 中断 | 说明 |
 |---|---|---|---|
@@ -383,16 +409,18 @@ core 管理 runner 唤醒和停止。`turn`、`compact` 或显式 `start` 可唤
 
 参数名与语义**照抄 pi**（`read/write/edit/bash`），不设 `file_path`、`old_string` 之类的别名——模型对这几个名字最熟。`bash` 的结果文本带退出码、耗时与截断说明（`Command timed out after N seconds` / `Command aborted`）。
 
+这四者也是脚本里的 `tools.read/write/edit/bash`；默认 code mode 下模型不直接看到它们（§7.1）。
+
 不做的：异步执行、`yield_time`、`write_stdin`、会话复用、`grep`/`glob`/`ls`/`find`（用 `bash`）、`submit_*` 之类的业务工具。
 
-### 7.2 声明与参数校验
+### 7.3 声明与参数校验
 
 - `tools.changed` 携带本会话**完整**的工具表：`{name, description, parameters, mcp?}`。前三项供模型使用，`mcp` 仅供执行器路由。
 - `parameters` 只允许**受限 JSON Schema 子集**（直接沿用 cinnamon 的做法）：`type/properties/required/additionalProperties/items/minItems/maxItems/minLength/maxLength/minimum/maximum/enum/const/anyOf/oneOf/allOf` + 注解（`title/description/default/examples/format` 等）。`$ref`、`pattern`、tuple `items`、`not` 等**在声明时就拒绝**。
 - 模型给出的参数在写入 journal 前校验；不合法 ⇒ `toolcall.end{status: rejected}`，参数原样保留在 journal 里便于解释。
 - 未声明的工具名 ⇒ `toolcall.end{status: rejected, reason: "unknown tool"}`。
 
-### 7.3 副作用语义
+### 7.4 副作用语义
 
 每个 `toolcall.end` 带 `effect`：
 
@@ -404,7 +432,7 @@ core 管理 runner 唤醒和停止。`turn`、`compact` 或显式 `start` 可唤
 
 工具实现方声明默认值（`bash` 默认 `Unknown`，`read/write/edit` 视成败 `None`/`Applied`）。写错了也必须落 journal——不可解释的成功比失败更糟。
 
-### 7.4 会话级 MCP
+### 7.5 会话级 MCP
 
 第一版只支持 Streamable HTTP 客户端，使用官方 Rust SDK `rmcp`。stdio 已计划，作为另一种 transport，
 不改变会话和工具绑定的形状。业务服务用标准 MCP SDK 实现 `tools/list` 和 `tools/call`。
@@ -431,6 +459,7 @@ core 管理 runner 唤醒和停止。`turn`、`compact` 或显式 `start` 可唤
 - SDK 的 `mcp_servers` 按会话声明，允许 `allowed_tools` 按原始 MCP 工具名筛选（省略为全选，`[]` 不暴露工具）。
   创建或更新时分页发现并校验声明，冻结实际工具列表和路由；不支持的 schema 或找不到的显式工具名使整次操作失败。
   提交 `mcp_servers` 会整份替换，`{}` 移除所有 MCP 服务，不动内置工具。重提配置可刷新；不会自动跟随服务端通知。
+- code mode 下 MCP 工具不投影给模型，只能用 `await tools.<name>(...)` 调用（§7.1）；声明与路由仍完整存在。
 - 执行时按需连接；同一 runner 内可复用，绝不跨会话共享。连接不存盘，重启后仍用原来的声明，不重新发现。
   工具结果走 journal：支持文本、归一化图片，以及无文本时的结构化内容。异步结果与交互式取输入不支持。
 - MCP 调用只发送一次，不因超时、断线或服务端会话过期重发。取消是尽力而为，不能撤回已经发生的副作用；
@@ -481,7 +510,7 @@ trait Environment {
 
 - `prepare` 在**第一次需要工具的 run 开始前**惰性执行；失败 ⇒ agent 进入 `error` 状态，错误原样返回。
 - `settle` 在 agent 停止/删除时执行；容器删除，`workspaces/<agent>/` 保留（业务可以要求 `?purge_workspace=true`）。
-- 进程崩溃后重启：容器按 `EnvSpec` 重建，工作目录保留；journal 里的工具结果不会重跑（§7.3）。
+- 进程崩溃后重启：容器按 `EnvSpec` 重建，工作目录保留；journal 里的工具结果不会重跑（§7.4）。
 
 ---
 
@@ -508,10 +537,10 @@ trait Environment {
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| `POST` | `/agents` | 建 agent：`{name, cwd?, instructions, provider_model, reasoning?, tools?, mcp_servers?, compaction_prompt?, environment?}`。创建即建 session（`session.created` + 配置事件），返回 agent |
+| `POST` | `/agents` | 建 agent：`{name, cwd?, instructions, provider_model, reasoning?, tools?, code_mode?, mcp_servers?, compaction_prompt?, environment?}`。创建即建 session（`session.created` + 配置事件），返回 agent |
 | `GET` | `/agents` | 列表，游标；`?status=&include=preview&limit=&cursor=` |
 | `GET` | `/agents/{id}` | 单个 agent（含 status / session_id / last_seq / usage） |
-| `PATCH` | `/agents/{id}` | 改配置：`{instructions?, provider_model?, reasoning?, tools?, mcp_servers?, compaction_prompt?}`。**仅在空闲时允许**，否则 `409 conflict`，先 `cancel` |
+| `PATCH` | `/agents/{id}` | 改配置：`{instructions?, provider_model?, reasoning?, tools?, code_mode?, mcp_servers?, compaction_prompt?}`。**仅在空闲时允许**，否则 `409 conflict`，先 `cancel` |
 | `DELETE` | `/agents/{id}` | 先 `cancel` 并等 run 退出（2s 内未停则 `409 conflict`），再 `settle` 环境；session 默认保留可读（读路径不经过 agent 行），`?purge_session=true` 才删（不可逆） |
 | `POST` | `/agents/{id}/start` | 若 inbox 有 `Turn` 投递则开 run（幂等） |
 
@@ -668,7 +697,7 @@ relay：    POST /agents/{id}/deliver（带同一个 delivery_id）
 
 - 副作用与业务状态在**业务自己的事务**里完成。
 - 每个 MCP 调用的 `toolcall.start` 先持久化一个幂等键，然后通过 `tools/call.params._meta` 传 `escapement/idempotencyKey` 和 `escapement/sessionId`。同一次调用用同一个键；回滚后的新调用用新键。
-- 重放只读 journal，不重发调用，也不撤销业务副作用。MCP 结果的 `effect` 由核心记为 `Unknown`（§7.3）。
+- 重放只读 journal，不重发调用，也不撤销业务副作用。MCP 结果的 `effect` 由核心记为 `Unknown`（§7.4）。
 
 ### 11.5 禁令
 
@@ -741,7 +770,7 @@ relay：    POST /agents/{id}/deliver（带同一个 delivery_id）
 
 按优先级，实现前必须定下来的小事：
 
-1. ~~工具参数命名~~ → 已定：照抄 pi（§7.1）。
+1. ~~工具参数命名~~ → 已定：照抄 pi（§7.2）。
 2. `instructions` 只注入 `cwd`，工具清单与时间不注入（由业务写进 instructions）。
 3. ~~压缩阈值与切点~~ → 已定：reserve 16384 / keep_recent 20000，按整轮切（§5.3）。
 4. agent `error` 的恢复入口：`PATCH /agents/{id}` 重新绑定 `provider_model` 即视为重试，不单开 `/retry`。
@@ -755,7 +784,7 @@ relay：    POST /agents/{id}/deliver（带同一个 delivery_id）
 
 ## 16. 与 pi 的刻意差异
 
-对齐行为见 §4.4 / §4.5 / §5.2 / §5.3 / §7.1。以下是**明知不同**的地方，写下来避免以后被当成 bug「修掉」：
+对齐行为见 §4.4 / §4.5 / §5.2 / §5.3 / §7.2。以下是**明知不同**的地方，写下来避免以后被当成 bug「修掉」：
 
 | 项 | pi | escapement | 理由 |
 |---|---|---|---|

@@ -52,6 +52,14 @@
 - **为什么**：容器不是事实来源，删不掉它不该让「删除 agent」失败。
 - **代价**：极端情况下会残留容器（可观测，可清理）。
 
+### 1.6 本地取消杀整个进程组 `[语义]`
+
+- **选择**：本地环境的 shell 用 `process_group(0)` 单独成组；取消、超时以及 future 被丢弃时，
+  对进程组发 `SIGKILL`。显式取消路径先杀组再 `wait`，正常退出则解除守卫。
+- **为什么**：真实模型测试里，codemode 取消一个嵌套 `bash` 时，`kill_on_drop` 只杀掉了 shell，
+  `sleep 30` 被 reparent 到 init 继续跑。只杀直接子进程等于没有取消整条命令。
+- **代价**：Unix-only 实现；非 Unix 平台仍只能杀直接子进程（当前没有 Windows 运行目标）。
+
 ---
 
 ## 2. 图片
@@ -331,3 +339,78 @@
 - **为什么不改成 FULL**：逐 delta 一次事务，FULL 会把每个 token 换成一次 fsync。
 - **代价**：极端情况下客户端见过的 seq 会消失（`Last-Event-ID` 游标会越过头部，不会重复）。若
   要对外承诺「已确认即持久」，先把 delta 批量提交，再开 FULL。
+
+---
+
+## 7. codemode
+
+### 7.1 用工具表里的保留项表示模式 `[结构]`
+
+- **选择**：`code_mode: true` 时在 `tools.changed` 里放一个名为 `codemode` 的保留工具；`false`
+  时删除它。compile 看到它就只投影这一个声明，内部工具表仍保留全部工具供脚本路由。
+- **放弃**：新增 `code_mode` 事件字段或 `session.config` 标志。
+- **为什么**：journal 是事实来源，工具表本来就完整落盘；重放旧会话时没有 `codemode`，行为与
+  当时完全一致，不需要版本迁移。
+- **代价**：`codemode` 这个名字不能再给业务工具用（`validate_builtin_tools` 显式拒绝）。
+
+### 7.2 一个脚本一个 toolcall，嵌套调用只写 trace `[结构]`
+
+- **选择**：脚本本身是一次 `toolcall.start/end`；`tools.*` 的每次调用写一条 `toolcall.output`
+  （调用名、参数摘要、MCP 幂等键、结果状态，最多 256 条）。不新增事件，也不为嵌套调用开
+  `toolcall`。
+- **为什么**：状态机「同一时刻最多一个打开的 toolcall」不变；模型看到的是一次工具结果，
+  重放时不会冒出一堆它没发过的调用。审计仍能追到每次嵌套调用及其幂等键。
+- **代价**：嵌套调用的完整结果正文不落 journal，只有截断后的 trace；需要完整结果时看
+  `tool-output/` 或工具自身的日志。
+
+### 7.3 嵌入式 QuickJS，不用 Node/Bun `[工程]`
+
+- **选择**：`rquickjs`，每个脚本一个 `escapement-codemode` 线程；宿主与脚本用 `mpsc` 通信，
+  tokio 侧 await 嵌套工具，脚本线程阻塞等结果。
+- **放弃**：拉起 Node/Bun 子进程（pi 的做法）、`deno_core`（编译面和二进制都大得多）。
+- **为什么**：脚本本身是纯计算 + 等 Promise，不需要 Node API；嵌入后无外部运行时依赖，
+  取消可以用 QuickJS 的 interrupt handler 真正打断死循环。
+- **代价**：没有 `require`/`fetch`/`fs`，也没有 Node 生态；每脚本一个 OS 线程（脚本通常很短）。
+
+### 7.4 嵌套调用并行，父调用仍是一个 journal 单元 `[语义]`
+
+- **选择**：`tools.x()` 立即返回 Promise，宿主把请求放进 `FuturesUnordered` 并发执行；
+  脚本结束时取消仍在跑的调用，`effect` 记 `Unknown`。
+- **为什么**：模型写 `Promise.allSettled()` 时应得到并行语义，否则 codemode 只是换皮串行调用；
+  `effect` 聚合保证「有调用可能已生效」时不会误报 `None`。
+- **代价**：并行度没有全局上限，最坏情况由脚本里同时 await 的调用数决定；MCP 客户端因此改成
+  `Arc<Client>` + 互斥表，连接失败时移除条目、下次重连，绝不重发。
+
+### 7.5 `store` 写进 `toolcall.end` `[结构]`
+
+- **选择**：成功脚本的 `store()` 写入随 `toolcall.end.store` 落 journal（`null` 表示删除）；
+  失败/取消/超时的脚本不写。
+- **为什么**：store 必须和工具结果同源，才能随重放与 rewind 一起回滚；单独的状态事件会让
+  「截断到某个 seq」之后 store 与历史不一致。
+- **代价**：单值 256 KiB、总量 1 MiB；超限的写入使整个脚本失败，而不是静默丢弃。
+
+### 7.6 MCP 只在脚本里可达 `[语义]`
+
+- **选择**：code mode 下 `tools.changed` 仍保存 MCP 声明（执行器需要路由），但 compile 不把
+  它们投影给模型；模型只能写 `await tools.mcp__server__tool(...)`。
+- **为什么**：工具面收敛成一个，模型的选择空间和提示词预算都可控；MCP 工具与内置工具在脚本里
+  用法完全一致。
+- **代价**：模型看不到 MCP 工具列表，必须先 `searchTools`/`describeTool`；不支持 MCP 的资源、
+  prompt 与通知（原本也不支持）。
+
+### 7.7 与 pi 的已知差异 `[语义]`
+
+- **工具检索**用词项命中打分（名字精确 > 名字包含 > 描述包含），不是 pi 的 BM25；对小工具面
+  足够，工具多到检索质量成为问题时再换。
+- **description** 用紧凑的 JSON-schema 摘要（`{ path: string, offset?: number }`），不是 TypeScript
+  声明；预算 12k 字符（约 3k token），与 pi 的 `inlineBudget` 同量级。
+- **没有全局 worker 池**：pi 默认全进程最多 2 个 codemode worker，我们每个脚本一个线程。脚本
+  通常很短，线程开销可接受；需要限流时再加共享信号量。
+- **`store` 形状**：pi 追加 `codemode-store` 自定义 entry，我们把写入挂在成功的
+  `toolcall.end.store`（§7.5）。对脚本可见的行为一致，journal 里的事件形状不同。
+- **工具结果只有文本**：pi 的 `bash` 解析成 `{ output, truncated, full_output_path, exit_code,
+  wall_time_seconds }`，MCP 结果保留 `CallToolResult`；escapement 的 `ToolDecl` 没有输出 schema，
+  `ToolResult` 只有 `Content`，所以脚本拿到的是格式化后的文本。要改成结构化结果，先给工具声明
+  加输出 schema，再让 `Content` 支持结构化值。
+- **`models.*` 不做**：pi 能调分类器/图片模型，escapement 没有非对话模型的注册表；将来接入时
+  再补。

@@ -246,6 +246,7 @@ impl Harness {
                 provider_model,
                 reasoning: None,
                 tools: None,
+                code_mode: Some(false),
                 mcp_servers: Default::default(),
                 compaction_prompt: None,
                 cwd: Some(dir.join("workspace").display().to_string()),
@@ -318,6 +319,20 @@ impl Harness {
 
     fn agent_row(&self) -> escapement::store::AgentRow {
         self.engine.agent(&self.agent).unwrap()
+    }
+
+    async fn with_code_mode(self) -> Harness {
+        self.engine
+            .patch_agent(
+                &self.agent,
+                escapement::runtime::PatchAgent {
+                    code_mode: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        self
     }
 }
 
@@ -928,6 +943,7 @@ async fn an_agent_can_run_its_tools_in_a_container() {
             provider_model: harness.provider_model,
             reasoning: None,
             tools: None,
+            code_mode: Some(false),
             mcp_servers: Default::default(),
             compaction_prompt: None,
             cwd: None,
@@ -986,6 +1002,7 @@ async fn an_unknown_environment_kind_is_refused_at_creation() {
             provider_model: harness.provider_model,
             reasoning: None,
             tools: None,
+            code_mode: Some(false),
             mcp_servers: Default::default(),
             compaction_prompt: None,
             cwd: None,
@@ -1766,4 +1783,497 @@ async fn a_rewind_releases_the_delivery_it_undid() {
     );
     harness.run().await;
     assert!(harness.journal().state().is_boundary());
+}
+
+#[tokio::test]
+async fn code_mode_exposes_one_tool_and_scripts_call_the_rest() {
+    let script = r#"
+await tools.write({ path: "note.txt", content: "alpha\nbeta\n" });
+const read = await tools.read({ path: "note.txt" });
+const settled = await Promise.allSettled([
+  tools.read({ path: "note.txt" }),
+  tools.read({ path: "missing.txt" }),
+]);
+return { read: read.trim(), fulfilled: settled.filter((r) => r.status === "fulfilled").length };
+"#;
+    let harness = Harness::new(vec![
+        Scripted {
+            calls: vec![Call {
+                name: "codemode".into(),
+                arguments: json!({ "code": script }),
+                wire_id: "w1".into(),
+            }],
+            ..Default::default()
+        },
+        Scripted {
+            text: "done".into(),
+            ..Default::default()
+        },
+    ])
+    .await
+    .with_code_mode()
+    .await;
+    harness.deliver(Inject::Turn, "go");
+    harness.run().await;
+
+    // The model sees exactly one tool; the rest are declared to the script.
+    {
+        let requests = harness.requests.lock().unwrap();
+        let tools = requests[0]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["function"]["name"], "codemode");
+        let description = tools[0]["function"]["description"].as_str().unwrap();
+        assert!(description.contains("### `read`"));
+        assert!(description.contains("tools.write"));
+    }
+
+    let journal = harness.journal();
+    let end = journal
+        .entries()
+        .iter()
+        .find_map(|entry| match &entry.event {
+            Event::ToolEnd {
+                content,
+                status,
+                effect,
+                ..
+            } => Some((content, *status, *effect)),
+            _ => None,
+        })
+        .expect("codemode result");
+    let text = end
+        .0
+        .iter()
+        .filter_map(Content::as_text)
+        .collect::<String>();
+    assert_eq!(end.1, ToolOutcome::Completed, "{text}");
+    // The script wrote a file, so the whole call has a side effect.
+    assert_eq!(end.2, Effect::Applied, "{text}");
+    assert!(text.contains("Script completed"), "{text}");
+    assert!(text.contains(r#""fulfilled":1"#), "{text}");
+    assert!(text.contains("alpha\\nbeta"), "{text}");
+
+    let traces = journal
+        .entries()
+        .iter()
+        .filter_map(|entry| match &entry.event {
+            Event::ToolOutput { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(traces.iter().any(|trace| trace.contains("nested 1: write")));
+    assert!(traces.iter().any(|trace| trace.contains("nested 2: read")));
+    assert!(traces.iter().any(|trace| trace.contains("nested 4: read")));
+
+    let workspace = harness.dir.join("workspace");
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("note.txt")).unwrap(),
+        "alpha\nbeta\n"
+    );
+}
+
+#[tokio::test]
+async fn a_failing_script_keeps_its_partial_output_and_error() {
+    let harness = Harness::new(vec![
+        Scripted {
+            calls: vec![Call {
+                name: "codemode".into(),
+                arguments: json!({
+                    "code": "text(\"before\");\nthrow new Error(\"boom\");"
+                }),
+                wire_id: "w1".into(),
+            }],
+            ..Default::default()
+        },
+        Scripted {
+            text: "done".into(),
+            ..Default::default()
+        },
+    ])
+    .await
+    .with_code_mode()
+    .await;
+    harness.deliver(Inject::Turn, "go");
+    harness.run().await;
+
+    let journal = harness.journal();
+    let (content, status, effect) = journal
+        .entries()
+        .iter()
+        .find_map(|entry| match &entry.event {
+            Event::ToolEnd {
+                content,
+                status,
+                effect,
+                ..
+            } => Some((content, *status, *effect)),
+            _ => None,
+        })
+        .expect("codemode result");
+    assert_eq!(status, ToolOutcome::Failed);
+    assert_eq!(effect, Effect::None, "no nested call had a side effect");
+    let text = content
+        .iter()
+        .filter_map(Content::as_text)
+        .collect::<String>();
+    assert!(text.contains("before"), "{text}");
+    assert!(text.contains("Script failed"), "{text}");
+    assert!(text.contains("boom"), "{text}");
+}
+
+#[tokio::test]
+async fn a_syntax_error_reports_the_parser_message() {
+    let harness = Harness::new(vec![
+        Scripted {
+            calls: vec![Call {
+                name: "codemode".into(),
+                arguments: json!({ "code": "const = ;" }),
+                wire_id: "w1".into(),
+            }],
+            ..Default::default()
+        },
+        Scripted {
+            text: "done".into(),
+            ..Default::default()
+        },
+    ])
+    .await
+    .with_code_mode()
+    .await;
+    harness.deliver(Inject::Turn, "go");
+    harness.run().await;
+
+    let text = harness
+        .journal()
+        .entries()
+        .iter()
+        .find_map(|entry| match &entry.event {
+            Event::ToolEnd { content, .. } => Some(
+                content
+                    .iter()
+                    .filter_map(Content::as_text)
+                    .collect::<String>(),
+            ),
+            _ => None,
+        })
+        .expect("codemode result");
+    assert!(text.contains("Script failed"), "{text}");
+    assert!(text.contains("Script error:"), "{text}");
+    assert!(!text.contains("script exception"), "{text}");
+}
+
+#[tokio::test]
+async fn a_script_timeout_stops_the_sandbox() {
+    let harness = Harness::new(vec![
+        Scripted {
+            calls: vec![Call {
+                name: "codemode".into(),
+                arguments: json!({
+                    "code": "// @options: {\"timeout_ms\": 50}\ntext(\"before\");\nwhile (true) {}"
+                }),
+                wire_id: "w1".into(),
+            }],
+            ..Default::default()
+        },
+        Scripted {
+            text: "done".into(),
+            ..Default::default()
+        },
+    ])
+    .await
+    .with_code_mode()
+    .await;
+    harness.deliver(Inject::Turn, "go");
+    harness.run().await;
+
+    let journal = harness.journal();
+    let (content, status) = journal
+        .entries()
+        .iter()
+        .find_map(|entry| match &entry.event {
+            Event::ToolEnd {
+                content, status, ..
+            } => Some((content, *status)),
+            _ => None,
+        })
+        .expect("codemode result");
+    assert_eq!(status, ToolOutcome::Failed);
+    let text = content
+        .iter()
+        .filter_map(Content::as_text)
+        .collect::<String>();
+    assert!(text.to_lowercase().contains("timed out"), "{text}");
+    assert!(text.contains("before"), "partial output survived: {text}");
+}
+
+#[tokio::test]
+async fn nested_tool_calls_run_in_parallel() {
+    let script = r#"
+const started = Date.now();
+await Promise.all([
+  tools.bash({ command: "sleep 0.3" }),
+  tools.bash({ command: "sleep 0.3" }),
+  tools.bash({ command: "sleep 0.3" }),
+  tools.bash({ command: "sleep 0.3" }),
+]);
+return Date.now() - started;
+"#;
+    let harness = Harness::new(vec![
+        Scripted {
+            calls: vec![Call {
+                name: "codemode".into(),
+                arguments: json!({ "code": script }),
+                wire_id: "w1".into(),
+            }],
+            ..Default::default()
+        },
+        Scripted {
+            text: "done".into(),
+            ..Default::default()
+        },
+    ])
+    .await
+    .with_code_mode()
+    .await;
+    harness.deliver(Inject::Turn, "go");
+    let started = std::time::Instant::now();
+    harness.run().await;
+    let elapsed = started.elapsed();
+    // Sequential sleeps would be ~1.2 s; parallel ones are ~0.3 s.
+    assert!(
+        elapsed < std::time::Duration::from_millis(900),
+        "nested calls did not overlap: {elapsed:?}"
+    );
+
+    let journal = harness.journal();
+    let traces = journal
+        .entries()
+        .iter()
+        .filter(|entry| matches!(entry.event, Event::ToolOutput { .. }))
+        .count();
+    assert_eq!(traces, 8, "one start and one end trace per call");
+}
+
+#[tokio::test]
+async fn codemode_store_persists_only_successful_scripts_and_replays() {
+    let harness = Harness::new(vec![
+        Scripted {
+            calls: vec![
+                Call {
+                    name: "codemode".into(),
+                    arguments: json!({
+                        "code": "store(\"cursor\", { n: 3 }); store(\"键\", \"值\"); return { cursor: load(\"cursor\"), cjk: load(\"键\") };"
+                    }),
+                    wire_id: "w1".into(),
+                },
+                Call {
+                    name: "codemode".into(),
+                    arguments: json!({
+                        "code": "return { cursor: load(\"cursor\") };"
+                    }),
+                    wire_id: "w2".into(),
+                },
+                Call {
+                    name: "codemode".into(),
+                    arguments: json!({
+                        "code": "store(\"cursor\", undefined); store(\"键\", undefined); return load(\"cursor\") === undefined;"
+                    }),
+                    wire_id: "w3".into(),
+                },
+                Call {
+                    name: "codemode".into(),
+                    arguments: json!({
+                        "code": "store(\"bad\", 1); throw new Error(\"nope\");"
+                    }),
+                    wire_id: "w4".into(),
+                },
+            ],
+            ..Default::default()
+        },
+        Scripted {
+            text: "done".into(),
+            ..Default::default()
+        },
+    ])
+    .await
+    .with_code_mode()
+    .await;
+    harness.deliver(Inject::Turn, "go");
+    harness.run().await;
+
+    let journal = harness.journal();
+    let ends = journal
+        .entries()
+        .iter()
+        .filter_map(|entry| match &entry.event {
+            Event::ToolEnd { content, store, .. } => Some((
+                content
+                    .iter()
+                    .filter_map(Content::as_text)
+                    .collect::<String>(),
+                store.clone(),
+            )),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(ends.len(), 4);
+    assert!(ends[0].0.contains("\"cursor\":{\"n\":3}"), "{}", ends[0].0);
+    assert!(ends[0].0.contains("\"cjk\":\"值\""), "{}", ends[0].0);
+    assert!(
+        ends[1].0.contains("{\"cursor\":{\"n\":3}}"),
+        "{}",
+        ends[1].0
+    );
+    assert!(ends[2].0.contains("true"), "{}", ends[2].0);
+    assert_eq!(ends[0].1.get("cursor"), Some(&Some(json!({"n": 3}))));
+    assert_eq!(ends[2].1.get("cursor"), Some(&None));
+    assert!(
+        ends[3].1.is_empty(),
+        "a failed script must not write the store"
+    );
+    assert!(journal.state().codemode_store().is_empty());
+    assert!(!ends[3].1.contains_key("bad"));
+}
+
+#[tokio::test]
+async fn code_mode_rejects_direct_tool_calls_the_model_was_not_given() {
+    let harness = Harness::new(vec![
+        Scripted {
+            calls: vec![Call {
+                name: "read".into(),
+                arguments: json!({ "path": "secret.txt" }),
+                wire_id: "w1".into(),
+            }],
+            ..Default::default()
+        },
+        Scripted {
+            text: "done".into(),
+            ..Default::default()
+        },
+    ])
+    .await
+    .with_code_mode()
+    .await;
+    harness.deliver(Inject::Turn, "go");
+    harness.run().await;
+
+    let journal = harness.journal();
+    let status = journal
+        .entries()
+        .iter()
+        .find_map(|entry| match &entry.event {
+            Event::ToolEnd { status, .. } => Some(*status),
+            _ => None,
+        })
+        .expect("a tool result");
+    assert_eq!(status, ToolOutcome::Rejected);
+}
+
+#[tokio::test]
+async fn code_mode_is_the_default_tool_surface() {
+    let harness = Harness::new(Vec::new()).await;
+    let agent = harness
+        .engine
+        .create_agent(CreateAgent {
+            name: "default".into(),
+            instructions: "You are a test agent.".into(),
+            provider_model: harness.provider_model,
+            reasoning: None,
+            tools: None,
+            code_mode: None,
+            mcp_servers: Default::default(),
+            compaction_prompt: None,
+            cwd: Some(harness.dir.join("default").display().to_string()),
+            environment: None,
+        })
+        .await
+        .unwrap();
+    let session = harness.engine.load(&agent.id).unwrap();
+    let internal = &session.request_config().tools;
+    assert!(internal.iter().any(|tool| tool.name == "read"));
+    let compiled = escapement::session::compile(
+        &session,
+        escapement::session::Capabilities {
+            tools: true,
+            images: false,
+            reasoning: false,
+        },
+        1024,
+    )
+    .unwrap();
+    assert_eq!(compiled.tools.len(), 1);
+    assert_eq!(compiled.tools[0].name, "codemode");
+    assert!(compiled.tools[0].description.contains("`read`"));
+    assert!(compiled.tools[0].description.contains("`bash`"));
+}
+
+#[tokio::test]
+async fn cancelling_a_script_keeps_the_output_it_already_had() {
+    let harness = Harness::new(vec![
+        Scripted {
+            calls: vec![Call {
+                name: "codemode".into(),
+                arguments: json!({
+                    "code": "text(\"before\");\nawait tools.bash({ command: \"sleep 30\" });\nreturn \"finished\";"
+                }),
+                wire_id: "w1".into(),
+            }],
+            ..Default::default()
+        },
+        Scripted {
+            text: "done".into(),
+            ..Default::default()
+        },
+    ])
+    .await
+    .with_code_mode()
+    .await;
+    harness.deliver(Inject::Turn, "go");
+    let engine = harness.engine.clone();
+    let agent = harness.agent.clone();
+    let runner = tokio::spawn(async move { engine.run(&agent).await });
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let started = harness.journal().entries().iter().any(|entry| {
+            matches!(&entry.event, Event::ToolOutput { text, .. }
+                if text.starts_with("nested 1: bash"))
+        });
+        if started {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "bash never started");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    harness.engine.cancel(&harness.agent);
+    assert!(matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), runner)
+            .await
+            .unwrap()
+            .unwrap(),
+        Err(Error::Cancelled)
+    ));
+
+    let journal = harness.journal();
+    let (content, status, effect) = journal
+        .entries()
+        .iter()
+        .find_map(|entry| match &entry.event {
+            Event::ToolEnd {
+                content,
+                status,
+                effect,
+                ..
+            } => Some((content, *status, *effect)),
+            _ => None,
+        })
+        .expect("codemode result");
+    assert_eq!(status, ToolOutcome::Interrupted);
+    assert_eq!(effect, Effect::Unknown, "the bash call may have run");
+    let text = content
+        .iter()
+        .filter_map(Content::as_text)
+        .collect::<String>();
+    assert!(text.contains("before"), "partial output survived: {text}");
 }

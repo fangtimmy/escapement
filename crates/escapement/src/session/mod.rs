@@ -13,6 +13,7 @@ mod state;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 use crate::{Error, Limits, Result};
 
@@ -380,6 +381,10 @@ pub enum Event {
         status: ToolOutcome,
         effect: Effect,
         content: Vec<Content>,
+        /// `codemode` store writes: `Some` sets a key, `None` deletes it. Empty for every
+        /// other tool. Replay applies these in order, so a rewind also rewinds the store.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        store: BTreeMap<String, Option<Value>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         elapsed_ms: Option<u64>,
     },

@@ -48,7 +48,18 @@ impl ToolResult {
         }
     }
 
-    fn rejected(message: impl Into<String>) -> Self {
+    /// A failure that cannot have changed anything: a read, or an edit that stopped before
+    /// writing. Keeping `effect = None` matters when a codemode script aggregates several
+    /// calls: a missing file must not turn a pure-read script into an unknown side effect.
+    fn read_failed(message: impl Into<String>) -> Self {
+        ToolResult {
+            status: ToolOutcome::Failed,
+            effect: Effect::None,
+            content: vec![Content::text(message)],
+        }
+    }
+
+    pub(crate) fn rejected(message: impl Into<String>) -> Self {
         ToolResult {
             status: ToolOutcome::Rejected,
             effect: Effect::None,
@@ -192,13 +203,13 @@ async fn read(env: &Environment, arguments: &Value, limits: &Limits) -> ToolResu
 
     let (resolved, bytes) = match env.read(path).await {
         Ok(read) => read,
-        Err(error) => return ToolResult::failed(error.to_string()),
+        Err(error) => return ToolResult::read_failed(error.to_string()),
     };
 
     if is_image(&resolved) {
         return match image_content(&resolved, bytes) {
             Ok(content) => ToolResult::read_only(content),
-            Err(error) => ToolResult::failed(error.to_string()),
+            Err(error) => ToolResult::read_failed(error.to_string()),
         };
     }
 
@@ -212,7 +223,7 @@ async fn read(env: &Environment, arguments: &Value, limits: &Limits) -> ToolResu
     };
     let start = (offset as usize).saturating_sub(1);
     if start >= lines.len() && !lines.is_empty() {
-        return ToolResult::failed(format!(
+        return ToolResult::read_failed(format!(
             "offset {offset} is beyond end of file ({} lines total)",
             lines.len()
         ));
@@ -289,7 +300,7 @@ async fn edit(env: &Environment, arguments: &Value) -> ToolResult {
     };
     let original = match env.read(path).await {
         Ok((_, bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
-        Err(error) => return ToolResult::failed(error.to_string()),
+        Err(error) => return ToolResult::read_failed(error.to_string()),
     };
 
     let mut ranges: Vec<(usize, usize, String)> = Vec::new();

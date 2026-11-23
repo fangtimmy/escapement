@@ -4,6 +4,7 @@
 //! else (containers, processes, in-memory state) is disposable and can be rebuilt by
 //! replaying the journal. See `docs/spec/core.md`.
 
+pub mod codemode;
 pub mod environment;
 pub mod error;
 #[cfg(feature = "http")]

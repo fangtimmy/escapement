@@ -337,6 +337,7 @@ mod tests {
                     status: ToolOutcome::Completed,
                     effect: Effect::Applied,
                     content: vec![crate::session::Content::text("ok")],
+                    store: Default::default(),
                     elapsed_ms: None,
                 },
             ));

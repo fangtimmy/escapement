@@ -8,6 +8,8 @@
 mod control;
 
 use control::{RunControl, RunnerLease};
+use futures_util::future::BoxFuture;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,12 +19,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::codemode;
 use crate::environment::{EnvSpec, Environment};
 use crate::mcp::{self, McpClients, McpServerInputs};
 use crate::provider::{Cancel, ChatBackend, Completion, Delta, Gateway, ModelInfo, StreamSink};
 use crate::session::{
     self, Call, CallRef, Content, DeliveryRef, Effect, Event, FORMAT_VERSION, Finish, Inject,
-    Outcome, Purpose, Seq, Session, ToolDecl, ToolOutcome, compile,
+    McpServers, Outcome, Purpose, Seq, Session, ToolDecl, ToolOutcome, compile,
 };
 use crate::store::{AgentRow, Cursor, ProviderModelRow, Store, StoredDelivery, UsageTotals};
 use crate::tools::{self};
@@ -37,6 +40,10 @@ pub struct CreateAgent {
     pub reasoning: Option<String>,
     #[serde(default)]
     pub tools: Option<Vec<ToolDecl>>,
+    /// Replace the tool surface with one `codemode` tool. Defaults to on: a new agent's
+    /// model writes a script that calls `read`/`write`/`edit`/`bash` and MCP tools.
+    #[serde(default)]
+    pub code_mode: Option<bool>,
     #[serde(default)]
     pub mcp_servers: McpServerInputs,
     #[serde(default)]
@@ -60,6 +67,9 @@ pub struct PatchAgent {
     pub reasoning: Option<String>,
     #[serde(default)]
     pub tools: Option<Vec<ToolDecl>>,
+    /// Omitted = keep the current mode; `true` adds the `codemode` tool, `false` removes it.
+    #[serde(default)]
+    pub code_mode: Option<bool>,
     #[serde(default)]
     pub mcp_servers: Option<McpServerInputs>,
     /// Omitted = keep, null = reset, string = replace.
@@ -243,6 +253,7 @@ impl<F: BackendFactory> Engine<F> {
         validate_builtin_tools(&tools)?;
         let (mcp_servers, external) = mcp::discover(input.mcp_servers, &self.limits).await?;
         tools.extend(external);
+        let tools = with_code_mode(tools, input.code_mode.unwrap_or(true), &self.limits);
         journal.append(Event::ToolsChanged { mcp_servers, tools }, now.clone())?;
         if let Some(text) = input.compaction_prompt {
             journal.append(
@@ -305,8 +316,10 @@ impl<F: BackendFactory> Engine<F> {
         if let Some(text) = patch.instructions {
             journal.append(Event::InstructionsChanged { text }, at.clone())?;
         }
-        if patch.tools.is_some() || discovered.is_some() {
+        if patch.tools.is_some() || discovered.is_some() || patch.code_mode.is_some() {
             let current = journal.request_config();
+            let current_mode = codemode::is_enabled(current.tools);
+            let mode = patch.code_mode.unwrap_or(current_mode);
             let mut tools = patch.tools.unwrap_or_else(|| {
                 current
                     .tools
@@ -327,6 +340,7 @@ impl<F: BackendFactory> Engine<F> {
                 )
             });
             tools.extend(external);
+            let tools = with_code_mode(tools, mode, &self.limits);
             journal.append(Event::ToolsChanged { mcp_servers, tools }, at.clone())?;
         }
         if let Some(text) = patch.compaction_prompt {
@@ -637,7 +651,7 @@ impl<F: BackendFactory> Engine<F> {
         let agent = self.agent(agent_id)?;
         let mut journal = self.load(agent_id)?;
         self.recover(&mut journal, agent_id)?;
-        let mut mcp = McpClients::default();
+        let mcp = McpClients::default();
 
         let env = Environment::prepare(
             env_spec(&agent.cwd, &agent.env)?,
@@ -808,7 +822,11 @@ impl<F: BackendFactory> Engine<F> {
                             .request_config()
                             .tools
                             .iter()
-                            .find(|tool| tool.name == call.name)
+                            .find(|tool| {
+                                tool.name == call.name
+                                    && (!codemode::is_enabled(journal.request_config().tools)
+                                        || tool.name == codemode::TOOL_NAME)
+                            })
                             .cloned();
                         let Some(declaration) = declaration else {
                             self.commit(
@@ -822,6 +840,7 @@ impl<F: BackendFactory> Engine<F> {
                                         "unknown tool {:?}",
                                         call.name
                                     ))],
+                                    store: Default::default(),
                                     elapsed_ms: None,
                                 },
                             )?;
@@ -836,12 +855,15 @@ impl<F: BackendFactory> Engine<F> {
                                     status: ToolOutcome::Rejected,
                                     effect: Effect::None,
                                     content: vec![Content::text("invalid arguments")],
+                                    store: Default::default(),
                                     elapsed_ms: None,
                                 },
                             )?;
                             continue;
                         }
-                        let idempotency_key = declaration.mcp.as_ref().map(|_| self.next_id("tc"));
+                        let idempotency_key = (declaration.mcp.is_some()
+                            || declaration.name == codemode::TOOL_NAME)
+                            .then(|| self.next_id("tc"));
                         self.commit(
                             &mut journal,
                             agent_id,
@@ -851,10 +873,30 @@ impl<F: BackendFactory> Engine<F> {
                             },
                         )?;
                         let started = std::time::Instant::now();
-                        let operation =
-                            control.operation(declaration.mcp.is_some() || call.name == "bash");
+                        let operation = control.operation(
+                            declaration.mcp.is_some()
+                                || call.name == "bash"
+                                || call.name == codemode::TOOL_NAME,
+                        );
                         let cancel = &operation.cancel;
-                        let result = if let Some(binding) = &declaration.mcp {
+                        let mut codemode_store = std::collections::BTreeMap::new();
+                        let result = if call.name == codemode::TOOL_NAME {
+                            let output = self
+                                .run_codemode(
+                                    &mut journal,
+                                    agent_id,
+                                    &env,
+                                    &mcp,
+                                    call_ref,
+                                    &call.arguments,
+                                    idempotency_key.as_deref(),
+                                    info.capabilities.images,
+                                    cancel,
+                                )
+                                .await?;
+                            codemode_store = output.store;
+                            output.result
+                        } else if let Some(binding) = &declaration.mcp {
                             let server = journal
                                 .request_config()
                                 .mcp_servers
@@ -899,6 +941,7 @@ impl<F: BackendFactory> Engine<F> {
                                 status: result.status,
                                 effect: result.effect,
                                 content,
+                                store: codemode_store,
                                 elapsed_ms: Some(started.elapsed().as_millis() as u64),
                             },
                         )?;
@@ -935,6 +978,255 @@ impl<F: BackendFactory> Engine<F> {
         }
 
         Ok(())
+    }
+
+    /// Run one `codemode` script. Nested calls are dispatched through the same tool
+    /// table and environment as direct calls; only the script's output reaches the model.
+    ///
+    /// Nested calls are started as independent futures. The script's QuickJS thread keeps
+    /// running, so `Promise.allSettled()` overlaps them; completions are journaled (trace)
+    /// and answered from this loop because it is the only writer to the journal.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_codemode(
+        &self,
+        journal: &mut Session,
+        agent_id: &str,
+        env: &Environment,
+        mcp: &McpClients,
+        call: CallRef,
+        arguments: &Value,
+        idempotency_key: Option<&str>,
+        images: bool,
+        cancel: &Cancel,
+    ) -> Result<CodemodeOutput> {
+        let Some(code) = arguments.get("code").and_then(Value::as_str) else {
+            return Ok(CodemodeOutput {
+                result: tools::ToolResult::rejected("missing \"code\""),
+                store: Default::default(),
+            });
+        };
+        let catalog: Vec<ToolDecl> = journal
+            .request_config()
+            .tools
+            .iter()
+            .filter(|tool| tool.name != codemode::TOOL_NAME)
+            .cloned()
+            .collect();
+        let servers = journal.request_config().mcp_servers.cloned();
+        let session_id = journal.id().to_string();
+        let label = format!("{}-{}", call.assistant, call.index);
+        let output_dir = self.data_dir.join("tool-output").join(journal.id());
+        let store = serde_json::to_string(journal.state().codemode_store())?;
+        let mut sandbox = match codemode::Sandbox::spawn(
+            code,
+            &catalog,
+            &self.limits,
+            Cancel::default(),
+            output_dir,
+            label,
+            store,
+        ) {
+            Ok(sandbox) => sandbox,
+            Err(error) => {
+                return Ok(CodemodeOutput {
+                    result: tools::ToolResult::failed(error),
+                    store: Default::default(),
+                });
+            }
+        };
+        let responder = sandbox.responder();
+        let script_cancel = sandbox.canceller();
+        let mut in_flight: FuturesUnordered<BoxFuture<'_, NestedCompletion>> =
+            FuturesUnordered::new();
+        let mut effect = Effect::None;
+        let mut started = 0usize;
+        let mut traced = 0usize;
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.wait() => {
+                    script_cancel.cancel();
+                    let fallback = codemode_cancelled(started);
+                    let (status, content, store) = match sandbox.finish().await {
+                        Some(result) => (result.status, result.content, result.store),
+                        None => (fallback.status, fallback.content, Default::default()),
+                    };
+                    return Ok(CodemodeOutput {
+                        result: tools::ToolResult {
+                            status,
+                            effect: if started > 0 {
+                                Effect::Unknown
+                            } else {
+                                Effect::None
+                            },
+                            content,
+                        },
+                        store,
+                    });
+                }
+                step = sandbox.step() => match step {
+                    codemode::Step::Done(result) => {
+                        // A script may finish while calls it started are still running.
+                        // They are cancelled, but may already have had side effects.
+                        script_cancel.cancel();
+                        let effect = if !in_flight.is_empty()
+                            || (result.status == ToolOutcome::Failed && effect != Effect::None)
+                        {
+                            Effect::Unknown
+                        } else {
+                            effect
+                        };
+                        return Ok(CodemodeOutput {
+                            result: tools::ToolResult {
+                                status: result.status,
+                                effect,
+                                content: result.content,
+                            },
+                            store: result.store,
+                        });
+                    }
+                    codemode::Step::Call(nested_call) => {
+                        started += 1;
+                        let nested_key = idempotency_key.map(|key| format!("{key}/{started}"));
+                        if traced < MAX_NESTED_TRACES {
+                            traced += 1;
+                            let trace = if catalog
+                                .iter()
+                                .find(|tool| tool.name == nested_call.name)
+                                .and_then(|tool| tool.mcp.as_ref())
+                                .is_some()
+                            {
+                                format!(
+                                    "nested {started}: {} key={} args={}",
+                                    nested_call.name,
+                                    nested_key.as_deref().unwrap_or("-"),
+                                    preview(&nested_call.arguments),
+                                )
+                            } else {
+                                format!(
+                                    "nested {started}: {} args={}",
+                                    nested_call.name,
+                                    preview(&nested_call.arguments),
+                                )
+                            };
+                            self.commit(
+                                journal,
+                                agent_id,
+                                Event::ToolOutput {
+                                    call,
+                                    text: trace,
+                                },
+                            )?;
+                        }
+                        let catalog = &catalog;
+                        let servers = servers.as_ref();
+                        let session_id = &session_id;
+                        let script_cancel = &script_cancel;
+                        let arguments = nested_call.arguments.clone();
+                        let name = nested_call.name.clone();
+                        let key = nested_key.clone();
+                        in_flight.push(Box::pin(async move {
+                            let result = self
+                                .run_nested(
+                                    catalog,
+                                    servers,
+                                    session_id,
+                                    env,
+                                    mcp,
+                                    &name,
+                                    &arguments,
+                                    key.as_deref(),
+                                    images,
+                                    script_cancel,
+                                )
+                                .await;
+                            NestedCompletion {
+                                call: nested_call,
+                                result,
+                            }
+                        }));
+                    }
+                },
+                Some(completion) = in_flight.next(), if !in_flight.is_empty() => {
+                    effect = merge_effect(effect, completion.result.effect);
+                    if traced < MAX_NESTED_TRACES {
+                        let status = format!("{:?}", completion.result.status).to_lowercase();
+                        self.commit(
+                            journal,
+                            agent_id,
+                            Event::ToolOutput {
+                                call,
+                                text: format!(
+                                    "nested: {} -> {status}",
+                                    completion.call.name
+                                ),
+                            },
+                        )?;
+                    }
+                    responder.send(&completion.call, &completion.result);
+                }
+            }
+        }
+    }
+
+    /// Dispatch one call made from inside a script. It is validated exactly like a
+    /// model-issued call; the difference is only that it is not a journal tool call.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_nested(
+        &self,
+        tools: &[ToolDecl],
+        servers: Option<&McpServers>,
+        session_id: &str,
+        env: &Environment,
+        mcp: &McpClients,
+        name: &str,
+        arguments: &str,
+        idempotency_key: Option<&str>,
+        images: bool,
+        cancel: &Cancel,
+    ) -> tools::ToolResult {
+        let arguments = match serde_json::from_str::<Value>(arguments) {
+            Ok(arguments) => arguments,
+            Err(error) => {
+                return tools::ToolResult::rejected(format!("arguments are not JSON: {error}"));
+            }
+        };
+        let declaration = tools
+            .iter()
+            .find(|tool| tool.name == name && tool.name != codemode::TOOL_NAME)
+            .cloned();
+        let Some(declaration) = declaration else {
+            return tools::ToolResult::rejected(format!("unknown tool {name:?}"));
+        };
+        if let Err(reason) = session::validate_arguments(&declaration, &arguments) {
+            return tools::ToolResult::rejected(format!("invalid arguments for {name}: {reason}"));
+        }
+        let result = if let Some(binding) = &declaration.mcp {
+            let server = servers
+                .and_then(|servers| servers.get(&binding.server))
+                .expect("journal validates MCP bindings");
+            mcp.call(
+                binding,
+                server,
+                &arguments,
+                mcp::ToolContext {
+                    idempotency_key: idempotency_key.unwrap_or("codemode"),
+                    session_id,
+                    limits: &self.limits,
+                    cancel,
+                },
+            )
+            .await
+        } else {
+            tools::execute(env, tools, name, &arguments, &self.limits, cancel).await
+        };
+        let content = crate::ingress::normalize_all(&result.content, images, &self.limits);
+        tools::ToolResult {
+            status: result.status,
+            effect: result.effect,
+            content,
+        }
     }
 
     fn end_run(&self, journal: &mut Session, agent_id: &str, status: Outcome) -> Result<()> {
@@ -1298,6 +1590,7 @@ impl<F: BackendFactory> Engine<F> {
                     content: vec![Content::text(
                         "interrupted by restart; the command may or may not have run",
                     )],
+                    store: Default::default(),
                     elapsed_ms: None,
                 });
             }
@@ -1382,6 +1675,7 @@ impl<F: BackendFactory> Engine<F> {
                     status: ToolOutcome::Interrupted,
                     effect: Effect::Unknown,
                     content: vec![Content::text(reason.to_string())],
+                    store: Default::default(),
                     elapsed_ms: None,
                 },
             )?;
@@ -1549,13 +1843,80 @@ fn assistant_end(assistant: Seq, status: Outcome, result: Option<&Completion>) -
     }
 }
 
+/// How many nested-call trace lines one script may add to the journal. A script that
+/// calls thousands of tools still runs; the audit trail just stops growing.
+const MAX_NESTED_TRACES: usize = 256;
+
+struct NestedCompletion {
+    call: codemode::NestedCall,
+    result: tools::ToolResult,
+}
+
+struct CodemodeOutput {
+    result: tools::ToolResult,
+    store: std::collections::BTreeMap<String, Option<Value>>,
+}
+
+fn codemode_cancelled(started: usize) -> tools::ToolResult {
+    tools::ToolResult {
+        status: ToolOutcome::Interrupted,
+        effect: if started > 0 {
+            Effect::Unknown
+        } else {
+            Effect::None
+        },
+        content: vec![Content::text(
+            "Script interrupted; nested tool calls may already have run.",
+        )],
+    }
+}
+
+fn preview(arguments: &str) -> String {
+    let mut text: String = arguments
+        .chars()
+        .map(|character| if character == '\n' { ' ' } else { character })
+        .take(200)
+        .collect();
+    if arguments.chars().count() > 200 {
+        text.push_str("...");
+    }
+    text
+}
+
+fn merge_effect(left: Effect, right: Effect) -> Effect {
+    if left == Effect::Unknown || right == Effect::Unknown {
+        Effect::Unknown
+    } else if left == Effect::Applied || right == Effect::Applied {
+        Effect::Applied
+    } else {
+        Effect::None
+    }
+}
+
 fn validate_builtin_tools(tools: &[ToolDecl]) -> Result<()> {
     if tools.iter().any(|tool| tool.mcp.is_some()) {
         return Err(Error::InvalidArgument(
             "register MCP tools through mcp_servers".into(),
         ));
     }
+    if tools.iter().any(|tool| tool.name == codemode::TOOL_NAME) {
+        return Err(Error::InvalidArgument(
+            "codemode is a built-in; enable it with code_mode".into(),
+        ));
+    }
     Ok(())
+}
+
+/// Put the session's tool table into direct or code mode. The codemode declaration is
+/// derived from the other tools, so a snapshot can never advertise a call that is not
+/// in the table.
+fn with_code_mode(mut tools: Vec<ToolDecl>, enabled: bool, limits: &Limits) -> Vec<ToolDecl> {
+    tools.retain(|tool| tool.name != codemode::TOOL_NAME);
+    if enabled {
+        let declaration = codemode::declaration(&tools, limits);
+        tools.push(declaration);
+    }
+    tools
 }
 
 /// Turn the stored `env` JSON plus the workspace into an `EnvSpec`.
