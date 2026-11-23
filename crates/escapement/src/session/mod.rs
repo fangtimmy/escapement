@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use crate::{Error, Limits, Result};
 
 pub use compaction::{compile_compaction, context_tokens, keep_from, should_compact};
-pub use compile::{CompiledRequest, compile};
+pub use compile::{CompiledRequest, compile, compile_at};
 pub use config::{McpBinding, McpServer, McpServers, RequestConfig};
 pub use state::{CompactionInfo, State};
 
@@ -37,7 +37,7 @@ pub type Seq = u64;
 pub const FORMAT_VERSION: u32 = 1;
 
 /// Projection rules version. Bump when `compile` output for the same journal changes.
-pub const COMPILE_VERSION: u32 = 1;
+pub const COMPILE_VERSION: u32 = 2;
 
 /// One journal row.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

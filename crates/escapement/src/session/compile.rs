@@ -4,21 +4,21 @@
 //! capabilities. The rules that are easy to get wrong, and therefore live here and
 //! nowhere else (docs/spec/core.md §5.1–§5.3):
 //!
-//! * An interrupted assistant attempt contributes its **text only**. Reasoning is
-//!   dropped (a truncated reasoning block cannot be legally replayed) and so are its
-//!   tool calls (we never synthesize results for calls that did not run).
+//! * Failed, interrupted and internal compaction attempts are not conversation
+//!   messages. Historical compile v1 kept partial text.
 //! * Images never reach the request un-normalized; an image the model cannot take is
 //!   replaced by a text placeholder instead of failing the run.
 //! * A completed compaction replaces everything before `floor` with one framed
 //!   summary message.
 
-use std::collections::HashMap;
-
 use serde_json::{Map, Value, json};
 
 use crate::{Error, Limits, Result};
 
-use super::{Call, Capabilities, Content, Entry, Event, Outcome, Seq, Session, State, ToolDecl};
+use super::{
+    COMPILE_VERSION, Call, Capabilities, Content, Entry, Event, Outcome, Purpose, Seq, Session,
+    State, ToolDecl,
+};
 
 /// Everything the provider layer needs except the model id and the API key, which
 /// live on the immutable `provider_models` row.
@@ -52,12 +52,68 @@ impl CompiledRequest {
 const COMPACTION_PREFIX: &str = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
 const COMPACTION_SUFFIX: &str = "\n</summary>";
 
-/// Compile a journal prefix and the state replayed from that same prefix. Pass a
-/// prefix ending at `assistant.start.context` to reconstruct a historical request.
+/// Compile a validated journal prefix with the current projection rules.
 pub fn compile(
     journal: &Session,
     capabilities: Capabilities,
     max_output_tokens: u32,
+) -> Result<CompiledRequest> {
+    compile_reply(journal, capabilities, max_output_tokens, false)
+}
+
+/// Rebuild the request for a recorded `assistant.start` using its context and
+/// projection version, rather than the rules in effect today.
+pub fn compile_at(journal: &Session, assistant: Seq) -> Result<CompiledRequest> {
+    let invalid = |reason| Error::Invalid {
+        seq: assistant,
+        reason,
+    };
+    let index = usize::try_from(assistant).map_err(|_| invalid("assistant seq out of range"))?;
+    let Some(Event::AssistantStart {
+        context,
+        purpose,
+        request,
+        ..
+    }) = journal.entries().get(index).map(|entry| &entry.event)
+    else {
+        return Err(invalid("not an assistant start"));
+    };
+    let legacy = match request.compile_version {
+        1 => true,
+        COMPILE_VERSION => false,
+        _ => return Err(invalid("unsupported compile version")),
+    };
+    let prefix = journal.prefix(*context)?;
+    match purpose {
+        Purpose::Reply => compile_reply(
+            &prefix,
+            request.capabilities,
+            request.max_output_tokens,
+            legacy,
+        ),
+        Purpose::Compaction => {
+            let keep_from = journal.entries()[..index]
+                .iter()
+                .rev()
+                .find_map(|entry| match &entry.event {
+                    Event::CompactionStart {
+                        context: source,
+                        keep_from,
+                    } if source == context => Some(*keep_from),
+                    _ => None,
+                })
+                .flatten()
+                .ok_or_else(|| invalid("no recorded compaction cut"))?;
+            super::compaction::compile_summary(&prefix, keep_from, request.capabilities, legacy)
+        }
+    }
+}
+
+fn compile_reply(
+    journal: &Session,
+    capabilities: Capabilities,
+    max_output_tokens: u32,
+    legacy: bool,
 ) -> Result<CompiledRequest> {
     let config = journal.request_config();
     // Code mode replaces the model-facing tool surface with one `codemode` declaration.
@@ -86,6 +142,7 @@ pub fn compile(
             journal.state(),
             capabilities,
             system_message(journal.cwd(), config.instructions),
+            legacy,
         ),
         tools,
         max_output_tokens,
@@ -100,6 +157,7 @@ pub(super) fn project_messages(
     state: &State,
     capabilities: Capabilities,
     system: Value,
+    legacy: bool,
 ) -> Vec<Value> {
     let mut messages = vec![system];
 
@@ -115,7 +173,10 @@ pub(super) fn project_messages(
     }
 
     let floor = state.floor();
-    let mut calls_by_assistant: HashMap<Seq, Vec<Call>> = HashMap::new();
+    let mut batch_calls: Option<(Seq, &[Call])> = None;
+    // The current batch is published only when all its calls have results.
+    let mut batch: Option<(usize, usize)> = None; // (first message, remaining results)
+    let mut trailing_images = Vec::new();
     let mut text = String::new();
     let mut reasoning = String::new();
     let mut open: Option<Seq> = None;
@@ -125,10 +186,10 @@ pub(super) fn project_messages(
             continue;
         }
         match &entry.event {
-            Event::AssistantStart { .. } => {
+            Event::AssistantStart { purpose, .. } => {
                 text.clear();
                 reasoning.clear();
-                open = Some(entry.seq);
+                open = (legacy || *purpose == Purpose::Reply).then_some(entry.seq);
             }
             Event::AssistantDelta {
                 assistant,
@@ -155,13 +216,18 @@ pub(super) fn project_messages(
                 if open != Some(*assistant) {
                     continue;
                 }
+                open = None;
                 let completed = *status == Outcome::Completed;
-                let wire_calls: Vec<&Call> = if completed {
-                    calls_by_assistant.insert(*assistant, calls.clone());
-                    calls.iter().collect()
-                } else {
-                    Vec::new()
-                };
+                if !legacy && !completed {
+                    continue;
+                }
+                let wire_calls: &[Call] = if completed { calls } else { &[] };
+                if !wire_calls.is_empty() {
+                    batch_calls = Some((*assistant, wire_calls));
+                    if !legacy {
+                        batch = Some((messages.len(), wire_calls.len()));
+                    }
+                }
                 let content = if text.is_empty() {
                     Value::Null
                 } else {
@@ -173,7 +239,7 @@ pub(super) fn project_messages(
                 if !wire_calls.is_empty() {
                     message.insert(
                         "tool_calls".into(),
-                        Value::Array(wire_calls.iter().map(|call| wire_call(call)).collect()),
+                        Value::Array(wire_calls.iter().map(wire_call).collect()),
                     );
                 }
                 if completed && capabilities.reasoning && !reasoning.is_empty() {
@@ -184,11 +250,9 @@ pub(super) fn project_messages(
                     && !message.contains_key("reasoning_content")
                 {
                     // Nothing observable happened; keep the projection clean.
-                    open = None;
                     continue;
                 }
                 messages.push(Value::Object(message));
-                open = None;
             }
             Event::UserMessage { content, .. } => {
                 messages.push(json!({
@@ -202,11 +266,14 @@ pub(super) fn project_messages(
                 content,
                 ..
             } => {
-                let wire_id = calls_by_assistant
-                    .get(&call.assistant)
-                    .and_then(|calls| calls.get(call.index))
-                    .map(|call| call.wire_id.clone())
-                    .unwrap_or_else(|| format!("call_{}_{}", call.assistant, call.index));
+                let wire_id = match batch_calls
+                    .filter(|(assistant, _)| *assistant == call.assistant)
+                    .and_then(|(_, calls)| calls.get(call.index))
+                {
+                    Some(call) => call.wire_id.clone(),
+                    None if legacy => format!("call_{}_{}", call.assistant, call.index),
+                    None => continue,
+                };
                 let texts: Vec<&str> = content.iter().filter_map(|part| part.as_text()).collect();
                 let images: Vec<Content> = content
                     .iter()
@@ -235,13 +302,29 @@ pub(super) fn project_messages(
                         "text": format!("Images returned by tool call {wire_id}:"),
                     })];
                     parts.extend(content_parts(&images, capabilities));
-                    messages.push(json!({ "role": "user", "content": parts }));
+                    let message = json!({ "role": "user", "content": parts });
+                    if legacy {
+                        messages.push(message);
+                    } else {
+                        trailing_images.push(message);
+                    }
+                }
+                if let Some((_, remaining)) = &mut batch {
+                    *remaining -= 1;
+                    if *remaining == 0 {
+                        batch = None;
+                        messages.append(&mut trailing_images);
+                    }
                 }
             }
             _ => {}
         }
     }
 
+    // A read during an open tool batch must not expose an unpaired tool call.
+    if let Some((start, _)) = batch {
+        messages.truncate(start);
+    }
     messages
 }
 

@@ -221,7 +221,7 @@ enum Effect { None, Applied, Unknown }   // 副作用语义，见 §7.4
 | `context.compaction.end{summary}` | `user`，外层固定框架，见 §5.3 |
 
 配置与消息是两次独立的查找。配置从目标前缀末尾倒序查找：每一类 change 只取第一条，找齐即停。
-当前请求用 journal head；重建历史请求用 `assistant.start.context`（含该 seq）。
+当前请求用 journal head 和当前 `compile_version`；重建历史请求用 `compile_at`，按 `assistant.start.context`（含该 seq）及记录的投影版本编译。工具图片在整批 `tool` 消息之后投影为 `user` 消息；未结算完整的工具批次不进入当前投影。压缩模型的回复不作为普通对话，只有成功压缩的摘要进入上下文。
 `provider_model.changed` 指向不可变的模型记录；`tools.changed` 总是整份替换，空数组不回退；
 `compaction_prompt.changed` 的 `null` 是一次明确重置。工具表含保留项 `codemode` 时，请求只投影
 这一个声明（§7.1），其余工具仍留在 journal 里供脚本调用。`context_floor` 只裁消息，不裁配置，
@@ -229,14 +229,7 @@ enum Effect { None, Applied, Unknown }   // 副作用语义，见 §7.4
 
 ### 5.2 中断策略（关键规则）
 
-**中断的 assistant 尝试（`status != completed`）：**
-
-- `text` → **保留**进投影。
-- `reasoning` → **丢弃**（截断的 reasoning 无法合法重放；签名块更不可能）。
-- `tool_calls` → **丢弃**，且不为它们补 synthetic result。
-- `text` 为空 ⇒ 整条不进投影。
-
-理由：pi 在 `pi-ai/dist/api/transform-messages.ts` 里对 `error|aborted` 的 assistant 整条跳过，注释写的就是「partial content / reasoning without following item 会触发 API 错误，模型应从最后一个合法状态重试」。我们只放宽 text 一项——text 截断在协议上合法，且能让用户看到"它说到一半"。
+**中断的 assistant 尝试（`status != completed`）仍可通过 journal 查看，但编译 v2 不把它纳入模型上下文。** 这与 pi 跳过 `error|aborted` 消息的行为一致：模型从最后一个合法状态继续，不需要处理半截 reasoning 或 tool call。重建编译 v1 的历史请求时，仍按原规则只保留失败尝试的文本。
 
 不做的：思考摘要、自动重试中断的工具调用。保持简单。
 
@@ -792,7 +785,6 @@ relay：    POST /agents/{id}/deliver（带同一个 delivery_id）
 |---|---|---|---|
 | journal 粒度 | 每条消息落一行，流式中不落 | 逐 delta 落盘（`assistant.delta` / `thinking.delta`） | 会话是唯一事实 + 实时流要能重放；代价是限额（§4.4 两行「我们独有」） |
 | 输入入口 | `steer` / `followUp` / `nextTurn` 直接进 session | delivery 先进 inbox（loop 外），消费时才落 `user.message` | 业务侧要能「已接受未处理」的可观察状态 |
-| 中断 | 中止即整条 assistant 不进投影 | 保留 text、丢弃 reasoning/tool_calls | 用户可见的半句话有价值，reasoning 无法合法重放 |
 | 孤儿 tool call | 补 `No result provided` 的 synthetic 结果 | 整条丢 | v1 无异步工具，不会产生孤儿 |
 | 中断后的连续性 | 无 | 无（明确不做思考摘要） | 保持简单；需要连续性由下一条 user 消息自己带 |
 | 压缩切分 | 可在 turn 内切，配前缀摘要 | 只在 `user.message` 的 seq 上切 | 我们的边界不变量更严，换掉一整类状态 |

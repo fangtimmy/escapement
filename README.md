@@ -19,8 +19,8 @@ Everything else follows from that:
 - every write is a journal append, validated *before* it is persisted, applied in memory
   only after the write succeeds;
 - reads are projections of the journal (messages, status, usage), never a second store;
-- an interrupted assistant keeps its text and drops its reasoning and tool calls, because
-  a half-streamed tool call is not a fact you can act on.
+- interrupted text stays visible in the journal but out of the next model request;
+  a half-streamed tool call is never executed.
 
 ## Shape
 

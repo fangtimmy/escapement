@@ -677,8 +677,23 @@ async fn compaction_replaces_old_history_with_a_summary() {
     let requests = harness.requests.lock().unwrap();
     let last = serde_json::to_string(&requests[requests.len() - 1]["messages"]).unwrap();
     assert!(last.contains("<summary>"));
-    assert!(last.contains("keep going"));
+    assert_eq!(last.matches("keep going").count(), 1);
     assert!(!last.contains("first thing"));
+    let summary_turn = journal
+        .entries()
+        .iter()
+        .find(|entry| {
+            matches!(
+                entry.event,
+                Event::AssistantStart {
+                    purpose: escapement::session::Purpose::Compaction,
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    let rebuilt = escapement::session::compile_at(&journal, summary_turn.seq).unwrap();
+    assert_eq!(rebuilt.to_body("fake", true), requests[2]);
     assert!(last.contains("second thing"));
     assert!(last.contains("third thing"));
 }
@@ -704,7 +719,8 @@ async fn a_failed_compaction_does_not_move_the_floor() {
                 ..Default::default()
             },
             Scripted {
-                fail: true,
+                text: "unfinished summary attempt".into(),
+                finish_override: Some(Some(Finish::Length)),
                 ..Default::default()
             },
             Scripted {
@@ -741,6 +757,7 @@ async fn a_failed_compaction_does_not_move_the_floor() {
     let last = serde_json::to_string(&requests[requests.len() - 1]["messages"]).unwrap();
     assert!(last.contains("first thing"));
     assert!(!last.contains("<summary>"));
+    assert!(!last.contains("unfinished summary attempt"));
 }
 
 #[tokio::test]

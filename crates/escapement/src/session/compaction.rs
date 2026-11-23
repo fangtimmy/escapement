@@ -61,6 +61,15 @@ pub fn compile_compaction(
     keep_from: Seq,
     capabilities: Capabilities,
 ) -> Result<CompiledRequest> {
+    compile_summary(journal, keep_from, capabilities, false)
+}
+
+pub(super) fn compile_summary(
+    journal: &Session,
+    keep_from: Seq,
+    capabilities: Capabilities,
+    legacy: bool,
+) -> Result<CompiledRequest> {
     let entries = journal.entries();
     let limits = journal.limits();
     let cut = entries
@@ -70,7 +79,13 @@ pub fn compile_compaction(
     let config = journal.request_config();
     let system =
         json!({ "role": "system", "content": config.compaction_prompt.unwrap_or(SUMMARIZER) });
-    let mut messages = project_messages(&entries[..cut], journal.state(), capabilities, system);
+    let mut messages = project_messages(
+        &entries[..cut],
+        journal.state(),
+        capabilities,
+        system,
+        legacy,
+    );
     // Trim what the summariser reads so its own prompt fits: long tool dumps are the main
     // reason history stopped fitting in the first place.
     truncate_for_summary(&mut messages);

@@ -3,7 +3,7 @@
 
 use escapement::session::{
     COMPILE_VERSION, Call, CallRef, Capabilities, Content, DeliveryRef, Effect, Event, Finish,
-    Inject, Outcome, Purpose, RequestSnapshot, Session, ToolDecl, ToolOutcome, compile,
+    Inject, Outcome, Purpose, RequestSnapshot, Session, ToolDecl, ToolOutcome, compile, compile_at,
 };
 use escapement::{Error, Limits};
 use serde_json::json;
@@ -77,6 +77,10 @@ fn user(session: &mut Session, text: &str) {
 }
 
 fn start_turn(session: &mut Session, purpose: Purpose) -> u64 {
+    start_turn_version(session, purpose, COMPILE_VERSION)
+}
+
+fn start_turn_version(session: &mut Session, purpose: Purpose, compile_version: u32) -> u64 {
     let config = session.state().config().unwrap();
     let run = session.state().run().unwrap();
     let context = session.last_seq();
@@ -88,7 +92,7 @@ fn start_turn(session: &mut Session, purpose: Purpose) -> u64 {
                 context,
                 config,
                 request: RequestSnapshot {
-                    compile_version: COMPILE_VERSION,
+                    compile_version,
                     provider_model: 1,
                     max_output_tokens: 1024,
                     context_window: 100_000,
@@ -943,7 +947,80 @@ fn compile_maps_roles_and_tools() {
 }
 
 #[test]
-fn an_interrupted_turn_keeps_text_and_drops_reasoning_and_calls() {
+fn a_tool_batch_stays_contiguous_even_when_its_first_result_has_an_image() {
+    let mut session = configured();
+    user(&mut session, "read two files");
+    session
+        .append(Event::RunStart { compact: false }, at())
+        .unwrap();
+    let assistant = start_turn(&mut session, Purpose::Reply);
+    session
+        .append(
+            Event::AssistantEnd {
+                assistant,
+                status: Outcome::Completed,
+                finish: Some(Finish::ToolCalls),
+                calls: ["pic", "note"]
+                    .map(|name| Call {
+                        name: "read".into(),
+                        arguments: json!({ "path": name }),
+                        wire_id: name.into(),
+                    })
+                    .to_vec(),
+                response: Default::default(),
+                elapsed_ms: None,
+            },
+            at(),
+        )
+        .unwrap();
+    for (index, content) in [
+        Content::Image {
+            mime_type: "image/png".into(),
+            data: "AAAA".into(),
+            detail: None,
+        },
+        Content::text("note"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        session
+            .append(
+                Event::ToolEnd {
+                    call: CallRef { assistant, index },
+                    status: ToolOutcome::Completed,
+                    effect: Effect::None,
+                    content: vec![content],
+                    store: Default::default(),
+                    elapsed_ms: None,
+                },
+                at(),
+            )
+            .unwrap();
+        if index == 0 {
+            assert_eq!(compile(&session, caps(), 1024).unwrap().messages.len(), 2);
+        }
+    }
+    let compiled = compile(&session, caps(), 1024).unwrap();
+    assert_eq!(
+        compiled
+            .messages
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["system", "user", "assistant", "tool", "tool", "user"]
+    );
+    assert_eq!(compiled.messages[3]["tool_call_id"], "pic");
+    assert_eq!(compiled.messages[4]["tool_call_id"], "note");
+    assert_eq!(compiled.messages[5]["content"][1]["type"], "image_url");
+    let legacy = start_turn_version(&mut session, Purpose::Reply, 1);
+    let rebuilt = compile_at(&session, legacy).unwrap();
+    assert_eq!(rebuilt.messages[4]["role"], "user");
+    assert_eq!(rebuilt.messages[5]["tool_call_id"], "note");
+}
+
+#[test]
+fn an_interrupted_turn_stays_in_journal_but_not_in_the_current_projection() {
     let mut session = configured();
     user(&mut session, "go");
     session
@@ -1006,7 +1083,10 @@ fn an_interrupted_turn_keeps_text_and_drops_reasoning_and_calls() {
         )
         .unwrap();
 
-    let compiled = compile(&session, caps(), 1024).unwrap();
+    assert!(session.entries().iter().any(|entry| matches!(&entry.event, Event::AssistantDelta { text, .. } if text == "partial answer")));
+    assert_eq!(compile(&session, caps(), 1024).unwrap().messages.len(), 2);
+    let legacy = start_turn_version(&mut session, Purpose::Reply, 1);
+    let compiled = compile_at(&session, legacy).unwrap();
     let message = &compiled.messages[2];
     assert_eq!(message["role"], "assistant");
     assert_eq!(message["content"][0]["text"], "partial answer");
