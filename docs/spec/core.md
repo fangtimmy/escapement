@@ -240,6 +240,8 @@ enum Effect { None, Applied, Unknown }   // 副作用语义，见 §7.4
 
 不做的：思考摘要、自动重试中断的工具调用。保持简单。
 
+模型回复只有明确收到与内容一致的 `stop` 或 `tool_calls` 才可完成；SSE 的 `[DONE]` 和传输 EOF 不是模型结束原因。`length`、未知/失败原因、缺失结束原因、损坏的工具批次都不执行任何调用，已收到的文本与用量仍可供查看。
+
 ### 5.3 预算与压缩
 
 **触发**：`context_tokens > context_window - reserve_tokens`（`reserve_tokens` 默认 16384）。检查只发生在 **run 边界**：有投递待处理、尚未开 run 时，先压缩再开 run。不在 turn 中途、不在工具批次中间压缩——否则摘要会切在一轮里，下一次请求结构就不合法了。

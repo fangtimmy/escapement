@@ -763,28 +763,24 @@ impl<F: BackendFactory> Engine<F> {
 
             match result {
                 Ok(completion) => {
-                    let status = if completion.text.is_empty() && completion.calls.is_empty() {
-                        // Nothing observable happened; record a failed turn rather than a
-                        // "completed" one with no content, which the journal refuses.
-                        Outcome::Failed
-                    } else {
+                    let validation = completion.validate();
+                    let status = if validation.is_ok() {
                         Outcome::Completed
+                    } else {
+                        Outcome::Failed
                     };
-                    let finish = completion.finish.or({
-                        Some(if completion.calls.is_empty() {
-                            Finish::Stop
-                        } else {
-                            Finish::ToolCalls
-                        })
-                    });
-                    let calls = completion.calls.clone();
+                    let calls = if validation.is_ok() {
+                        completion.calls
+                    } else {
+                        Vec::new()
+                    };
                     let end = journal.last_seq() + 1;
                     let events = [Event::AssistantEnd {
                         assistant,
                         status,
-                        finish,
+                        finish: completion.finish,
                         calls: calls.clone(),
-                        response: completion.response.clone(),
+                        response: completion.response,
                         elapsed_ms: None,
                     }];
                     let usage = completion
@@ -802,6 +798,11 @@ impl<F: BackendFactory> Engine<F> {
                         let preview: String = completion.text.chars().take(280).collect();
                         self.store
                             .set_preview(agent_id, end, "assistant", &preview)?;
+                    }
+
+                    if let Err(error) = validation {
+                        self.end_run(&mut journal, agent_id, Outcome::Failed)?;
+                        return Err(error);
                     }
 
                     // 4. Tools, one at a time, each call a journal fact.
@@ -953,13 +954,10 @@ impl<F: BackendFactory> Engine<F> {
                     if calls.is_empty() {
                         // A steer already in the inbox gets the next step even if
                         // the current model reply did not ask for another tool batch.
-                        if status == Outcome::Completed && self.store.has_steering(agent_id)? {
+                        if self.store.has_steering(agent_id)? {
                             continue;
                         }
-                        self.end_run(&mut journal, agent_id, status)?;
-                        if status == Outcome::Failed {
-                            return Err(Error::Upstream("empty completion".into()));
-                        }
+                        self.end_run(&mut journal, agent_id, Outcome::Completed)?;
                     }
                 }
                 Err(Error::Cancelled) => {
@@ -1277,7 +1275,11 @@ impl<F: BackendFactory> Engine<F> {
                 }
             });
             let result = backend.stream(compiled, sink, cancel.clone()).await;
-            let status = if result.is_ok() {
+            let status = if stream_error.is_none()
+                && result
+                    .as_ref()
+                    .is_ok_and(|completion| completion.validate().is_ok())
+            {
                 Outcome::Completed
             } else {
                 Outcome::Interrupted
@@ -1372,6 +1374,9 @@ impl<F: BackendFactory> Engine<F> {
         let summary = result
             .as_ref()
             .ok()
+            .filter(|completion| {
+                completion.finish == Some(Finish::Stop) && completion.calls.is_empty()
+            })
             .map(|completion| completion.text.trim())
             .filter(|text| !text.is_empty() && text.len() <= self.limits.max_summary_bytes);
         let outcome = match (&result, summary) {

@@ -29,6 +29,8 @@ struct Scripted {
     cancel: bool,
     wait_for_cancel: bool,
     release: Option<Arc<tokio::sync::Notify>>,
+    /// Override the normal terminal reason (including a clean EOF without one).
+    finish_override: Option<Option<Finish>>,
     /// Simulate a provider failure.
     fail: bool,
 }
@@ -91,25 +93,24 @@ impl ChatBackend for FakeBackend {
             for chunk in split(&turn.text) {
                 (sink.on_delta)(Delta::Text(chunk.to_string()));
             }
+            let finish = turn.finish_override.unwrap_or_else(|| {
+                Some(if turn.calls.is_empty() {
+                    Finish::Stop
+                } else {
+                    Finish::ToolCalls
+                })
+            });
             Ok(Completion {
                 text: turn.text,
                 reasoning: String::new(),
                 calls: turn.calls,
-                finish: Some(Finish::Stop),
+                finish,
                 usage: Some(UsageReport {
                     input_tokens: turn.prompt_tokens,
                     output_tokens: 7,
                     ..Default::default()
                 }),
                 response: Default::default(),
-            })
-            .map(|completion| Completion {
-                finish: Some(if completion.calls.is_empty() {
-                    Finish::Stop
-                } else {
-                    Finish::ToolCalls
-                }),
-                ..completion
             })
         }
     }
@@ -1224,15 +1225,55 @@ async fn provider_metadata_is_resolved_once_and_reused() {
     let _ = resolve_provider_model; // network path is exercised against a real gateway
 }
 
-#[test]
-fn a_scripted_finish_is_irrelevant_but_the_type_checks() {
-    // Keeps `Finish` imported for the fake backend above without pretending to assert.
-    let _ = [
-        Finish::Stop,
-        Finish::ToolCalls,
-        Finish::Length,
-        Finish::Error,
-    ];
+#[tokio::test]
+async fn incomplete_responses_settle_without_executing_even_valid_calls() {
+    for finish in [
+        None,
+        Some(Finish::Length),
+        Some(Finish::Error),
+        Some(Finish::Stop),
+    ] {
+        let harness = Harness::new(vec![Scripted {
+            text: "partial reply".into(),
+            calls: vec![Call {
+                name: "write".into(),
+                arguments: json!({"path": "never-written", "content": "partial"}),
+                wire_id: "partial-call".into(),
+            }],
+            finish_override: Some(finish),
+            ..Default::default()
+        }])
+        .await;
+        harness.deliver(Inject::Turn, "hi");
+        assert!(matches!(
+            harness.engine.run(&harness.agent).await,
+            Err(Error::Upstream(_))
+        ));
+        let journal = harness.journal();
+        assert!(journal.state().is_boundary());
+        assert!(
+            !std::path::Path::new(journal.cwd())
+                .join("never-written")
+                .exists()
+        );
+        assert!(
+            !journal
+                .entries()
+                .iter()
+                .any(|entry| matches!(entry.event, Event::ToolStart { .. }))
+        );
+        assert!(journal.entries().iter().any(|entry| matches!(
+            &entry.event,
+            Event::AssistantEnd { status: Outcome::Failed, finish: seen, calls, .. }
+                if *seen == finish && calls.is_empty()
+        )));
+        assert!(
+            journal
+                .entries()
+                .iter()
+                .any(|entry| matches!(entry.event, Event::UsageReport { .. }))
+        );
+    }
 }
 
 #[tokio::test]

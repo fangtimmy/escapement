@@ -64,7 +64,8 @@ impl<'a> StreamSink<'a> {
     }
 }
 
-/// One completed assistant turn, as the backend saw it.
+/// A provider response and its explicit termination reason, if one arrived.
+/// A successful transport does not mean generation completed.
 #[derive(Clone, Debug, Default)]
 pub struct Completion {
     pub text: String,
@@ -73,6 +74,34 @@ pub struct Completion {
     pub finish: Option<Finish>,
     pub usage: Option<UsageReport>,
     pub response: crate::session::ResponseMeta,
+}
+
+impl Completion {
+    /// Only a consistent, explicitly terminated response may enter the tool loop.
+    pub(crate) fn validate(&self) -> Result<()> {
+        let reason = match self.finish {
+            Some(Finish::Stop) if !self.calls.is_empty() => "stop response contains tool calls",
+            Some(Finish::Stop) if self.text.is_empty() => "empty completion",
+            Some(Finish::Stop) => return Ok(()),
+            Some(Finish::ToolCalls) if self.calls.is_empty() => "missing tool calls",
+            Some(Finish::ToolCalls) => {
+                let mut ids = std::collections::HashSet::new();
+                if self.calls.iter().all(|call| {
+                    !call.name.trim().is_empty()
+                        && !call.wire_id.trim().is_empty()
+                        && ids.insert(call.wire_id.as_str())
+                        && call.arguments.is_object()
+                }) {
+                    return Ok(());
+                }
+                "malformed tool call batch"
+            }
+            Some(Finish::Length) => "model reached its output limit",
+            Some(Finish::Error) => "provider reported an unsuccessful finish",
+            None => "provider response ended without a finish reason",
+        };
+        Err(Error::Upstream(reason.into()))
+    }
 }
 
 /// The one seam the runtime needs from the network. Implemented for `Gateway` in
@@ -317,9 +346,8 @@ impl ChatBackend for Gateway {
             }
 
             let mut completion = Completion::default();
-            let mut buffer = String::new();
-            let mut calls: std::collections::BTreeMap<usize, (String, String, String)> =
-                std::collections::BTreeMap::new();
+            let mut buffer = Vec::new();
+            let mut calls = std::collections::BTreeMap::new();
             let mut stream = response.bytes_stream();
 
             loop {
@@ -330,18 +358,19 @@ impl ChatBackend for Gateway {
                 };
                 let Some(chunk) = chunk else { break };
                 let chunk = chunk.map_err(|error| Error::Upstream(error.to_string()))?;
-                buffer.push_str(&String::from_utf8_lossy(&chunk));
-                while let Some(index) = buffer.find('\n') {
-                    let line = buffer[..index].trim_end_matches('\r').to_string();
-                    buffer.drain(..index + 1);
-                    if !consume_sse_line(&line, &mut completion, &mut calls, &mut sink)? {
-                        finish_calls(&mut completion, calls);
-                        return Ok(completion);
+                buffer.extend_from_slice(&chunk);
+                if let Some(last) = buffer.iter().rposition(|&byte| byte == b'\n') {
+                    for line in buffer[..last].split(|&byte| byte == b'\n') {
+                        if !consume_sse_line(line, &mut completion, &mut calls, &mut sink)? {
+                            finish_calls(&mut completion, calls);
+                            return Ok(completion);
+                        }
                     }
+                    buffer.drain(..=last);
                 }
             }
-            if !buffer.trim().is_empty() {
-                consume_sse_line(buffer.trim(), &mut completion, &mut calls, &mut sink)?;
+            if !buffer.is_empty() {
+                consume_sse_line(&buffer, &mut completion, &mut calls, &mut sink)?;
             }
             finish_calls(&mut completion, calls);
             Ok(completion)
@@ -351,11 +380,13 @@ impl ChatBackend for Gateway {
 
 /// Feed one SSE line into the accumulator. Returns false on `[DONE]`.
 fn consume_sse_line(
-    line: &str,
+    line: &[u8],
     completion: &mut Completion,
     calls: &mut std::collections::BTreeMap<usize, (String, String, String)>,
     sink: &mut StreamSink<'_>,
 ) -> Result<bool> {
+    let line = std::str::from_utf8(line)
+        .map_err(|error| Error::Upstream(format!("invalid SSE encoding: {error}")))?;
     let Some(payload) = line.strip_prefix("data:") else {
         return Ok(true);
     };
@@ -366,7 +397,11 @@ fn consume_sse_line(
     if payload == "[DONE]" {
         return Ok(false);
     }
-    let chunk: Value = serde_json::from_str(payload)?;
+    let chunk: Value = serde_json::from_str(payload)
+        .map_err(|error| Error::Upstream(format!("invalid SSE data: {error}")))?;
+    if let Some(error) = chunk.get("error").filter(|value| !value.is_null()) {
+        return Err(Error::Upstream(format!("provider stream error: {error}")));
+    }
     if let Some(id) = chunk.get("id").and_then(Value::as_str) {
         completion.response.id = Some(id.to_string());
     }
@@ -413,36 +448,28 @@ fn consume_sse_line(
             }
         }
     }
-    if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
-        completion.finish = Some(match reason {
-            "tool_calls" => Finish::ToolCalls,
-            "length" => Finish::Length,
-            "error" => Finish::Error,
-            _ => Finish::Stop,
-        });
+    if let Some(reason) = finish_reason(choice) {
+        completion.finish = Some(reason);
     }
     Ok(true)
+}
+
+fn finish_reason(choice: &Value) -> Option<Finish> {
+    match choice.get("finish_reason")? {
+        Value::Null => None,
+        Value::String(reason) if reason == "stop" => Some(Finish::Stop),
+        Value::String(reason) if reason == "tool_calls" => Some(Finish::ToolCalls),
+        Value::String(reason) if reason == "length" => Some(Finish::Length),
+        _ => Some(Finish::Error),
+    }
 }
 
 fn finish_calls(
     completion: &mut Completion,
     calls: std::collections::BTreeMap<usize, (String, String, String)>,
 ) {
-    for (index, (wire_id, name, arguments)) in calls {
-        let wire_id = if wire_id.is_empty() {
-            format!(
-                "call_{}/{}",
-                completion.response.id.clone().unwrap_or_default(),
-                index
-            )
-        } else {
-            wire_id
-        };
-        let arguments: Value = if arguments.trim().is_empty() {
-            Value::Object(Default::default())
-        } else {
-            serde_json::from_str(&arguments).unwrap_or(Value::Null)
-        };
+    for (_, (wire_id, name, arguments)) in calls {
+        let arguments = serde_json::from_str(&arguments).unwrap_or(Value::Null);
         completion.calls.push(Call {
             name,
             arguments,
@@ -489,6 +516,10 @@ fn completion_from_message(body: &Value, sink: &mut StreamSink<'_>) -> Completio
     else {
         return completion;
     };
+    if body.get("error").is_some_and(|value| !value.is_null()) {
+        completion.finish = Some(Finish::Error);
+        return completion;
+    }
     if let Some(message) = choice.get("message") {
         if let Some(text) = message.get("content").and_then(Value::as_str) {
             completion.text = text.to_string();
@@ -499,12 +530,12 @@ fn completion_from_message(body: &Value, sink: &mut StreamSink<'_>) -> Completio
             (sink.on_delta)(Delta::Reasoning(reasoning.to_string()));
         }
         if let Some(list) = message.get("tool_calls").and_then(Value::as_array) {
-            for (index, call) in list.iter().enumerate() {
+            for call in list {
                 let wire_id = call
                     .get("id")
                     .and_then(Value::as_str)
-                    .map(|id| id.to_string())
-                    .unwrap_or_else(|| format!("call_{index}"));
+                    .unwrap_or_default()
+                    .to_string();
                 let name = call
                     .pointer("/function/name")
                     .and_then(Value::as_str)
@@ -514,7 +545,7 @@ fn completion_from_message(body: &Value, sink: &mut StreamSink<'_>) -> Completio
                     .pointer("/function/arguments")
                     .and_then(Value::as_str)
                     .and_then(|text| serde_json::from_str(text).ok())
-                    .unwrap_or(Value::Object(Default::default()));
+                    .unwrap_or(Value::Null);
                 completion.calls.push(Call {
                     name,
                     arguments,
@@ -523,11 +554,60 @@ fn completion_from_message(body: &Value, sink: &mut StreamSink<'_>) -> Completio
             }
         }
     }
-    completion.finish = Some(match choice.get("finish_reason").and_then(Value::as_str) {
-        Some("tool_calls") => Finish::ToolCalls,
-        Some("length") => Finish::Length,
-        Some("error") => Finish::Error,
-        _ => Finish::Stop,
-    });
+    completion.finish = finish_reason(choice);
     completion
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn sse_done_is_not_a_finish_reason_and_usage_does_not_clear_one() {
+        let mut sink = StreamSink::new(|_| {});
+        for (terminal, valid) in [(None, false), (Some("stop"), true), (Some("length"), false)] {
+            let mut completion = Completion::default();
+            let mut calls = Default::default();
+            for chunk in [
+                json!({"choices":[{"delta":{"content":"你好"},"finish_reason":null}]}),
+                json!({"choices":[{"delta":{},"finish_reason":terminal}]}),
+                json!({"choices":[],"usage":{"completion_tokens":2}}),
+            ] {
+                let line = format!("data: {chunk}");
+                assert!(
+                    consume_sse_line(line.as_bytes(), &mut completion, &mut calls, &mut sink)
+                        .unwrap()
+                );
+            }
+            assert!(
+                !consume_sse_line(b"data: [DONE]", &mut completion, &mut calls, &mut sink).unwrap()
+            );
+            assert_eq!(completion.validate().is_ok(), valid);
+            assert_eq!(completion.text, "你好");
+            assert_eq!(completion.usage.unwrap().output_tokens, 2);
+        }
+    }
+
+    #[test]
+    fn nonstream_does_not_infer_success_or_replace_malformed_tool_arguments() {
+        let mut sink = StreamSink::new(|_| {});
+        let mut body = json!({"choices":[{
+            "message":{"tool_calls":[{"id":"tc_1","function":{"name":"read","arguments":"{"}}]},
+            "finish_reason":"tool_calls"
+        }]});
+        assert!(
+            completion_from_message(&body, &mut sink)
+                .validate()
+                .is_err()
+        );
+        body["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] = json!("{}");
+        assert!(completion_from_message(&body, &mut sink).validate().is_ok());
+        body["choices"][0]["finish_reason"] = Value::Null;
+        assert!(
+            completion_from_message(&body, &mut sink)
+                .validate()
+                .is_err()
+        );
+    }
 }
