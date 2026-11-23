@@ -27,7 +27,10 @@ use crate::session::{
     self, CallRef, Content, DeliveryRef, Effect, Event, FORMAT_VERSION, Finish, Inject, McpServers,
     Outcome, Purpose, Seq, Session, ToolDecl, ToolOutcome, compile,
 };
-use crate::store::{AgentRow, Cursor, ProviderModelRow, Store, StoredDelivery, UsageTotals};
+use crate::store::{
+    AgentRow, Consumption, Cursor, PendingKind, ProviderModelRow, Store, StoredDelivery,
+    UsageTotals,
+};
 use crate::tools::{self};
 use crate::{Error, Limits, Result};
 
@@ -360,9 +363,11 @@ impl<F: BackendFactory> Engine<F> {
         let _gate = self.lock_idle(agent_id)?;
         let agent = self.agent(agent_id)?;
         if purge {
-            self.store.purge_session(agent_id, &agent.session_id)?;
+            self.store
+                .delete_agent_and_purge(agent_id, &agent.session_id)
+        } else {
+            self.store.delete_agent(agent_id)
         }
-        self.store.delete_agent(agent_id)
     }
 
     /// Prevent the target runner from starting during a synchronous journal mutation.
@@ -444,7 +449,14 @@ impl<F: BackendFactory> Engine<F> {
         let ack = self.enqueue(agent_id, delivery)?;
         if !ack.duplicate {
             match inject {
-                Inject::Turn | Inject::Compact => self.start(agent_id)?,
+                Inject::Turn | Inject::Compact => {
+                    // The acceptance was already committed. Deletion can win the
+                    // subsequent wake race without retroactively rejecting the delivery.
+                    match self.start(agent_id) {
+                        Ok(()) | Err(Error::NotFound) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
                 Inject::Preempt => {
                     let control = self.runners.lock().unwrap().get(agent_id).cloned();
                     if let Some(control) = control {
@@ -462,8 +474,6 @@ impl<F: BackendFactory> Engine<F> {
 
     /// Inbox-only entry point for embedders that drive the engine with `run` themselves.
     pub fn enqueue(&self, agent_id: &str, delivery: Delivery) -> Result<DeliverAck> {
-        // Existence check only; the status is deliberately not read here (see below).
-        self.agent(agent_id)?;
         // A compaction carries no message: the summary is written by the model, at a boundary,
         // from history that already exists.
         if delivery.inject.carries_content() {
@@ -479,42 +489,43 @@ impl<F: BackendFactory> Engine<F> {
         if id.trim().is_empty() {
             return Err(Error::InvalidArgument("empty delivery id".into()));
         }
-        let journal = self.load(agent_id)?;
-        if journal.state().delivered(&id) {
-            return Ok(DeliverAck {
-                delivery_id: id,
-                duplicate: true,
-                position: 0,
-            });
+        for _ in 0..3 {
+            let model = self.store.delivery_model(agent_id)?;
+            let supports_images = if delivery.content.iter().any(Content::is_image)
+                && let Some(id) = model
+            {
+                let row = self.store.get_provider_model(id)?.ok_or(Error::NotFound)?;
+                ModelInfo::from_metadata(&row.metadata).capabilities.images
+            } else {
+                false
+            };
+            let stored = StoredDelivery {
+                id: id.clone(),
+                inject: delivery.inject,
+                content: crate::ingress::normalize_all(
+                    &delivery.content,
+                    supports_images,
+                    &self.limits,
+                ),
+                source: delivery.source.clone(),
+                accepted_at: now(),
+            };
+            if stored.inject.carries_content() {
+                session::check_delivery(&user_event(&stored), &stored.accepted_at, &self.limits)?;
+            }
+            if let Some((duplicate, position)) =
+                self.store.accept_delivery(agent_id, &stored, model)?
+            {
+                return Ok(DeliverAck {
+                    delivery_id: id,
+                    duplicate,
+                    position,
+                });
+            }
         }
-        // Normalize images here, not at compile time: what is stored is what the model
-        // sees, and a model without image input gets a placeholder instead of a 400.
-        let supports_images = self.supports_images(&journal);
-        let content =
-            crate::ingress::normalize_all(&delivery.content, supports_images, &self.limits);
-        let stored = StoredDelivery {
-            id: id.clone(),
-            inject: delivery.inject,
-            content,
-            source: delivery.source,
-            accepted_at: now(),
-        };
-        if stored.inject.carries_content() {
-            session::check_delivery(&user_event(&stored), &stored.accepted_at, &self.limits)?;
-        }
-        let inserted = self.store.enqueue(agent_id, &stored)?;
-        let position = self.store.pending(agent_id, None)?.len() as u64;
-        if inserted {
-            // Touch the agent so list ordering reflects queue activity. Not `set_status`: the
-            // status read above may already be stale — a run could have started in between,
-            // and writing the old value back would report a busy agent as idle.
-            self.store.touch_agent(agent_id)?;
-        }
-        Ok(DeliverAck {
-            delivery_id: id,
-            duplicate: !inserted,
-            position,
-        })
+        Err(Error::Conflict(
+            "agent model changed during delivery".into(),
+        ))
     }
 
     pub fn cancel(&self, agent_id: &str) {
@@ -593,16 +604,6 @@ impl<F: BackendFactory> Engine<F> {
             .set_preview(agent_id, journal.last_seq(), "assistant", &preview)
     }
 
-    /// Does the session's model accept images? Unknown configuration counts as no.
-    fn supports_images(&self, journal: &Session) -> bool {
-        journal
-            .request_config()
-            .provider_model
-            .and_then(|id| self.store.get_provider_model(id).ok().flatten())
-            .map(|row| ModelInfo::from_metadata(&row.metadata).capabilities.images)
-            .unwrap_or(false)
-    }
-
     // ------------------------------------------------------------------- run
 
     /// Wake an idle agent. Reserve its runner synchronously so a following cancel,
@@ -666,17 +667,21 @@ impl<F: BackendFactory> Engine<F> {
             }
             // 1. Open a run when there is work of any kind waiting.
             if journal.state().run().is_none() {
-                let pending = self.store.pending(agent_id, None)?;
-                // A manual compaction is a boundary task, not a turn: it runs here, where a
-                // run may legally start, and the only thing it consumes is itself.
-                if pending
-                    .iter()
-                    .any(|delivery| !delivery.inject.carries_content())
-                {
+                let pending = self.store.pending_batch(
+                    agent_id,
+                    PendingKind::Compaction,
+                    self.limits.max_entry_bytes,
+                )?;
+                if !pending.is_empty() {
                     self.manual_compact(&mut journal, agent_id, &pending, &control.stop)
                         .await?;
                     continue;
                 }
+                let pending = self.store.pending_batch(
+                    agent_id,
+                    PendingKind::Messages,
+                    self.limits.max_entry_bytes,
+                )?;
                 if pending.is_empty() {
                     break;
                 }
@@ -705,10 +710,9 @@ impl<F: BackendFactory> Engine<F> {
                     .await?;
                     self.store.set_status(agent_id, "idle")?;
                 }
-                if !self.inject(&mut journal, agent_id, &pending)? {
+                if !self.inject(&mut journal, agent_id, &pending, true)? {
                     continue;
                 }
-                self.commit(&mut journal, agent_id, Event::RunStart { compact: false })?;
                 self.store.set_status(agent_id, "running")?;
             }
 
@@ -719,10 +723,12 @@ impl<F: BackendFactory> Engine<F> {
                 if control.stop.is_cancelled() {
                     return self.cancel_run(&mut journal, agent_id);
                 }
-                let pending = self
-                    .store
-                    .pending(agent_id, Some(&[Inject::Step, Inject::Preempt]))?;
-                self.inject(&mut journal, agent_id, &pending)?;
+                let pending = self.store.pending_batch(
+                    agent_id,
+                    PendingKind::Steering,
+                    self.limits.max_entry_bytes,
+                )?;
+                self.inject(&mut journal, agent_id, &pending, false)?;
                 control.operation(true)
             };
 
@@ -1439,7 +1445,14 @@ impl<F: BackendFactory> Engine<F> {
         deliveries: &[&str],
         cost: Option<f64>,
     ) -> Result<()> {
-        persist_transition(&self.store, journal, agent_id, events, deliveries, cost)
+        persist_transition(
+            &self.store,
+            journal,
+            agent_id,
+            events,
+            Consumption::AtTail(deliveries),
+            cost,
+        )
     }
 
     fn commit(&self, journal: &mut Session, agent_id: &str, event: Event) -> Result<Seq> {
@@ -1476,40 +1489,42 @@ impl<F: BackendFactory> Engine<F> {
             self.compact(journal, agent_id, &row, &info, keep, &asked, cancel)
                 .await?;
         } else {
-            self.store
-                .append_transition(journal.id(), agent_id, &[], &asked, None)?;
+            self.store.append_transition(
+                journal.id(),
+                agent_id,
+                &[],
+                Consumption::AtTail(&asked),
+                None,
+            )?;
         }
         Ok(())
     }
 
-    /// Merge in acceptance order, splitting at the journal byte limit. Invalid legacy
-    /// deliveries get a terminal journal event rather than poisoning the queue.
+    /// Inject each delivery as its own event, retaining provenance and acceptance order.
+    /// A newly opened run and its input commit together.
     fn inject(
         &self,
         journal: &mut Session,
         agent_id: &str,
         deliveries: &[StoredDelivery],
+        open_run: bool,
     ) -> Result<bool> {
         let at = now();
-        let mut batch: Option<(Event, usize)> = None;
-        let mut ids = Vec::new();
+        let mut events = Vec::new();
+        let mut consumption = Vec::new();
         let mut injected = false;
-        for item in deliveries
-            .iter()
-            .filter(|item| item.inject.carries_content())
-        {
+        for item in deliveries {
             if journal.state().delivered(&item.id) {
                 self.store.consume(agent_id, &item.id)?;
                 continue;
             }
             let event = user_event(item);
-            let size = match session::check_delivery(&event, &at, &self.limits) {
-                Ok(size) => size,
+            let event = match session::check_delivery(&event, &at, &self.limits) {
+                Ok(_) => {
+                    injected = true;
+                    event
+                }
                 Err(error) => {
-                    if let Some((event, _)) = batch.take() {
-                        self.commit_batch(journal, agent_id, [event], &ids)?;
-                        ids.clear();
-                    }
                     let delivery_id = if item.id.len() <= 256 {
                         item.id.clone()
                     } else {
@@ -1519,43 +1534,27 @@ impl<F: BackendFactory> Engine<F> {
                             .collect();
                         format!("sha256:{hash}")
                     };
-                    self.commit_batch(
-                        journal,
-                        agent_id,
-                        [Event::DeliveryRejected {
-                            delivery_id,
-                            reason: error.to_string(),
-                        }],
-                        &[&item.id],
-                    )?;
-                    continue;
+                    Event::DeliveryRejected {
+                        delivery_id,
+                        reason: error.to_string(),
+                    }
                 }
             };
-            // Appending a nonempty JSON array contributes its encoded length minus
-            // one (replace the closing bracket with a comma and append the items).
-            let additional = serde_json::to_vec(&item.content)?.len() - 1;
-            if batch
-                .as_ref()
-                .is_some_and(|(_, bytes)| bytes + additional > self.limits.max_entry_bytes)
-            {
-                let (event, _) = batch.take().unwrap();
-                self.commit_batch(journal, agent_id, [event], &ids)?;
-                ids.clear();
-            }
-            if let Some((Event::UserMessage { content, .. }, bytes)) = &mut batch {
-                let Event::UserMessage { content: more, .. } = event else {
-                    unreachable!()
-                };
-                content.extend(more);
-                *bytes += additional;
-            } else {
-                batch = Some((event, size));
-            }
-            ids.push(item.id.as_str());
-            injected = true;
+            consumption.push((item.id.as_str(), events.len()));
+            events.push(event);
         }
-        if let Some((event, _)) = batch {
-            self.commit_batch(journal, agent_id, [event], &ids)?;
+        if injected && open_run {
+            events.push(Event::RunStart { compact: false });
+        }
+        if !events.is_empty() {
+            persist_transition(
+                &self.store,
+                journal,
+                agent_id,
+                events,
+                Consumption::AtEntry(&consumption),
+                None,
+            )?;
         }
         Ok(injected)
     }
@@ -1580,8 +1579,7 @@ impl<F: BackendFactory> Engine<F> {
                 elapsed_ms: None,
             });
         }
-        // Recover legacy writes (or a crash during a split batch) after input was
-        // consumed but before run.start. Do not reopen an interrupted run itself.
+        // Legacy writes could consume input before run.start. Do not reopen an interrupted run.
         if state.has_input() && state.run().is_none() {
             events.push(Event::RunStart { compact: false });
         }
@@ -1616,11 +1614,11 @@ fn persist_transition(
     journal: &mut Session,
     agent_id: &str,
     events: impl IntoIterator<Item = Event>,
-    deliveries: &[&str],
+    consumption: Consumption<'_>,
     cost: Option<f64>,
 ) -> Result<()> {
     journal.transition(events, now(), |session_id, entries| {
-        store.append_transition(session_id, agent_id, entries, deliveries, cost)
+        store.append_transition(session_id, agent_id, entries, consumption, cost)
     })
 }
 
@@ -1701,7 +1699,7 @@ impl StreamState {
                     assistant: self.assistant,
                     source: None,
                 }],
-                &[],
+                Consumption::AtTail(&[]),
                 None,
             )?;
             self.thinking = Some(journal.last_seq());
@@ -1741,7 +1739,14 @@ impl StreamState {
                 text,
             }
         };
-        persist_transition(store, journal, agent_id, [event], &[], None)
+        persist_transition(
+            store,
+            journal,
+            agent_id,
+            [event],
+            Consumption::AtTail(&[]),
+            None,
+        )
     }
 
     fn finish(
@@ -1762,7 +1767,7 @@ impl StreamState {
                     status,
                     elapsed_ms: None,
                 }],
-                &[],
+                Consumption::AtTail(&[]),
                 None,
             )?;
         }

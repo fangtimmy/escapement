@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS entries (
   body       TEXT NOT NULL,
   PRIMARY KEY (session_id, seq)
 );
+CREATE INDEX IF NOT EXISTS entries_by_kind ON entries (session_id, kind, seq);
 
 CREATE TABLE IF NOT EXISTS inbox (
   agent_id    TEXT NOT NULL,
@@ -82,14 +83,39 @@ CREATE TABLE IF NOT EXISTS inbox (
 /// Bring an existing database up to the current schema. `CREATE TABLE IF NOT EXISTS` does not
 /// add columns, and a journal written by the previous version must still open.
 fn migrate(conn: &Connection) -> Result<()> {
-    let has_column: bool = conn
+    let tx = conn.unchecked_transaction()?;
+    let has_column = tx
         .prepare("SELECT 1 FROM pragma_table_info('inbox') WHERE name = 'consumed_seq'")?
         .exists([])?;
     if !has_column {
-        // Rows already consumed under the old scheme were deleted, so nothing needs backfill:
-        // whatever is left in the table was still pending.
-        conn.execute("ALTER TABLE inbox ADD COLUMN consumed_seq INTEGER", [])?;
+        tx.execute("ALTER TABLE inbox ADD COLUMN consumed_seq INTEGER", [])?;
     }
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS inbox_pending ON inbox (agent_id) WHERE consumed_seq IS NULL;",
+    )?;
+    let schema_version: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if schema_version == 0 {
+        // Older daemons deleted consumed rows. Restore the identities still visible in
+        // history; merged messages cannot recover IDs no longer present in either table.
+        tx.execute_batch(r#"
+            INSERT INTO inbox (agent_id, delivery_id, inject, content, accepted_at, consumed_seq)
+            SELECT agent_id, delivery_id, COALESCE(inject, 'turn'), '[]', at, seq
+            FROM (
+                SELECT s.agent_id, e.at, e.seq, e.kind,
+                       CASE e.kind WHEN 'user.message' THEN json_extract(e.body, '$.event.delivery.id')
+                                   ELSE json_extract(e.body, '$.event.delivery_id') END AS delivery_id,
+                       json_extract(e.body, '$.event.delivery.inject') AS inject
+                FROM entries e JOIN sessions s ON s.id = e.session_id
+                WHERE e.kind IN ('user.message', 'delivery.rejected')
+            ) AS legacy
+            WHERE delivery_id IS NOT NULL
+              AND (kind = 'user.message' OR delivery_id NOT LIKE 'sha256:%')
+            ON CONFLICT (agent_id, delivery_id) DO UPDATE SET
+                consumed_seq = COALESCE(inbox.consumed_seq, excluded.consumed_seq);
+        "#)?;
+        tx.pragma_update(None, "user_version", 1)?;
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -184,6 +210,13 @@ impl Cursor {
             id: id.to_string(),
         })
     }
+}
+
+pub(crate) enum Consumption<'a> {
+    /// Control work settles at the transition's last event (or at 0 for a no-op).
+    AtTail(&'a [&'a str]),
+    /// Each message settles at its own event, indexed within this transition.
+    AtEntry(&'a [(&'a str, usize)]),
 }
 
 pub struct Store {
@@ -372,7 +405,15 @@ impl Store {
 
     /// Destroy a session's journal and its queue. The only destructive operation here, so it
     /// is a separate call rather than a flag on `delete_agent`.
+    pub(crate) fn delete_agent_and_purge(&self, agent_id: &str, session_id: &str) -> Result<()> {
+        self.purge(agent_id, session_id, true)
+    }
+
     pub fn purge_session(&self, agent_id: &str, session_id: &str) -> Result<()> {
+        self.purge(agent_id, session_id, false)
+    }
+
+    fn purge(&self, agent_id: &str, session_id: &str, delete_agent: bool) -> Result<()> {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
         tx.execute(
@@ -381,6 +422,9 @@ impl Store {
         )?;
         tx.execute("DELETE FROM sessions WHERE id = ?1", params![session_id])?;
         tx.execute("DELETE FROM inbox WHERE agent_id = ?1", params![agent_id])?;
+        if delete_agent {
+            tx.execute("DELETE FROM agents WHERE id = ?1", params![agent_id])?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -441,19 +485,18 @@ impl Store {
             session_id,
             agent_id,
             std::slice::from_ref(entry),
-            delivery_ids,
+            Consumption::AtTail(delivery_ids),
             None,
         )
     }
 
-    /// A transition can consume a delivery batch at its final event. With no events,
-    /// it settles a no-op delivery, e.g. manual compaction with no history to cut.
+    /// A vetted transition commits the journal, inbox settlements and accounting together.
     pub(crate) fn append_transition(
         &self,
         session_id: &str,
         agent_id: &str,
         entries: &[Entry],
-        delivery_ids: &[&str],
+        consumption: Consumption<'_>,
         usage_cost: Option<f64>,
     ) -> Result<()> {
         let mut conn = self.lock();
@@ -472,14 +515,29 @@ impl Store {
                 })?;
             account_usage(&tx, agent_id, report, cost)?;
         }
-        let consumed_seq = entries.last().map_or(0, |entry| entry.seq);
-        for delivery_id in delivery_ids {
-            tx.execute(
-                "UPDATE inbox SET consumed_seq = ?3
-                 WHERE agent_id = ?1 AND delivery_id = ?2",
-                params![agent_id, delivery_id, consumed_seq as i64],
-            )?;
+        let mut settle = tx.prepare_cached(
+            "UPDATE inbox SET consumed_seq = ?3
+             WHERE agent_id = ?1 AND delivery_id = ?2 AND consumed_seq IS NULL",
+        )?;
+        match consumption {
+            Consumption::AtTail(ids) => {
+                let seq = entries.last().map_or(0, |entry| entry.seq);
+                for id in ids {
+                    settle.execute(params![agent_id, id, seq as i64])?;
+                }
+            }
+            Consumption::AtEntry(items) => {
+                for &(id, offset) in items {
+                    let entry = entries
+                        .get(offset)
+                        .ok_or_else(|| Error::Store("missing delivery event".into()))?;
+                    if settle.execute(params![agent_id, id, entry.seq as i64])? != 1 {
+                        return Err(Error::Store("delivery is no longer pending".into()));
+                    }
+                }
+            }
         }
+        drop(settle);
         tx.commit()?;
         Ok(())
     }
@@ -571,20 +629,50 @@ impl Store {
 
     /// Enqueue a delivery. Returns false when the id was already queued (idempotent).
     pub fn enqueue(&self, agent_id: &str, delivery: &StoredDelivery) -> Result<bool> {
-        let conn = self.lock();
-        let inserted = conn.execute(
-            "INSERT OR IGNORE INTO inbox (agent_id, delivery_id, inject, content, source, accepted_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                agent_id,
-                delivery.id,
-                inject_str(delivery.inject),
-                serde_json::to_string(&delivery.content)?,
-                delivery.source,
-                delivery.accepted_at,
-            ],
-        )?;
-        Ok(inserted > 0)
+        insert_delivery(
+            &self.lock(),
+            agent_id,
+            delivery,
+            &serde_json::to_string(&delivery.content)?,
+        )
+    }
+
+    pub(crate) fn delivery_model(&self, agent_id: &str) -> Result<Option<i64>> {
+        delivery_model(&self.lock(), agent_id)
+    }
+
+    /// Check that the model used by ingress is still current, and the agent still
+    /// exists. Normalization and serialization do not hold the SQLite lock.
+    pub(crate) fn accept_delivery(
+        &self,
+        agent_id: &str,
+        delivery: &StoredDelivery,
+        model: Option<i64>,
+    ) -> Result<Option<(bool, u64)>> {
+        let json = serde_json::to_string(&delivery.content)?;
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        if delivery_model(&tx, agent_id)? != model {
+            return Ok(None);
+        }
+        let inserted = insert_delivery(&tx, agent_id, delivery, &json)?;
+        if inserted {
+            tx.execute(
+                "UPDATE agents SET updated_at = MAX(updated_at, ?2) WHERE id = ?1",
+                params![agent_id, delivery.accepted_at],
+            )?;
+        }
+        let position = if !inserted && tx.query_row(
+            "SELECT consumed_seq IS NOT NULL FROM inbox WHERE agent_id = ?1 AND delivery_id = ?2",
+            params![agent_id, delivery.id],
+            |row| row.get::<_, bool>(0),
+        )? {
+            0
+        } else {
+            tx.query_row("SELECT COUNT(*) FROM inbox WHERE agent_id = ?1 AND consumed_seq IS NULL", [agent_id], |row| row.get::<_, i64>(0))?
+        };
+        tx.commit()?;
+        Ok(Some((!inserted, position as u64)))
     }
 
     pub(crate) fn is_pending(&self, agent_id: &str, id: &str) -> Result<bool> {
@@ -602,41 +690,67 @@ impl Store {
         Ok(self.lock().prepare("SELECT 1 FROM inbox WHERE agent_id = ?1 AND consumed_seq IS NULL AND inject IN ('step', 'preempt')")?.exists([agent_id])?)
     }
 
+    pub(crate) fn pending_batch(
+        &self,
+        agent_id: &str,
+        kind: PendingKind,
+        max_bytes: usize,
+    ) -> Result<Vec<StoredDelivery>> {
+        self.read_pending(agent_id, Some(kind), max_bytes)
+    }
+
     pub fn pending(
         &self,
         agent_id: &str,
         inject: Option<&[Inject]>,
     ) -> Result<Vec<StoredDelivery>> {
+        let mut deliveries = self.read_pending(agent_id, None, usize::MAX)?;
+        if let Some(allowed) = inject {
+            deliveries.retain(|item| allowed.contains(&item.inject));
+        }
+        Ok(deliveries)
+    }
+
+    fn read_pending(
+        &self,
+        agent_id: &str,
+        kind: Option<PendingKind>,
+        max_bytes: usize,
+    ) -> Result<Vec<StoredDelivery>> {
         let conn = self.lock();
-        let mut stmt = conn.prepare(
+        let filter = match kind {
+            Some(PendingKind::Messages) => " AND inject <> 'compact'",
+            Some(PendingKind::Steering) => " AND inject IN ('step', 'preempt')",
+            Some(PendingKind::Compaction) => " AND inject = 'compact'",
+            None => "",
+        };
+        let statement = format!(
             "SELECT delivery_id, inject, content, source, accepted_at
-             FROM inbox WHERE agent_id = ?1 AND consumed_seq IS NULL ORDER BY rowid ASC",
-        )?;
-        let rows = stmt
-            .query_map(params![agent_id], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                    row.get::<_, String>(4)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+             FROM inbox WHERE agent_id = ?1 AND consumed_seq IS NULL{filter} ORDER BY rowid ASC LIMIT ?2"
+        );
+        let mut stmt = conn.prepare_cached(&statement)?;
+        let mut rows = stmt.query(params![agent_id, if kind.is_some() { 32 } else { -1 }])?;
+        let mut total = 0usize;
         let mut deliveries = Vec::new();
-        for (id, inject_name, content, source, accepted_at) in rows {
-            let kind = parse_inject(&inject_name)?;
-            if let Some(allowed) = inject
-                && !allowed.contains(&kind)
-            {
-                continue;
+        while let Some(row) = rows.next()? {
+            let content = row
+                .get_ref(2)?
+                .as_str()
+                .map_err(|err| Error::Store(err.to_string()))?;
+            total = total.saturating_add(content.len());
+            if !deliveries.is_empty() && total > max_bytes {
+                break;
             }
             deliveries.push(StoredDelivery {
-                id,
-                inject: kind,
-                content: serde_json::from_str(&content)?,
-                source,
-                accepted_at,
+                id: row.get(0)?,
+                inject: parse_inject(
+                    row.get_ref(1)?
+                        .as_str()
+                        .map_err(|err| Error::Store(err.to_string()))?,
+                )?,
+                content: serde_json::from_str(content)?,
+                source: row.get(3)?,
+                accepted_at: row.get(4)?,
             });
         }
         Ok(deliveries)
@@ -737,6 +851,47 @@ impl Store {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PendingKind {
+    Messages,
+    Steering,
+    Compaction,
+}
+
+fn delivery_model(conn: &Connection, agent_id: &str) -> Result<Option<i64>> {
+    conn.query_row(
+        "SELECT (SELECT json_extract(body, '$.event.provider_model') FROM entries
+                  WHERE session_id = a.session_id AND kind = 'provider_model.changed'
+                  ORDER BY seq DESC LIMIT 1)
+         FROM agents a WHERE a.id = ?1",
+        [agent_id],
+        |row| row.get(0),
+    )
+    .optional()?
+    .ok_or(Error::NotFound)
+}
+
+fn insert_delivery(
+    conn: &Connection,
+    agent_id: &str,
+    delivery: &StoredDelivery,
+    content: &str,
+) -> Result<bool> {
+    let inserted = conn.execute(
+        "INSERT INTO inbox (agent_id, delivery_id, inject, content, source, accepted_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (agent_id, delivery_id) DO NOTHING",
+        params![
+            agent_id,
+            delivery.id,
+            inject_str(delivery.inject),
+            content,
+            delivery.source,
+            delivery.accepted_at
+        ],
+    )?;
+    Ok(inserted == 1)
 }
 
 fn inject_str(inject: Inject) -> &'static str {
@@ -938,7 +1093,13 @@ mod tests {
         store.lock().execute_batch("CREATE TRIGGER fail_usage BEFORE UPDATE OF usage_input ON agents BEGIN SELECT RAISE(ABORT, 'forced fault'); END;").unwrap();
         assert!(
             store
-                .append_transition("session", "agent", &entries, &[], Some(0.25))
+                .append_transition(
+                    "session",
+                    "agent",
+                    &entries,
+                    Consumption::AtTail(&[]),
+                    Some(0.25)
+                )
                 .is_err()
         );
         assert!(store.all_entries("session").unwrap().is_empty());
@@ -956,7 +1117,13 @@ mod tests {
             .execute_batch("DROP TRIGGER fail_usage")
             .unwrap();
         store
-            .append_transition("session", "agent", &entries, &[], Some(0.25))
+            .append_transition(
+                "session",
+                "agent",
+                &entries,
+                Consumption::AtTail(&[]),
+                Some(0.25),
+            )
             .unwrap();
         assert_eq!(store.all_entries("session").unwrap().len(), 2);
         store.rewind_session("session", "agent", 0).unwrap();
@@ -991,7 +1158,13 @@ mod tests {
             }),
         };
         let persist = |id: &str, entries: &[Entry]| {
-            store.append_transition(id, "agent", entries, &[&delivery.id], None)
+            store.append_transition(
+                id,
+                "agent",
+                entries,
+                Consumption::AtEntry(&[(&delivery.id, 0)]),
+                None,
+            )
         };
         store.lock().execute_batch("CREATE TRIGGER fail_consumption BEFORE UPDATE OF consumed_seq ON inbox BEGIN SELECT RAISE(ABORT, 'forced fault'); END;").unwrap();
         assert!(
@@ -1029,6 +1202,114 @@ mod tests {
         assert_eq!(replay.state().run(), journal.state().run());
         assert!(journal.state().delivered(&delivery.id));
         assert!(!store.is_pending("agent", &delivery.id).unwrap());
+        let consumed: i64 = store
+            .lock()
+            .query_row(
+                "SELECT consumed_seq FROM inbox WHERE delivery_id = 'd1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(consumed, 1, "the message, not the run start");
+    }
+
+    #[test]
+    fn migration_rebuilds_deduplication_from_the_legacy_message_reference() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        insert_session_row(&conn, "session", "agent", 1, "a").unwrap();
+        insert_entries(
+            &conn,
+            "session",
+            &[Entry {
+                seq: 0,
+                at: "b".into(),
+                event: Event::UserMessage {
+                    content: vec![Content::text("old merged message")],
+                    source: None,
+                    delivery: Some(crate::session::DeliveryRef {
+                        id: "legacy".into(),
+                        inject: Inject::Step,
+                    }),
+                },
+            }],
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        let restored: (String, i64) = conn.query_row("SELECT inject, consumed_seq FROM inbox WHERE agent_id = 'agent' AND delivery_id = 'legacy'", [], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+        assert_eq!(restored, ("step".into(), 0));
+        migrate(&conn).unwrap();
+        let version: u32 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 1);
+    }
+
+    #[test]
+    fn acceptance_rejects_a_stale_model_snapshot_and_a_deleted_agent() {
+        let store = Store::in_memory().unwrap();
+        let agent = AgentRow {
+            id: "agent".into(),
+            session_id: "session".into(),
+            name: "test".into(),
+            cwd: "/tmp".into(),
+            env: Value::Null,
+            status: "idle".into(),
+            created_at: "a".into(),
+            updated_at: "a".into(),
+            preview: None,
+            usage: UsageTotals::default(),
+        };
+        store
+            .create_agent_session(
+                &agent,
+                1,
+                &[Entry {
+                    seq: 0,
+                    at: "a".into(),
+                    event: Event::ProviderModelChanged { provider_model: 1 },
+                }],
+            )
+            .unwrap();
+        let original = store.delivery_model(&agent.id).unwrap();
+        store
+            .append_entry(
+                &agent.session_id,
+                &Entry {
+                    seq: 1,
+                    at: "b".into(),
+                    event: Event::ProviderModelChanged { provider_model: 2 },
+                },
+            )
+            .unwrap();
+        let delivery = StoredDelivery {
+            id: "d1".into(),
+            inject: Inject::Turn,
+            content: vec![Content::text("question")],
+            source: None,
+            accepted_at: "c".into(),
+        };
+        assert_eq!(
+            store
+                .accept_delivery(&agent.id, &delivery, original)
+                .unwrap(),
+            None
+        );
+        assert!(store.pending(&agent.id, None).unwrap().is_empty());
+        assert_eq!(
+            store
+                .accept_delivery(&agent.id, &delivery, Some(2))
+                .unwrap(),
+            Some((false, 1))
+        );
+        store
+            .delete_agent_and_purge(&agent.id, &agent.session_id)
+            .unwrap();
+        assert!(matches!(
+            store.accept_delivery(&agent.id, &delivery, Some(2)),
+            Err(Error::NotFound)
+        ));
+        assert!(store.pending(&agent.id, None).unwrap().is_empty());
     }
 
     #[test]

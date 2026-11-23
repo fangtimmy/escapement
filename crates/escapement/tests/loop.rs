@@ -1724,17 +1724,78 @@ async fn invalid_delivery_is_refused_and_legacy_invalid_delivery_does_not_block_
 }
 
 #[tokio::test]
-async fn delivery_batches_split_at_the_journal_byte_limit() {
+async fn several_deliveries_share_a_run_but_keep_separate_messages_and_origins() {
+    let h = Harness::new(vec![Scripted {
+        text: "ok".into(),
+        ..Default::default()
+    }])
+    .await;
+    for (id, source, text) in [
+        ("d1", "chat", "first"),
+        ("d2", "project", "second"),
+        ("d1", "changed", "duplicate"),
+    ] {
+        let ack = h
+            .engine
+            .enqueue(
+                &h.agent,
+                Delivery {
+                    id: Some(id.into()),
+                    inject: Inject::Turn,
+                    content: vec![Content::text(text)],
+                    source: Some(source.into()),
+                },
+            )
+            .unwrap();
+        assert_eq!(ack.duplicate, source == "changed");
+    }
+    h.run().await;
+    let log = h.journal();
+    let messages: Vec<_> = log
+        .entries()
+        .iter()
+        .filter_map(|entry| match &entry.event {
+            Event::UserMessage {
+                delivery: Some(delivery),
+                source,
+                content,
+            } => Some((
+                delivery.id.as_str(),
+                source.as_deref(),
+                content[0].as_text().unwrap(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        messages,
+        [
+            ("d1", Some("chat"), "first"),
+            ("d2", Some("project"), "second")
+        ]
+    );
+    let requests = h.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let messages = requests[0]["messages"].as_array().unwrap();
+    assert_eq!(messages[1]["content"][0]["text"], "first");
+    assert_eq!(messages[2]["content"][0]["text"], "second");
+}
+
+#[tokio::test]
+async fn delivery_batches_are_bounded_by_queued_payload_bytes() {
     let h = Harness::with_limits(
         100_000,
         Limits {
             max_entry_bytes: 4096,
             ..Default::default()
         },
-        vec![Scripted {
-            text: "ok".into(),
-            ..Default::default()
-        }],
+        vec![
+            Scripted {
+                text: "ok".into(),
+                ..Default::default()
+            };
+            2
+        ],
     )
     .await;
     let a = h.agent_row();
@@ -1761,6 +1822,7 @@ async fn delivery_batches_split_at_the_journal_byte_limit() {
         2
     );
     assert!(h.store.pending(&a.id, None).unwrap().is_empty());
+    assert_eq!(h.requests.lock().unwrap().len(), 2);
 }
 
 #[tokio::test]

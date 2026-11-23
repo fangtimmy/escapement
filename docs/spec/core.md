@@ -346,7 +346,7 @@ enum Inject { Turn, Step, Preempt, Compact }
    - 工具声明 `interruptible: true` → 送达取消信号，`toolcall.end{status: interrupted, effect: Unknown}`，注入。
    - 声明 `interruptible: false` → **降级为 `Step`**，等到批次结算再注入。
 3. 若在**压缩**中收到 `Preempt` → 降级为 `Step`。
-4. 多条投递在同一边界生效时按接受顺序合批；超出单条 journal 大小上限时拆成多条 `user.message`，仍在同一边界注入。
+4. 同一边界可按接受顺序取一批符合条件的投递；每条消息型投递各写一条 `user.message`，保留自己的 `delivery.id`、`source` 和内容。批次受数量和载荷限制，剩余投递保持排队。开新 run 时，首批消息、消费标记和 `run.start` 同事务提交。
 
 core 管理 runner 唤醒和停止。`turn`、`compact` 或显式 `start` 可唤醒空闲会话；`step` / `preempt` 不单独唤醒。
 显式 `cancel` 不启动下一轮，未消费队列留给下一次唤醒。重启后不自动跑 backlog；下一次唤醒时先收尾旧 run，再处理待办。
