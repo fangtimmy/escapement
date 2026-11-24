@@ -1,7 +1,9 @@
 # 压力与稳定性测试
 
 > **2026-11 注**：本文记录的是格式 1 / 格式 2 并存时期的压力测试。格式 1 已退役，
-> 当前只有 `format_version: 2`（完成项 + checkpoint）。下面的格式 1 数字仅作历史对照。
+> 当前只有 `format_version: 2`（完成项 + checkpoint）。下面的格式 1 数字仅作历史对照；
+> 文中出现的旧事件名/旧函数名（如 `assistant.delta`、`context_tokens`）同样只作历史记录，
+> 不是当前 API。
 
 
 这份文档记录一次把核心跑到底的测试：不是"单元测试多一点"，而是用真实网关（deepseek）、
@@ -172,7 +174,7 @@ journal 里只有 1 条 `user.message`，队列里那一行标记为已消费而
 
 ### 3.4 压缩阈值不再落后一轮
 
-`context_tokens` 只信最新一条 `usage.report`（上一轮的真实 prompt），
+当时的 `context_tokens` 只信最新一条 `usage.report`（上一轮的真实 prompt），
 于是一轮内涨 30k 也能把下一请求顶到 312k。现在取
 `max(已观测用量, journal 估算)`：journal 里已经有最新的工具结果，估算不再落后。
 
@@ -222,7 +224,7 @@ cargo run -p escapement-stress -- bigctx --turns 26 --project <源码目录> --d
 cargo run -p escapement-stress -- durability --data-dir /tmp/esc
 
 # 崩溃与幂等探针（会 kill -9 自己启动的守护进程）
-python3 packages/sdk-ts/scripts/probe.py
+uv run python packages/sdk-ts/scripts/probe.py
 ```
 
 `bigctx` 会复用已存在的 `bigctx` agent 并跳过它已经读过的文件，所以可以分批推进，

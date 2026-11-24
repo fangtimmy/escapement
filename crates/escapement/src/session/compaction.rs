@@ -278,7 +278,7 @@ fn file_appendix(entries: &[Entry]) -> String {
 }
 
 /// Rough token count for one entry. Deliberately a heuristic: the authoritative number is
-/// the provider's own `usage`, which `context_tokens` prefers whenever it exists.
+/// the provider's own `usage`, which the request budget prefers whenever it exists.
 pub fn estimate_tokens(event: &Event) -> u32 {
     let bytes = match event {
         Event::UserMessage { content, .. } => content_text_len(content),

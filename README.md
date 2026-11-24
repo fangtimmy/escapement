@@ -30,8 +30,8 @@ crates/escapementd   standalone startup for the same HTTP + SSE router
 crates/stress        load and stability harness (in-process; drives a real gateway)
 docs/spec/core.md    the contract (boundaries, events, invariants, endpoints)
 docs/decisions.md    every choice the spec left open, and what it costs
-docs/stress.md      what broke under load, and what was done about it
-docs/upgrading.md   how hosts that run escapementd (or link the crate) move to a new build
+docs/stress.md       what broke under load, and what was done about it
+docs/upgrading.md    how hosts that run escapementd (or link the crate) move to a new build
 packages/sdk-ts      dependency-free TypeScript client + network load test
 ```
 
