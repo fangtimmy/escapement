@@ -3,67 +3,79 @@
 Escapement 目前是“一个 daemon + HTTP API”，不是发布到 crates.io 的稳定库。升级前先确认
 下游属于哪一类，处理方式不同。
 
+> **这次升级不兼容旧 journal。** 持久格式只剩一种（`format_version: 2`），
+> 旧的 `format_version: 1` 数据库会在打开时被明确拒绝，没有读时翻译，也没有在线转换。
+> 升级前先备份数据目录。
+
 ## 1. 托管 `escapementd` 的项目（cinnamon-reborn、cinnamon-rebuild）
 
-这类项目只通过 HTTP 使用 runtime，**不需要改 Rust 依赖，也不需要迁移自己的数据库**。
+这类项目只通过 HTTP 使用 runtime，**不需要改 Rust 依赖**，但需要处理旧数据。
 
-1. 构建新 daemon：
+1. 停掉下游和它拉起的 daemon。
+2. 备份数据目录（默认 `~/.local/share/escapement` 或 `$ESCAPEMENT_DATA_DIR`）：
+   ```sh
+   cp -a "$ESCAPEMENT_DATA_DIR" "$ESCAPEMENT_DATA_DIR.backup-$(date +%s)"
+   ```
+3. 构建新 daemon：
    ```sh
    cd ~/Projects/escapement
    cargo build --release -p escapementd
    ```
-2. 让下游指向新二进制：设置 `ESCAPEMENT_PATH=~/Projects/escapement/target/release/escapementd`，
-   或把它安装到 `PATH`。如果下游只管理自己启动的子进程，先停掉外部占用同一端口的旧 daemon。
-3. 重启下游。它会重新拉起 daemon；旧 SQLite 在打开时自动迁移（inbox 增加 `target_run`，
-   `user_version` 升到 2），旧 session 仍按记录中的 `format_version: 1` 回放。
-4. 用 `/health` 确认 `supported_format_versions` 包含 `[1, 2]`，再跑一次最短的真实请求，
-   确认模型、MCP 工具和消息落库都正常。
+4. 让下游指向新二进制（`ESCAPEMENT_PATH=...` 或安装到 `PATH`），重启下游。
+5. 如果旧库里还有要继续使用的格式 1 会话：**不要直接用新 daemon 打开**。先用旧 daemon
+   导出需要保留的消息，或接受这些会话不可读。新建的 agent 会自动使用格式 2。
+6. 用 `/health` 确认 `supported_format_versions` 只有 `[2]`，再跑一次最短的真实请求。
 
-已有 agent 的配置是冻结在 journal 里的：升级不会改写它们的工具表、提示词或 journal 格式。
-只有升级后**新建**的 agent 才会应用新默认值。
+已有 agent 的配置冻结在 journal 里；只有升级后**新建**的 agent 才会应用新默认值。
 
 ### 需要留意的默认值变化
 
-- **Code Mode 对新 agent 默认开启。** 如果下游依赖直接工具调用，创建 agent 时显式传
-  `"code_mode": false`；如果要采用新默认，建议显式传 `"code_mode": true`，不要把默认值
-  当成契约。对只声明 `mcp_servers` 的宿主（如 cinnamon-reborn），MCP 工具会作为
-  `codemode` 脚本里的 `tools.<name>` 出现，副作用工具的幂等键仍按嵌套调用逐个分配。
-- **每次有效投递对应一条 `user.message`。** 同 ID 重投仍返回 `duplicate: true`，
-  `delivery.id` / `source` / 内容不再被合并。按旧行为解析 journal 的下游需要适配。
-- **格式 2 是显式 opt-in。** 不传 `format_version` 就是格式 1，`/events`、`/stream`、
-  原地 rewind、`step`/`preempt` 控制面都保持原样。格式 2 会写 `assistant_finished`、
-  不支持原地 rewind，且 `/live` 是无持久游标的临时流；在读取这些事件之前不要开启。
-- **`/health` 只增加字段**（`api_version`、`compile_version`、`supported_format_versions`）。
-  按旧字段解析的客户端无需修改。
+- **所有新 agent 都是格式 2。** 请求里的 `format_version` 仍然接受，但只有 `2` 合法；传 `1`
+  会得到 400 `invalid_argument`（`FormatVersion`），不会静默创建成格式 2。
+- **`assistant.end` 只有完成项。** 不再有 `assistant.delta` / `thinking.*`。文本、reasoning
+  和 tool calls 都在同一条 `event.type: "assistant_finished"` 里。按 `type` 分发，不要按
+  kind 猜字段。
+- **压缩只有 checkpoint。** `context.compaction.start/end` 不再有内层 `compact` run，
+  `keep_from` 必须是 `user.message` 的 seq。失败或中断的 checkpoint 不移动 floor。
+- **控制面统一。** `step` / `preempt` 在所有会话上可用，但必须有打开的 run；否则 409。
+  `POST /agents/{id}/steer` 是 `deliver {inject:"step"}` 的别名。
+- **rewind 复用 seq。** 截断后 `last_seq` 可能变小，游标越过新头部的客户端应重新读
+  `/events`。`delivery.id` 随截断释放，可以重投。
+- **Code Mode 对新 agent 默认开启。** 依赖直接工具调用的宿主显式传 `"code_mode": false`。
+- **`/health` 字段**：`supported_format_versions` 现在只有 `[2]`；其余字段不变。
 
 ### 回滚
 
-新 daemon 打开的旧库可以回滚到旧 daemon，前提是**没有创建过格式 2 session**，也没有依赖
-checkpoint 事件。格式 2 的 journal 事件旧版本无法识别；`target_run` 列本身对旧版本无害。
+新 daemon 写过的库不能回滚到旧 daemon：事件形状和压缩语义都变了。回滚只能连同升级前的
+备份一起回滚。
 
 ## 2. 直接读取 journal 的下游
 
-- 格式 1 的 `assistant.delta` / `assistant.end` 形状没有变；新增的 `delivery.rejected`、
-  `checkpoint.start/end` 只会在相应能力被使用时出现。
-- 格式 2 的 `assistant.end` kind 下是 `event.type: "assistant_finished"`，文本和 reasoning
-  在一条记录里，不再有 delta；读取方必须按 `type` 而不是 kind 分发。
-- 格式 1 的 rewind 可能复用 `seq`；格式 2 的 `seq` 只增不复用。不要把“seq 连续”当成
-  “内容不可变”。
-- `/live` 只用于显示，断流或 `gap` 后必须用 `/events` 或 `/stream` 校正，不能把它当断点续传。
+- 只认 `format_version: 2` 的 `session.created`；遇到 1 报错，不要尝试按旧表解释。
+- `assistant.end` 的正常形态是 `assistant_finished`（`text`、`reasoning`、`calls`）。
+  不存在 delta；`/live` 的临时帧不是 journal。
+- 压缩是 `checkpoint_start` / `checkpoint_end`；`keep_from` 指向一条 `user.message`。
+- rewind 后 `seq` 可能复用。不要拿 `seq` 当不可变身份；需要身份时用 `delivery.id`、
+  `wire_id` 或 `assistant` 引用加会话代次。
+- `/live` 断流或 `gap` 后必须用 `/events` 或 `/stream` 校正，不能当断点续传。
 
 ## 3. 链接 `escapement` crate 的项目
 
-仓库内的 crate 不是稳定 API。这次重构删除了公开的 `Session::plan` / `Session::commit`
-（改用 `Session::append`；批量校验提交在内部 `transition`），`Store::accept_delivery`
-增加目标 run 参数，`Event` 增加 `AssistantFinished`、`CheckpointStart`、`CheckpointEnd`。
-对新格式做穷举匹配的代码需要补分支；只走 HTTP 的项目不受影响。
+这次是破坏性的单格式清理：
 
-## 4. cinnamon-reborn 的实际验收
+- `Event` 删除 `AssistantDelta`、`AssistantEnd`、`ThinkingStart/Delta/End`、
+  `CompactionStart/End`；新增/保留 `AssistantFinished`、`CheckpointStart/End`。
+- `Purpose` 删除；`AssistantStart.purpose` 和 `RunStart.compact` 字段删除。
+- `Session::create_with_format`、`Engine::create_agent_with_format`、
+  `Session::compile_at`、`compile_compaction` / `context_tokens` / `should_compact` /
+  `keep_from` 删除。
+- `Store::accept_delivery` 不再接收 `target_run`；`Store::insert_session` 不再接收
+  format 参数。
+- 对事件做穷举匹配的代码必须按新枚举重写；只走 HTTP 的项目不受影响。
 
-在临时数据目录中用新 daemon 跑过完整链路，后端没有改代码：
+## 4. cinnamon-reborn 的验收（旧记录）
 
-- Router 通过 `codemode` 嵌套调用 `mcp__cinnamon__send_message` 回复，消息落库；
-- 委派 Worker 成功，Worker 同样通过嵌套 MCP 调用发出结果；
-- `SIGKILL` 子进程后下游自动重启 daemon，Router 继续回复；
-- 用 `VACUUM INTO` 复制正在运行的旧 `.escapement` 数据库，新 daemon 直接打开 4 个格式 1
-  session（seq 209–761），`/sessions/{id}/messages` 全部编译成功，原库未被写入。
+上一轮（仍支持格式 1 时）在临时数据目录跑过完整链路：Router 通过 `codemode` 嵌套调用
+`mcp__cinnamon__send_message`，委派 Worker，SIGKILL 后自动重启，`VACUUM INTO` 复制旧库
+直接打开 4 个格式 1 session。**这些格式 1 会话在本次升级后不再可读**，验收改为：新库
+新建格式 2 agent，跑通同样的 Router → Worker → 嵌套 MCP 回复链路，并验证重启后恢复。

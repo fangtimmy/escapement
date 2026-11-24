@@ -115,7 +115,7 @@ struct Entry {
 
 | 事件 | 关键字段 | 何时 |
 |---|---|---|
-| `session.created` | `format_version, id, cwd` | 必须是 seq 0 |
+| `session.created` | `format_version: 2, id, cwd` | 必须是 seq 0 |
 | `provider_model.changed` | `provider_model: RowId` | 边界 |
 | `reasoning.changed` | `effort: Option<String>` | 边界 |
 | `instructions.changed` | `text` | 边界 |
@@ -123,23 +123,18 @@ struct Entry {
 | `compaction_prompt.changed` | `text: string \| null`（`null` 恢复默认） | run 边界 |
 | `user.message` | `content, source?, delivery?` | step 边界 |
 | `delivery.rejected` | `delivery_id, reason`（处置旧库中已入队的坏输入，不投影给模型） | step 边界 |
-| `run.start` | `compact: bool = false` | 边界 |
+| `run.start` | 无字段 | 边界 |
 | `run.end` | `run: Seq, status: Outcome, elapsed_ms?` | 边界 |
-| `assistant.start` | `run, purpose, context: Seq, config: ConfigRefs, request: RequestSnapshot` | turn 开始 |
-| `assistant.delta` | `assistant: Seq, text` | 流式 |
-| `assistant.end` | `assistant, status: Outcome, finish?, calls: Vec<Call>, response: ResponseMeta, elapsed_ms?` | turn 结束 |
-| `thinking.start` | `assistant, source: ReasoningSource` | 流式 |
-| `thinking.delta` | `thinking: Seq, text` | 流式 |
-| `thinking.end` | `thinking, status: Outcome, elapsed_ms?` | 流式 |
+| `assistant.start` | `run, context: Seq, config: ConfigRefs, request: RequestSnapshot` | turn 开始 |
+| `assistant.end` | `assistant, status: Outcome, finish?, text, reasoning, calls: Vec<Call>, response: ResponseMeta` | turn 结束；文本与 reasoning 一次写入 |
 | `usage.report` | `assistant, codec, report, raw` | turn 结束前后 |
 | `toolcall.start` | `call: CallRef {assistant, index}, idempotency_key?`（MCP 调用持有该 key） | 工具批次 |
 | `toolcall.output` | `call: CallRef, text` | 工具执行中（可选） |
 | `toolcall.end` | `call: CallRef, status, effect, content: Vec<Content>, store?（codemode 成功脚本的写入）, elapsed_ms?` | 工具结束（被拒绝的调用可无 start） |
-| `context.compaction.start` | `context: Seq, keep_from: Option<Seq>`（`keep_from` 是一条 `user.message` 的 seq） | 边界 |
-| `context.compaction.end` | `compaction: Seq, status: Outcome, summary: Option<String>, elapsed_ms?` | 边界 |
+| `context.compaction.start` | `context: Seq, keep_from: Seq`（必须是一条 `user.message` 的 seq）, `request: RequestSnapshot` | 边界 |
+| `context.compaction.end` | `checkpoint: Seq, status: Outcome, summary: Option<String>, usage?` | 边界 |
 
 ```rust
-enum Purpose { Reply, Compaction, Summary }
 enum Finish { Stop, ToolCalls, Length, Error }
 enum Effect { None, Applied, Unknown }   // 副作用语义，见 §7.4
 ```
@@ -150,22 +145,20 @@ enum Effect { None, Applied, Unknown }   // 副作用语义，见 §7.4
 
 两个边界，后续不变量都指向它们：
 
-- **step 边界**：没有打开的 assistant / thinking，也没有未结算的工具调用。
+- **step 边界**：没有打开的 assistant，也没有未结算的工具调用。
 - **run 边界**：step 边界，且没有打开的 run 或压缩。
 
 1. `seq == 0` ⇒ 事件必须是 `session.created`，其余一切拒绝。
 2. `seq` 连续；不匹配即拒。
 3. 配置类事件只在 **run 边界** 允许。配置修改只在 runner 空闲时接受，运行中拒绝，不排队；一次修改的 journal 事件原子提交。
 4. `user.message` 只在 **step 边界** 允许；run 可以开着（这就是 step 注入）。
-5. 同一时刻最多一个 `assistant`、一个 `thinking`、一个 `toolcall` 处于打开状态。
-6. `assistant.delta` 的 `assistant` 必须是当前打开者；累计 `generated_bytes` 不超上限。
-7. `thinking.end` 必须先于同 turn 的 `assistant.end`。
-8. `assistant.end{calls}` 里 `index` 从 0 连续，`wire_id` 在全 session 唯一。
-9. 上一个 turn 的 `calls` 必须全部出现对应的 `toolcall.end`，才允许下一个 `assistant.start`（v1 无异步工具，见 §13）。
-10. `run.end` 只在 step 边界允许；`status = completed` 要求该 run 至少有一个完成的 turn，且 `status != completed` 时可以把未完成的 assistant / thinking 记成 `interrupted`。
-11. `run.start` 必须存在至少一条未消费的 `user.message`，除非 `compact: true`。
-12. 压缩只在 run 边界开始，正常路径包含一个 `compact: true` 的内层 run。开始和结束各是一个原子批次；只有已完成的内部 run 才能提交摘要。旧版写到一半的压缩可按 `interrupted` 关闭，不改变 floor。
-13. `session.created.format_version` 必须等于当前版本，否则拒绝打开。
+5. 同一时刻最多一个 `assistant`、一个 `toolcall` 处于打开状态。
+6. `assistant.end{calls}` 里 `index` 从 0 连续，`wire_id` 在全 session 唯一；`status != completed` 时不得携带 reasoning 或 calls。
+7. 上一个 turn 的 `calls` 必须全部出现对应的 `toolcall.end`，才允许下一个 `assistant.start`。
+8. `run.end` 只在 step 边界允许；`status = completed` 要求该 run 至少有一个完成的 turn。
+9. `run.start` 必须存在至少一条未消费的 `user.message`。
+10. 压缩只在 run 边界开始；开始和结束各是一个原子批次。`keep_from` 必须是一条 `user.message`；只有已完成且带摘要的 checkpoint 才能推进 floor，失败或中断不改变 floor。
+11. `session.created.format_version` 必须等于当前版本，否则拒绝打开。
 
 ### 4.4 内容与限额
 
@@ -180,8 +173,7 @@ enum Effect { None, Applied, Unknown }   // 副作用语义，见 §7.4
 | 单行超限 | 返回空 + 可执行建议 | 不给半行、不给空话 |
 | 单张图片（内联） | ≤ 4 MiB 且 ≤ 2000×2000 | 归一化见 §4.5 |
 | 单条 entry 序列化后 | 24 MiB | 硬上限，超出拒绝追加 |
-| 单条 `assistant.delta` | 256 KiB | **我们独有**（流式 journal），防畸形流 |
-| 单个 assistant 生成总量 | 4 MiB | 同上 |
+| 单个 assistant 的文本 + reasoning | 4 MiB | 一次写入 `assistant.end`，防畸形流 |
 | 单次请求总字节 | 32 MiB | 超限报错，不静默丢图 |
 
 **完整输出 spill。** `bash` 输出超限时，完整内容写到 `$DATA_DIR/tool-output/<session_id>/<seq>.log`，结果文本里给出路径。spill 文件**不是事实来源**（journal 才是），可随保留策略清理；路径失效不影响历史可解释性。
@@ -216,7 +208,7 @@ enum Effect { None, Applied, Unknown }   // 副作用语义，见 §7.4
 |---|---|
 | `user.message` | `user`，content 数组（text / image） |
 | `assistant.start..end` | `assistant`，text + tool_calls（若有） |
-| `thinking.*` | `assistant.reasoning_content`（仅在模型声明支持 reasoning 时） |
+| `assistant.end{reasoning}` | `assistant.reasoning_content`（仅在模型声明支持 reasoning 时） |
 | `toolcall.end` | `tool`，`tool_call_id = wire_id` |
 | `context.compaction.end{summary}` | `user`，外层固定框架，见 §5.3 |
 
@@ -229,7 +221,7 @@ enum Effect { None, Applied, Unknown }   // 副作用语义，见 §7.4
 
 ### 5.2 中断策略（关键规则）
 
-**中断的 assistant 尝试（`status != completed`）仍可通过 journal 查看，但编译 v2 不把它纳入模型上下文。** 这与 pi 跳过 `error|aborted` 消息的行为一致：模型从最后一个合法状态继续，不需要处理半截 reasoning 或 tool call。重建编译 v1 的历史请求时，仍按原规则只保留失败尝试的文本。
+**中断的 assistant 尝试（`status != completed`）仍可通过 journal 查看，但不纳入模型上下文。** 这与 pi 跳过 `error|aborted` 消息的行为一致：模型从最后一个合法状态继续，不需要处理半截 reasoning 或 tool call。
 
 不做的：思考摘要、自动重试中断的工具调用。保持简单。
 
@@ -237,55 +229,11 @@ enum Effect { None, Applied, Unknown }   // 副作用语义，见 §7.4
 
 ### 5.3 预算与压缩
 
-**格式 2**：每次模型请求前估算实际投影（包含工具声明及刚完成的工具结果，不使用上次摘要调用的用量）。超过软预算时可在已结算的模型步骤之间写 `checkpoint_start` / `checkpoint_end`；不会另开 `compact` run，不裁待回答的输入，也不切开工具批次。只有成功摘要推进 floor；重新投影仍超过硬预算时明确失败，而不是继续发送或自动重试。手动压缩复用同一个 checkpoint 路径。
-
-**以下是格式 1 的兼容行为。**
-
-**触发**：`context_tokens > context_window - reserve_tokens`（`reserve_tokens` 默认 16384）。检查只发生在 **run 边界**：有投递待处理、尚未开 run 时，先压缩再开 run。不在 turn 中途、不在工具批次中间压缩——否则摘要会切在一轮里，下一次请求结构就不合法了。
-
-**context_tokens 来源**：取两者较大者——最近一条 `usage.report` 的 `input_tokens + cache_read_tokens`（缓存命中的 token 仍是提示的一部分，各家是否计入 `input_tokens` 不一致，所以两者相加，宁高不低），以及 floor 之后 journal 事件的 chars/4 估算。只信用量报告会落后一轮：实测 300k 窗口的模型曾被顶到 312,159 token 才压缩（一轮 3 个 50 KiB 读 ≈ 30k，超过 reserve）。图片每张固定 4096 token 估。
-
-**保留窗口**：`keep_recent_tokens` 默认 20000。最新一轮永远保留，再往旧逐轮扩展直到超预算。**切点必须是某条 `user.message`**，不切开一批工具调用。
-
-**压缩自身的形状（代码强制，规格 §6.2）**：`context.compaction.start` 与 `...end` 之间必须恰好有一个
-`compact:true` 的 run，且该 run 以完成收尾——否则一条手写的摘要就能把历史从投影里永久抹掉；
-`keep_from` 必须落在一条 `user.message` 的 seq 上，否则 floor 落在半轮里，此后每个请求结构都不合法。
-
-**摘要**：一次独立 `Purpose::Compaction` 的 turn，结果写进 `context.compaction.end{summary}`。
-
-- 默认结构：Goal / State / Decisions / Open items / Next step。会话最近一次 `compaction_prompt.changed` 可替换摘要 system prompt，`null` 恢复默认。手动和自动压缩都用它；都不暴露工具。
-- **累进**：请求里带上一份旧摘要（即投影里的 `<summary>` 框架），所以是「保留旧内容 + 合并新信息」；否则每压一次就丢掉更早的历史。
-- 摘要输入是 `[floor, keep_from)` 的常规投影，并做两处裁剪：
-
-  - **不含保留下来的近期轮**（它们不是溢出的原因，再发一遍只会同样超窗）。
-  - **工具结果截到 2000 字符**（尾部注明截掉多少）；长工具输出是溢出的主因，摘要只需要头部里的路径与报错。
-  - 不含工具（`tools` 清空，摘要轮不可能产生副作用）。
-
-- 摘要尾部附上**本段实际碰过的文件**，从 journal 里的 `read` / `write` / `edit` 调用推导（不靠模型记忆）：
-
-  ```text
-  <read-files>
-  - path
-  </read-files>
-  <modified-files>
-  - path
-  </modified-files>
-  ```
-- 投影时摘要带固定框架出现：
-
-  ```text
-  The conversation history before this point was compacted into the following summary:
-
-  <summary>
-  …summary…
-  </summary>
-  ```
-
-**失败**：摘要 turn 报错或产出空文本 ⇒ **不落 checkpoint**（半截摘要绝不能当事实），`status: failed`，floor 不动；本轮照常继续请求，可能超窗，错误原样返回，下一轮再试。
+每次模型请求前估算实际投影（包含工具声明及刚完成的工具结果，不使用上次摘要调用的用量）。超过软预算时可在已结算的模型步骤之间写 `checkpoint_start` / `checkpoint_end`；不会另开 run，不裁待回答的输入，也不切开工具批次。只有成功摘要推进 floor；重新投影仍超过硬预算时明确失败，而不是继续发送或自动重试。手动压缩复用同一个 checkpoint 路径。
 
 `context_floor` 只在 `context.compaction.end{status: completed}` 时推进到 `keep_from`；否则保持不变。
 
-**没有可压缩内容时不压缩**：若 `[floor, keep_from)` 里没有任何 `user.message` / `assistant.delta` / `toolcall.end`，说明整个上下文都在保留窗口内，空摘要只会看起来像保住了历史。
+**没有可压缩内容时不压缩**：若 `[floor, keep_from)` 里没有任何 `user.message` / `assistant.end` / `toolcall.end`，说明整个上下文都在保留窗口内，空摘要只会看起来像保住了历史。
 
 ### 5.4 RequestSnapshot
 
@@ -337,7 +285,7 @@ enum Inject { Turn, Step, Preempt, Compact }
 
 单独一个开关 `POST /agents/{id}/cancel {reason}`：不注入任何内容，直接中止当前 run（`run.end{status: cancelled}`）。
 
-**手动压缩**（`inject: "compact"`）走同一条 inbox：它在 run 边界执行（格式 1 走 `context.compaction.start` → 一个 `compact:true` 的 run → `context.compaction.end`；格式 2 走同一对 checkpoint 事件），用和自动触发**同一套**切点规则（最新一轮永远保留）。因此：
+**手动压缩**（`inject: "compact"`）走同一条 inbox：它在 run 边界执行一对 `context.compaction.start` / `context.compaction.end`，用和自动触发**同一套**切点规则（最新一轮永远保留）。因此：
 
 - 只有一轮历史时没有可摘要的东西，请求会被消费但不产生任何事件、也不调用模型；
 - 压缩完成、失败或取消都以 journal 事件体现（`compaction.end{status}`），业务据此判断；
@@ -721,13 +669,12 @@ relay：    POST /agents/{id}/deliver（带同一个 delivery_id）
 | `api_version` | `/health`、响应头 | HTTP 契约 |
 | schema 版本 | 数据库 | 表结构 |
 
-- 未知 `format_version` ⇒ **拒绝打开**该 session（不猜、不降级）。
-- 新建默认格式 1；HTTP 创建时可选 `format_version: 2`。格式 2 将文本和 reasoning 一次写入 `assistant_finished`（kind 仍为 `assistant.end`），不写入 assistant/thinking delta。`/events` 与 `/stream` 仍只读持久 journal；`/live` 是无 SSE ID 的临时输出，发生 `gap`、断流或重启时读持久事件校正。崩溃时未提交的文本可丢，已写入的开始事件仍会按中断结算。两种格式都支持 `step`/`preempt` 与原地 rewind；rewind 截断 journal，`seq` 是位置而不是身份，截断后可能复用，客户端应按新的 `last_seq` 重新同步。
-- 旧 session 永远可读：`provider_models` 只增不删、`format_version` 记录在 seq 0。
+- 只有一种持久格式：`format_version = 2`。文本与 reasoning 一次写入 `assistant.end`（`event.type: "assistant_finished"`），压缩只写 `context.compaction.start/end`，不写 `assistant.delta` / `thinking.*`。
+- 未知 `format_version` ⇒ **拒绝打开**该 session（不猜、不降级）。旧的格式 1 数据库会得到 `FormatVersion { found: 1, expected: 2 }`；没有读时翻译、没有在线转换。升级前先备份，或让旧会话留在旧版本上导出。
+- `/events` 与 `/stream` 只读持久 journal；`/live` 是无 SSE ID 的临时输出，发生 `gap`、断流或重启时读持久事件校正。崩溃时未提交的文本可丢，已写入的开始事件仍会按中断结算。
+- `step` / `preempt` / 原地 rewind 都可用。rewind 截断 journal，`seq` 是位置而不是身份，截断后可能复用；客户端按新的 `last_seq` 重新同步。`rewind` 也会释放被截断消息占用的 `delivery.id`。
 - 事件枚举的扩展是加性的（新事件类型 = bump `format_version`）；不保留"忽略未知事件"的兼容模式。
-- 迁移策略：单机、测试数据为主，允许**基线重写**（cinnamon 的做法：只保留一份从当前 schema 生成的全量 DDL，旧库不做升级）。写清楚"不做在线迁移"比写一套迁移框架便宜。
-
----
+- 迁移策略：单机、测试数据为主，允许**基线重写**（只保留一份从当前 schema 生成的全量 DDL，旧库不做在线升级）。
 
 ## 13. 延后项（明确不做，别偷偷加）
 
@@ -788,7 +735,7 @@ relay：    POST /agents/{id}/deliver（带同一个 delivery_id）
 
 | 项 | pi | escapement | 理由 |
 |---|---|---|---|
-| journal 粒度 | 每条消息落一行，流式中不落 | 逐 delta 落盘（`assistant.delta` / `thinking.delta`） | 会话是唯一事实 + 实时流要能重放；代价是限额（§4.4 两行「我们独有」） |
+| journal 粒度 | 每条消息落一行，流式中不落 | 每个完成的 assistant 落一行（`assistant.end`），流式中不落 | `/live` 提供临时 delta；持久流只重放完成项，避免 journal 被 token 淹没 |
 | 输入入口 | `steer` / `followUp` / `nextTurn` 直接进 session | delivery 先进 inbox（loop 外），消费时才落 `user.message` | 业务侧要能「已接受未处理」的可观察状态 |
 | 孤儿 tool call | 补 `No result provided` 的 synthetic 结果 | 整条丢 | v1 无异步工具，不会产生孤儿 |
 | 中断后的连续性 | 无 | 无（明确不做思考摘要） | 保持简单；需要连续性由下一条 user 消息自己带 |

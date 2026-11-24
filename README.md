@@ -126,24 +126,25 @@ statuses after a restart, as `escapementd` does. Use `Auth::HostManaged` only wh
 host protects the mounted API itself; `Auth::Bearer` leaves only health public within
 the mount.
 
-## Opt-in completed-item journal
+## Journal
 
-Set `format_version: 2` when creating an agent to persist completed assistant items instead
-of every streamed text/thinking chunk. The durable `/events` and `/stream` still share the
-same sequence. `GET /sessions/{id}/live` sends temporary frames without SSE IDs; after a
+The journal is the only source of truth. Each completed assistant turn is one durable
+`assistant.end` entry (`event.type: "assistant_finished"`) carrying its text, reasoning and
+tool calls together; streamed deltas are never journaled. `/events` and `/stream` read that
+sequence, while `GET /sessions/{id}/live` sends temporary frames without SSE IDs; after a
 `gap` or a reconnect, reconcile with durable events. A crash before settlement may lose
-partial text, not the recorded start of the attempt. Format 1 is still the default.
-Format 2 compacts between settled model steps, including inside a long run; a failed summary
-never replaces existing context. Both formats accept the same control plane: `step`,
-`preempt` and rewind. `step`/`preempt` require an open run (otherwise 409) and are rejected
-rather than carried into the next run. Rewind truncates the journal, so `seq` is a position,
-not an identity: after a head shrink, resume by re-reading `/events` or `/stream`.
-Use `POST /agents/{id}/steer` with `{run, id?, content, source?}` to guide a specific active
-run (`run` is its `run.start` sequence); it is an alias for `deliver {inject:"step"}`. A new
-steer for an ended run conflicts; an accepted but unapplied steer is rejected in the journal
-if that run is cancelled or interrupted. There is no in-place format conversion: old sessions
-stay on format 1, and older daemons cannot replay format 2. The durable `assistant.end` kind is
-unchanged, but format 2 writes `event.type: "assistant_finished"` with its text in that record.
+partial text, not the recorded start of the attempt. The journal compacts between settled
+model steps, including inside a long run; a failed summary never replaces existing context.
+Control is uniform: `step`, `preempt` and rewind all work. `step`/`preempt` require an open
+run (otherwise 409) and are rejected rather than carried into the next run. Rewind truncates
+the journal, so `seq` is a position, not an identity: after a head shrink, resume by
+re-reading `/events` or `/stream`. Use `POST /agents/{id}/steer` with
+`{run, id?, content, source?}` to guide a specific active run (`run` is its `run.start`
+sequence); it is an alias for `deliver {inject:"step"}`. A new steer for an ended run
+conflicts; an accepted but unapplied steer is rejected in the journal if that run is
+cancelled or interrupted. There is exactly one format (`format_version: 2`): journals
+written by older format-1 daemons are refused on open, and older daemons cannot replay this
+one. Back up or export old sessions before upgrading.
 
 ## TypeScript client
 
