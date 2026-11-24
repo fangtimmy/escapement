@@ -14,7 +14,9 @@ use serde_json::{Map, Value, json};
 
 use crate::{Error, Limits, Result};
 
-use super::{Call, Capabilities, Content, Entry, Event, Outcome, Seq, Session, State, ToolDecl};
+use super::{
+    Call, Capabilities, Content, Entry, Event, Finish, Outcome, Seq, Session, State, ToolDecl,
+};
 
 /// Everything the provider layer needs except the model id and the API key, which
 /// live on the immutable `provider_models` row.
@@ -135,6 +137,7 @@ pub(super) fn project_messages(
             Event::AssistantFinished {
                 assistant,
                 status,
+                finish,
                 calls,
                 text,
                 reasoning,
@@ -144,7 +147,10 @@ pub(super) fn project_messages(
                     continue;
                 }
                 open = None;
-                if *status != Outcome::Completed {
+                // A turn truncated by the output limit is real content; projecting it lets
+                // a continuation see where it stopped. Other failed attempts are dropped.
+                let truncated = *status == Outcome::Failed && *finish == Some(Finish::Length);
+                if *status != Outcome::Completed && !truncated {
                     continue;
                 }
                 if !calls.is_empty() {

@@ -5,7 +5,7 @@ use super::{BackendFactory, Engine, control::Operation};
 use serde_json::Value;
 
 use crate::provider::{Cancel, ChatBackend, Completion, Delta, ModelInfo, StreamSink};
-use crate::session::{self, Call, Event, Outcome, Seq, Session};
+use crate::session::{self, Call, Content, Event, Finish, Outcome, Seq, Session};
 use crate::store::ProviderModelRow;
 use crate::{Error, Result};
 
@@ -48,42 +48,58 @@ impl<F: BackendFactory> Engine<F> {
             .await?;
         let backend = self.factory.build(&row)?;
         let run = journal.state().run().expect("run is open");
-        let context = journal.last_seq();
-        let assistant = self.commit(
-            journal,
-            agent_id,
-            Event::AssistantStart {
-                run,
-                context,
-                config,
-                request: snapshot,
-            },
-        )?;
-        let (result, text, reasoning) = self
-            .capture_turn(
-                journal.id(),
-                assistant,
-                &backend,
-                compiled,
-                operation.cancel.clone(),
-            )
-            .await;
-        let preempted = operation.finish();
-        let completion = match result {
-            Ok(completion) => completion,
-            Err(error) => {
+
+        // A model request has no side effects, so a transient transport failure can be
+        // retried. Each attempt is journalled as a failed turn; tools are only dispatched
+        // after a validated completion, never from a retried stream.
+        let mut attempt = 0u32;
+        let (assistant, result) = loop {
+            attempt += 1;
+            let assistant = self.commit(
+                journal,
+                agent_id,
+                Event::AssistantStart {
+                    run,
+                    context: journal.last_seq(),
+                    config,
+                    request: snapshot,
+                },
+            )?;
+            let (result, text, reasoning) = self
+                .capture_turn(
+                    journal.id(),
+                    assistant,
+                    &backend,
+                    compiled.clone(),
+                    operation.cancel.clone(),
+                )
+                .await;
+            match result {
+                Ok(completion) => break (assistant, Ok((completion, text, reasoning))),
+                Err(error) if attempt < MAX_ATTEMPTS && is_transient(&error) => {
+                    self.commit_batch(
+                        journal,
+                        agent_id,
+                        [failed_assistant(assistant, None, text)],
+                        &[],
+                    )?;
+                    retry_delay(attempt).await;
+                }
+                Err(error) => break (assistant, Err((error, text))),
+            }
+        };
+
+        let (completion, text, reasoning) = match result {
+            Ok(value) => value,
+            Err((error, text)) => {
                 let interrupted = matches!(error, Error::Cancelled);
-                let status = if interrupted {
-                    Outcome::Interrupted
+                let event = if interrupted {
+                    interrupted_assistant(assistant, Outcome::Interrupted, text)
                 } else {
-                    Outcome::Failed
+                    failed_assistant(assistant, None, text)
                 };
-                self.commit_batch(
-                    journal,
-                    agent_id,
-                    [interrupted_assistant(assistant, status, text)],
-                    &[],
-                )?;
+                self.commit_batch(journal, agent_id, [event], &[])?;
+                let preempted = operation.finish();
                 return if interrupted && preempted {
                     Ok(Step::Steered)
                 } else {
@@ -92,28 +108,43 @@ impl<F: BackendFactory> Engine<F> {
             }
         };
 
-        let validation = completion.validate();
-        let status = if validation.is_ok() {
-            Outcome::Completed
-        } else {
-            Outcome::Failed
-        };
-        let calls = if validation.is_ok() {
-            completion.calls
-        } else {
-            Vec::new()
-        };
+        if let Err(error) = completion.validate() {
+            // The provider answered, but the answer is not usable as-is. Keep the partial
+            // text and the finish reason, so a length truncation is distinguishable from a
+            // malformed batch, and give a length-truncated turn a bounded continuation.
+            let length = completion.finish == Some(Finish::Length);
+            let (usage, cost) = completion
+                .usage
+                .map(|report| usage_event(assistant, report, &info))
+                .unzip();
+            let mut events = vec![Event::AssistantFinished {
+                assistant,
+                status: Outcome::Failed,
+                finish: completion.finish,
+                text,
+                reasoning: String::new(),
+                calls: Vec::new(),
+                response: completion.response,
+            }];
+            events.extend(usage);
+            if length && operation.continuation() {
+                events.push(continuation_message());
+                self.persist(journal, agent_id, events, &[], cost)?;
+                return Ok(Step::Steered);
+            }
+            self.persist(journal, agent_id, events, &[], cost)?;
+            return Err(error);
+        }
+
+        let preempted = operation.finish();
+        let calls = completion.calls;
         let end = journal.last_seq() + 1;
         let event = Event::AssistantFinished {
             assistant,
-            status,
+            status: Outcome::Completed,
             finish: completion.finish,
             text,
-            reasoning: if validation.is_ok() {
-                reasoning
-            } else {
-                String::new()
-            },
+            reasoning,
             calls: calls.clone(),
             response: completion.response,
         };
@@ -133,7 +164,6 @@ impl<F: BackendFactory> Engine<F> {
             self.store
                 .set_preview(agent_id, end, "assistant", &preview)?;
         }
-        validation?;
         Ok(Step::Reply {
             assistant,
             calls,
@@ -231,6 +261,64 @@ impl<F: BackendFactory> Engine<F> {
             .ok_or(Error::NotFound)?;
         let info = ModelInfo::from_metadata(&row.metadata);
         Ok((row, info))
+    }
+}
+
+/// Attempts per model request, including the first one.
+const MAX_ATTEMPTS: u32 = 3;
+
+/// Transport-level failures worth retrying. Validation failures (`length`, malformed
+/// batches, empty completions) are not: repeating the same request cannot fix them.
+fn is_transient(error: &Error) -> bool {
+    let Error::Upstream(message) = error else {
+        return false;
+    };
+    let message = message.to_ascii_lowercase();
+    [
+        "connection",
+        "timed out",
+        "timeout",
+        "temporarily",
+        "overloaded",
+        "rate limit",
+        "too many requests",
+        "502",
+        "503",
+        "504",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
+}
+
+async fn retry_delay(attempt: u32) {
+    // Exponential backoff with a little jitter so two agents do not retry in lockstep.
+    let base = 250u64 << (attempt.saturating_sub(1));
+    let jitter = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.subsec_nanos() as u64 % 250)
+        .unwrap_or(0);
+    tokio::time::sleep(std::time::Duration::from_millis(base + jitter)).await;
+}
+
+fn failed_assistant(assistant: Seq, finish: Option<Finish>, text: String) -> Event {
+    Event::AssistantFinished {
+        assistant,
+        status: Outcome::Failed,
+        finish,
+        text,
+        reasoning: String::new(),
+        calls: Vec::new(),
+        response: Default::default(),
+    }
+}
+
+fn continuation_message() -> Event {
+    Event::UserMessage {
+        content: vec![Content::text(
+            "Your previous response was cut off by the output limit. Continue exactly where it stopped, without repeating text that was already written.",
+        )],
+        source: Some("output_limit".into()),
+        delivery: None,
     }
 }
 

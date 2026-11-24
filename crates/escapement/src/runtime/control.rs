@@ -1,6 +1,7 @@
 //! Runtime-only cancellation for one runner. A stop belongs to the whole runner;
 //! preemption belongs to just the current interruptible operation.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::{BackendFactory, Engine};
@@ -12,8 +13,15 @@ pub(super) struct RunControl {
     pub(super) stop: Cancel,
     /// Pairs selection of steering input with signaling an active operation.
     pub(super) steering: Mutex<()>,
+    /// Output-limit continuations already requested in the current run.
+    continuations: AtomicU32,
     current: Mutex<Option<Active>>,
 }
+
+/// How many times one run may continue after the model hits its output limit before the
+/// turn is allowed to fail. Two gives a model room to finish a long answer without
+/// turning a runaway generation into an unbounded loop.
+const MAX_CONTINUATIONS: u32 = 2;
 
 struct Active {
     cancel: Cancel,
@@ -22,6 +30,14 @@ struct Active {
 }
 
 impl RunControl {
+    pub(super) fn new_run(&self) {
+        self.continuations.store(0, Ordering::Relaxed);
+    }
+
+    fn continuation(&self) -> bool {
+        self.continuations.fetch_add(1, Ordering::Relaxed) < MAX_CONTINUATIONS
+    }
+
     pub(super) fn operation(&self, preemptible: bool) -> Operation<'_> {
         let mut current = self.current.lock().unwrap();
         let cancel = Cancel::default();
@@ -66,6 +82,10 @@ pub(super) struct Operation<'a> {
 }
 
 impl Operation<'_> {
+    pub(super) fn continuation(&self) -> bool {
+        self.control.continuation()
+    }
+
     pub(super) fn finish(self) -> bool {
         self.control
             .current

@@ -135,6 +135,7 @@ impl<F: BackendFactory> Engine<F> {
         if control.stop.is_cancelled() || !self.inject(journal, agent_id, &pending, true)? {
             return Ok(BoundaryWork::Retry);
         }
+        control.new_run();
         self.store.set_status(agent_id, "running")?;
         Ok(BoundaryWork::RunOpened)
     }

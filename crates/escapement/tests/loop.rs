@@ -33,6 +33,8 @@ struct Scripted {
     finish_override: Option<Option<Finish>>,
     /// Simulate a provider failure.
     fail: bool,
+    /// A provider error with a specific message, for retry classification.
+    fail_with: Option<String>,
 }
 
 type Hook = Arc<dyn Fn(u32) + Send + Sync>;
@@ -86,6 +88,9 @@ impl ChatBackend for FakeBackend {
             }
             if let Some(release) = &turn.release {
                 release.notified().await;
+            }
+            if let Some(message) = &turn.fail_with {
+                return Err(Error::Upstream(message.clone()));
             }
             if turn.fail {
                 return Err(Error::Upstream("scripted failure".into()));
@@ -603,7 +608,10 @@ async fn a_client_supplied_agent_id_is_idempotent() {
     assert!(!created);
     assert_eq!(again.id, first.id);
     assert_eq!(again.session_id, first.session_id);
-    assert_eq!(h.store.all_entries(&first.session_id).unwrap().len(), entries);
+    assert_eq!(
+        h.store.all_entries(&first.session_id).unwrap().len(),
+        entries
+    );
 
     // A different body under the same id still returns the original agent.
     let (different, created) = h
@@ -623,6 +631,162 @@ async fn a_client_supplied_agent_id_is_idempotent() {
         .await
         .unwrap_err();
     assert!(matches!(error, Error::InvalidArgument(_)), "{error:?}");
+}
+
+#[tokio::test]
+async fn a_transient_stream_failure_is_retried() {
+    let h = Harness::new(vec![
+        Scripted {
+            fail_with: Some("provider stream error: connection lost mid-reply".into()),
+            ..Default::default()
+        },
+        Scripted {
+            text: "recovered".into(),
+            ..Default::default()
+        },
+    ])
+    .await;
+    h.deliver(Inject::Turn, "hi");
+    h.run().await;
+    let journal = h.journal();
+    assert_eq!(
+        journal
+            .entries()
+            .iter()
+            .filter(|entry| matches!(entry.event, Event::RunStart { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(
+        journal
+            .entries()
+            .iter()
+            .filter(|entry| matches!(
+                entry.event,
+                Event::AssistantFinished {
+                    status: Outcome::Failed,
+                    ..
+                }
+            ))
+            .count(),
+        1
+    );
+    assert!(matches!(
+        journal.entries().last().unwrap().event,
+        Event::RunEnd {
+            status: Outcome::Completed,
+            ..
+        }
+    ));
+    assert_eq!(h.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_length_truncation_continues_in_the_same_run() {
+    let h = Harness::new(vec![
+        Scripted {
+            text: "part one ".into(),
+            finish_override: Some(Some(Finish::Length)),
+            ..Default::default()
+        },
+        Scripted {
+            text: "part two".into(),
+            ..Default::default()
+        },
+    ])
+    .await;
+    h.deliver(Inject::Turn, "write a lot");
+    h.run().await;
+    let journal = h.journal();
+    assert_eq!(
+        journal
+            .entries()
+            .iter()
+            .filter(|entry| matches!(entry.event, Event::RunStart { .. }))
+            .count(),
+        1
+    );
+    let truncated = journal.entries().iter().any(|entry| {
+        matches!(
+            &entry.event,
+            Event::AssistantFinished {
+                status: Outcome::Failed,
+                finish: Some(Finish::Length),
+                text,
+                ..
+            } if text == "part one "
+        )
+    });
+    assert!(truncated);
+    assert!(journal.entries().iter().any(|entry| matches!(
+        &entry.event,
+        Event::UserMessage { source: Some(source), .. } if source == "output_limit"
+    )));
+    assert!(matches!(
+        journal.entries().last().unwrap().event,
+        Event::RunEnd {
+            status: Outcome::Completed,
+            ..
+        }
+    ));
+    let requests = h.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let second = requests[1].to_string();
+    assert!(second.contains("part one"), "{second}");
+    assert!(
+        second.contains("Continue exactly where it stopped"),
+        "{second}"
+    );
+}
+
+#[tokio::test]
+async fn length_continuations_are_bounded() {
+    let h = Harness::new(
+        (0..4)
+            .map(|_| Scripted {
+                text: "more ".into(),
+                finish_override: Some(Some(Finish::Length)),
+                ..Default::default()
+            })
+            .collect(),
+    )
+    .await;
+    h.deliver(Inject::Turn, "never ends");
+    assert!(h.engine.run(&h.agent).await.is_err());
+    let journal = h.journal();
+    assert_eq!(
+        journal
+            .entries()
+            .iter()
+            .filter(|entry| matches!(
+                entry.event,
+                Event::AssistantFinished {
+                    finish: Some(Finish::Length),
+                    ..
+                }
+            ))
+            .count(),
+        3
+    );
+    assert_eq!(
+        journal
+            .entries()
+            .iter()
+            .filter(|entry| matches!(
+                &entry.event,
+                Event::UserMessage { source: Some(source), .. } if source == "output_limit"
+            ))
+            .count(),
+        2
+    );
+    assert!(matches!(
+        journal.entries().last().unwrap().event,
+        Event::RunEnd {
+            status: Outcome::Failed,
+            ..
+        }
+    ));
+    assert_eq!(h.requests.lock().unwrap().len(), 3);
 }
 
 #[tokio::test]
