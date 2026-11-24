@@ -98,7 +98,7 @@ $ESCAPEMENT_DATA_DIR/
 
 ```rust
 struct Entry {
-    seq: u64,          // 0..n，连续；仅格式 1 的原地 rewind 可能复用
+    seq: u64,          // 0..n，连续；原地 rewind 截断后可能复用（位置，不是身份）
     at: String,        // RFC3339，UTC
     event: Event,      // 严格枚举，deny_unknown_fields
 }
@@ -326,8 +326,7 @@ enum Inject { Turn, Step, Preempt, Compact }
 
 ### 6.2 注入点与退化阶梯
 
-格式 2 的 `deliver` 接收 `turn` 和 `compact`；使用 `POST /agents/{id}/steer` 投递引导。
-请求体为 `{run, id?, content, source?}`，其中 `run` 是目标 `run.start` 的 seq。引导只在目标 run 的安全边界应用，不中断当前请求或工具；目标已结束时新投递返回 409，同 ID 同目标重投仍去重。若接受后目标先取消或因重启结束，写入 `delivery.rejected` 而不是传到下一 run。下表是格式 1 的兼容控制面。
+`deliver` 在所有格式上接收 `turn`、`step`、`preempt`、`compact`。`step`/`preempt` 只在有打开 run 时接受：没有 run 返回 409，不排队到下一次 run。`POST /agents/{id}/steer` 是 `step` 的别名，请求体为 `{run, id?, content, source?}`，其中 `run` 必须等于当前 `run.start` 的 seq。引导只在安全边界应用，不中断当前请求或工具；目标已结束时返回 409，同 ID 重投仍去重。若接受后目标先取消或因重启结束，写入 `delivery.rejected` 而不是传到下一 run。下表是统一的控制面。
 
 | 注入点 | 语义 | 与 cinnamon/pi 对应 |
 |---|---|---|
@@ -338,9 +337,7 @@ enum Inject { Turn, Step, Preempt, Compact }
 
 单独一个开关 `POST /agents/{id}/cancel {reason}`：不注入任何内容，直接中止当前 run（`run.end{status: cancelled}`）。
 
-**手动压缩**（`inject: "compact"`）走同一条 inbox：它在 run 边界执行（`context.compaction.start` →
-一个 `compact:true` 的 run → `context.compaction.end`），用和自动触发**同一套** `keep_from` 规则
-（最新一轮永远保留）。因此：
+**手动压缩**（`inject: "compact"`）走同一条 inbox：它在 run 边界执行（格式 1 走 `context.compaction.start` → 一个 `compact:true` 的 run → `context.compaction.end`；格式 2 走同一对 checkpoint 事件），用和自动触发**同一套**切点规则（最新一轮永远保留）。因此：
 
 - 只有一轮历史时没有可摘要的东西，请求会被消费但不产生任何事件、也不调用模型；
 - 压缩完成、失败或取消都以 journal 事件体现（`compaction.end{status}`），业务据此判断；
@@ -725,7 +722,7 @@ relay：    POST /agents/{id}/deliver（带同一个 delivery_id）
 | schema 版本 | 数据库 | 表结构 |
 
 - 未知 `format_version` ⇒ **拒绝打开**该 session（不猜、不降级）。
-- 新建默认格式 1；HTTP 创建时可选 `format_version: 2`。格式 2 将文本和 reasoning 一次写入 `assistant_finished`（kind 仍为 `assistant.end`），不写入 assistant/thinking delta。`/events` 与 `/stream` 仍只读持久 journal；`/live` 是无 SSE ID 的临时输出，发生 `gap`、断流或重启时读持久事件校正。崩溃时未提交的文本可丢，已写入的开始事件仍会按中断结算。格式 2 不支持原地 rewind。
+- 新建默认格式 1；HTTP 创建时可选 `format_version: 2`。格式 2 将文本和 reasoning 一次写入 `assistant_finished`（kind 仍为 `assistant.end`），不写入 assistant/thinking delta。`/events` 与 `/stream` 仍只读持久 journal；`/live` 是无 SSE ID 的临时输出，发生 `gap`、断流或重启时读持久事件校正。崩溃时未提交的文本可丢，已写入的开始事件仍会按中断结算。两种格式都支持 `step`/`preempt` 与原地 rewind；rewind 截断 journal，`seq` 是位置而不是身份，截断后可能复用，客户端应按新的 `last_seq` 重新同步。
 - 旧 session 永远可读：`provider_models` 只增不删、`format_version` 记录在 seq 0。
 - 事件枚举的扩展是加性的（新事件类型 = bump `format_version`）；不保留"忽略未知事件"的兼容模式。
 - 迁移策略：单机、测试数据为主，允许**基线重写**（cinnamon 的做法：只保留一份从当前 schema 生成的全量 DDL，旧库不做升级）。写清楚"不做在线迁移"比写一套迁移框架便宜。

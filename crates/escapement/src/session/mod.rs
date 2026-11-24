@@ -704,7 +704,7 @@ impl Session {
                 initial = Some(entry);
             } else if matches!(
                 &entry.event,
-                Event::RunEnd { .. } | Event::CompactionEnd { .. }
+                Event::RunEnd { .. } | Event::CompactionEnd { .. } | Event::CheckpointEnd { .. }
             ) {
                 points.push((entry, "turn"));
             }

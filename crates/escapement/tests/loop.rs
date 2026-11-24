@@ -93,7 +93,7 @@ impl ChatBackend for FakeBackend {
             for chunk in split(&turn.text) {
                 (sink.on_delta)(Delta::Text(chunk.to_string()));
             }
-            let finish = turn.finish_override.unwrap_or_else(|| {
+            let finish = turn.finish_override.unwrap_or({
                 Some(if turn.calls.is_empty() {
                     Finish::Stop
                 } else {
@@ -216,6 +216,22 @@ impl Harness {
         limits: Limits,
         script: Vec<Scripted>,
     ) -> Harness {
+        Harness::with_format(context_window, images, limits, script, 1).await
+    }
+
+    /// The same harness on the completed-item journal, where steering and rewind must
+    /// behave identically.
+    async fn new_v2(script: Vec<Scripted>) -> Harness {
+        Harness::with_format(100_000, false, Limits::default(), script, 2).await
+    }
+
+    async fn with_format(
+        context_window: u32,
+        images: bool,
+        limits: Limits,
+        script: Vec<Scripted>,
+        format: u32,
+    ) -> Harness {
         let dir = std::env::temp_dir().join(format!(
             "escapement-test-{}-{}",
             std::process::id(),
@@ -241,18 +257,21 @@ impl Harness {
             &dir,
         ));
         let agent = engine
-            .create_agent(CreateAgent {
-                name: "test".into(),
-                instructions: "You are a test agent.".into(),
-                provider_model,
-                reasoning: None,
-                tools: None,
-                code_mode: Some(false),
-                mcp_servers: Default::default(),
-                compaction_prompt: None,
-                cwd: Some(dir.join("workspace").display().to_string()),
-                environment: None,
-            })
+            .create_agent_with_format(
+                CreateAgent {
+                    name: "test".into(),
+                    instructions: "You are a test agent.".into(),
+                    provider_model,
+                    reasoning: None,
+                    tools: None,
+                    code_mode: Some(false),
+                    mcp_servers: Default::default(),
+                    compaction_prompt: None,
+                    cwd: Some(dir.join("workspace").display().to_string()),
+                    environment: None,
+                },
+                format,
+            )
             .await
             .unwrap();
         Harness {

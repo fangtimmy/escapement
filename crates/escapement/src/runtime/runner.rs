@@ -100,16 +100,7 @@ impl<F: BackendFactory> Engine<F> {
                     self.end_run(&mut journal, agent_id, Outcome::Cancelled)?;
                     return Err(Error::Cancelled);
                 }
-                let steering = if journal.state().format_version()
-                    == session::COMPLETED_FORMAT_VERSION
-                {
-                    !self
-                        .store
-                        .pending_target_ids(agent_id, journal.state().run().expect("run is open"))?
-                        .is_empty()
-                } else {
-                    self.store.has_steering(agent_id)?
-                };
+                let steering = self.store.has_steering(agent_id)?;
                 if !steering {
                     self.end_run(&mut journal, agent_id, Outcome::Completed)?;
                 }
@@ -123,6 +114,9 @@ impl<F: BackendFactory> Engine<F> {
         agent_id: &str,
         control: &RunControl,
     ) -> Result<BoundaryWork> {
+        // No run is open, so queued steering has lost its target. Discard it here, under
+        // the same gate that accepts it, instead of injecting it into the next run.
+        self.reject_pending_steering(journal, agent_id, control)?;
         let budget = self.limits.max_entry_bytes;
         let manual = self
             .store
@@ -163,6 +157,36 @@ impl<F: BackendFactory> Engine<F> {
         Ok(BoundaryWork::RunOpened)
     }
 
+    fn reject_pending_steering(
+        &self,
+        journal: &mut Session,
+        agent_id: &str,
+        control: &RunControl,
+    ) -> Result<()> {
+        let _gate = control.steering.lock().unwrap();
+        let ids = self.store.pending_steering_ids(agent_id)?;
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let events: Vec<_> = ids
+            .iter()
+            .map(|id| super::rejected_steer(id, "target run ended before applying steering"))
+            .collect();
+        let consumption: Vec<_> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (id.as_str(), i))
+            .collect();
+        super::persist_transition(
+            &self.store,
+            journal,
+            agent_id,
+            events,
+            crate::store::Consumption::AtEntry(&consumption),
+            None,
+        )
+    }
+
     fn start_step<'a>(
         &self,
         journal: &mut Session,
@@ -174,11 +198,7 @@ impl<F: BackendFactory> Engine<F> {
         if control.stop.is_cancelled() {
             return Ok(None);
         }
-        let kind = if journal.state().format_version() == session::COMPLETED_FORMAT_VERSION {
-            PendingKind::Target(journal.state().run().expect("run is open"))
-        } else {
-            PendingKind::Steering
-        };
+        let kind = PendingKind::Steering;
         let pending = self
             .store
             .pending_batch(agent_id, kind, self.limits.max_entry_bytes)?;
@@ -192,34 +212,28 @@ impl<F: BackendFactory> Engine<F> {
         let Some(run) = journal.state().run() else {
             return Ok(());
         };
-        let end = Event::RunEnd {
-            run,
-            status,
-            elapsed_ms: None,
-        };
-        if journal.state().format_version() == session::FORMAT_VERSION {
-            self.commit(journal, agent_id, end)?;
-        } else {
-            let ids = self.store.pending_target_ids(agent_id, run)?;
-            let consumption: Vec<_> = ids
-                .iter()
-                .enumerate()
-                .map(|(i, id)| (id.as_str(), i))
-                .collect();
-            let events = ids
-                .iter()
-                .map(|id| super::rejected_steer(id, "target run ended before applying steering"))
-                .chain([end]);
-            super::persist_transition(
-                &self.store,
-                journal,
-                agent_id,
-                events,
-                crate::store::Consumption::AtEntry(&consumption),
-                None,
-            )?;
-        }
-        Ok(())
+        let ids = self.store.pending_steering_ids(agent_id)?;
+        let consumption: Vec<_> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (id.as_str(), i))
+            .collect();
+        let events = ids
+            .iter()
+            .map(|id| super::rejected_steer(id, "target run ended before applying steering"))
+            .chain([Event::RunEnd {
+                run,
+                status,
+                elapsed_ms: None,
+            }]);
+        super::persist_transition(
+            &self.store,
+            journal,
+            agent_id,
+            events,
+            crate::store::Consumption::AtEntry(&consumption),
+            None,
+        )
     }
 
     fn cancel_run(

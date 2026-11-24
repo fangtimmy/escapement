@@ -452,19 +452,6 @@ impl Store {
     pub fn rewind_session(&self, session_id: &str, agent_id: &str, to_seq: u64) -> Result<usize> {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
-        if tx
-            .query_row(
-                "SELECT format_version FROM sessions WHERE id = ?1",
-                [session_id],
-                |row| row.get::<_, u32>(0),
-            )
-            .optional()?
-            == Some(crate::session::COMPLETED_FORMAT_VERSION)
-        {
-            return Err(Error::Conflict(
-                "format 2 sessions cannot be rewound in place".into(),
-            ));
-        }
         let removed = tx.execute(
             "DELETE FROM entries WHERE session_id = ?1 AND seq > ?2",
             params![session_id, to_seq as i64],
@@ -668,7 +655,6 @@ impl Store {
         agent_id: &str,
         delivery: &StoredDelivery,
         model: Option<i64>,
-        target_run: Option<(u64, bool)>,
     ) -> Result<Option<(bool, u64)>> {
         let json = serde_json::to_string(&delivery.content)?;
         let mut conn = self.lock();
@@ -676,33 +662,8 @@ impl Store {
         if delivery_model(&tx, agent_id)? != model {
             return Ok(None);
         }
-        if let Some((target, runner_present)) = target_run {
-            let existing: Option<Option<i64>> = tx
-                .query_row(
-                    "SELECT target_run FROM inbox WHERE agent_id = ?1 AND delivery_id = ?2",
-                    params![agent_id, delivery.id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            match existing {
-                Some(Some(seen)) if seen == target as i64 => {}
-                Some(_) => {
-                    return Err(Error::Conflict(
-                        "delivery id belongs to a different target".into(),
-                    ));
-                }
-                None if runner_present && open_run(&tx, agent_id)? == Some(target) => {}
-                None => return Err(Error::Conflict("target run is no longer active".into())),
-            }
-        }
         let inserted = insert_delivery(&tx, agent_id, delivery, &json)?;
         if inserted {
-            if let Some((run, _)) = target_run {
-                tx.execute(
-                    "UPDATE inbox SET target_run = ?3 WHERE agent_id = ?1 AND delivery_id = ?2",
-                    params![agent_id, delivery.id, run as i64],
-                )?;
-            }
             tx.execute(
                 "UPDATE agents SET updated_at = MAX(updated_at, ?2) WHERE id = ?1",
                 params![agent_id, delivery.accepted_at],
@@ -736,6 +697,11 @@ impl Store {
         Ok(self.lock().prepare("SELECT 1 FROM inbox WHERE agent_id = ?1 AND consumed_seq IS NULL AND inject IN ('step', 'preempt')")?.exists([agent_id])?)
     }
 
+    /// True while a run has been opened and not yet closed.
+    pub(crate) fn open_run(&self, agent_id: &str) -> Result<Option<u64>> {
+        open_run(&self.lock(), agent_id)
+    }
+
     pub(crate) fn pending_batch(
         &self,
         agent_id: &str,
@@ -765,11 +731,8 @@ impl Store {
     ) -> Result<Vec<StoredDelivery>> {
         let conn = self.lock();
         let filter = match kind {
-            Some(PendingKind::Messages) => " AND inject <> 'compact' AND target_run IS NULL",
-            Some(PendingKind::Steering) => {
-                " AND inject IN ('step', 'preempt') AND target_run IS NULL"
-            }
-            Some(PendingKind::Target(_)) => " AND target_run = ?3",
+            Some(PendingKind::Messages) => " AND inject = 'turn'",
+            Some(PendingKind::Steering) => " AND inject IN ('step', 'preempt')",
             Some(PendingKind::Compaction) => " AND inject = 'compact'",
             None => "",
         };
@@ -779,11 +742,7 @@ impl Store {
         );
         let mut stmt = conn.prepare_cached(&statement)?;
         let limit = if kind.is_some() { 32 } else { -1 };
-        let mut rows = if let Some(PendingKind::Target(run)) = kind {
-            stmt.query(params![agent_id, limit, run as i64])?
-        } else {
-            stmt.query(params![agent_id, limit])?
-        };
+        let mut rows = stmt.query(params![agent_id, limit])?;
         let mut total = 0usize;
         let mut deliveries = Vec::new();
         while let Some(row) = rows.next()? {
@@ -810,12 +769,12 @@ impl Store {
         Ok(deliveries)
     }
 
-    /// Pending target IDs, without reading their content. Caller holds the steering gate.
-    pub(crate) fn pending_target_ids(&self, agent: &str, run: u64) -> Result<Vec<String>> {
+    /// Pending steering IDs, without reading their content. Caller holds the steering gate.
+    pub(crate) fn pending_steering_ids(&self, agent: &str) -> Result<Vec<String>> {
         let conn = self.lock();
-        let mut query = conn.prepare_cached("SELECT delivery_id FROM inbox WHERE agent_id = ?1 AND target_run = ?2 AND consumed_seq IS NULL ORDER BY rowid")?;
+        let mut query = conn.prepare_cached("SELECT delivery_id FROM inbox WHERE agent_id = ?1 AND consumed_seq IS NULL AND inject IN ('step', 'preempt') ORDER BY rowid")?;
         Ok(query
-            .query_map(params![agent, run as i64], |row| row.get(0))?
+            .query_map(params![agent], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?)
     }
 
@@ -920,7 +879,6 @@ impl Store {
 pub(crate) enum PendingKind {
     Messages,
     Steering,
-    Target(u64),
     Compaction,
 }
 
@@ -1369,14 +1327,14 @@ mod tests {
         };
         assert_eq!(
             store
-                .accept_delivery(&agent.id, &delivery, original, None)
+                .accept_delivery(&agent.id, &delivery, original)
                 .unwrap(),
             None
         );
         assert!(store.pending(&agent.id, None).unwrap().is_empty());
         assert_eq!(
             store
-                .accept_delivery(&agent.id, &delivery, Some(2), None)
+                .accept_delivery(&agent.id, &delivery, Some(2))
                 .unwrap(),
             Some((false, 1))
         );
@@ -1384,7 +1342,7 @@ mod tests {
             .delete_agent_and_purge(&agent.id, &agent.session_id)
             .unwrap();
         assert!(matches!(
-            store.accept_delivery(&agent.id, &delivery, Some(2), None),
+            store.accept_delivery(&agent.id, &delivery, Some(2)),
             Err(Error::NotFound)
         ));
         assert!(store.pending(&agent.id, None).unwrap().is_empty());

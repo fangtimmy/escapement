@@ -502,25 +502,17 @@ impl<F: BackendFactory> Engine<F> {
 
     /// Inbox-only entry point for embedders that drive the engine with `run` themselves.
     pub fn enqueue(&self, agent_id: &str, delivery: Delivery) -> Result<DeliverAck> {
-        if matches!(delivery.inject, Inject::Step | Inject::Preempt) {
-            let agent = self.agent(agent_id)?;
-            if self.store.session_format(&agent.session_id)? == session::COMPLETED_FORMAT_VERSION {
-                return Err(Error::InvalidArgument(
-                    "use run-targeted /steer for format 2".into(),
-                ));
-            }
-        }
+        self.agent(agent_id)?;
         self.accept_input(agent_id, delivery, None)
     }
 
-    /// A format 2 steering delivery is scoped to a specific run, not the next run.
+    /// A steering delivery is scoped to the run that is open now, not the next run.
+    ///
+    /// `run` is the `run.start` seq the caller believes it is steering. If that run has
+    /// already closed the delivery is refused; when the race is narrower (the run ends
+    /// after acceptance), `end_run` rejects the queued row in the same transaction.
     pub fn steer(&self, agent_id: &str, run: Seq, mut delivery: Delivery) -> Result<DeliverAck> {
-        let agent = self.agent(agent_id)?;
-        if self.store.session_format(&agent.session_id)? != session::COMPLETED_FORMAT_VERSION {
-            return Err(Error::Conflict(
-                "run-targeted steering requires format 2".into(),
-            ));
-        }
+        self.agent(agent_id)?;
         if run > i64::MAX as u64 || delivery.id.as_ref().is_some_and(|id| id.len() > 256) {
             return Err(Error::InvalidArgument(
                 "invalid steering run or delivery id".into(),
@@ -575,16 +567,35 @@ impl<F: BackendFactory> Engine<F> {
             if stored.inject.carries_content() {
                 session::check_delivery(&user_event(&stored), &stored.accepted_at, &self.limits)?;
             }
-            let control = target.and_then(|_| self.runners.lock().unwrap().get(agent_id).cloned());
+            let steering = matches!(stored.inject, Inject::Step | Inject::Preempt);
+            let control = if steering {
+                self.runners.lock().unwrap().get(agent_id).cloned()
+            } else {
+                None
+            };
+            // Pair this check with `end_run`, which rejects queued steering in the same
+            // transaction that closes the run: either the row is inserted before the
+            // rejection and is discarded there, or the run is already gone and the
+            // delivery is refused here. A step must never leak into the next run.
             let _gate = control
                 .as_ref()
                 .map(|control| control.steering.lock().unwrap());
-            if let Some((duplicate, position)) = self.store.accept_delivery(
-                agent_id,
-                &stored,
-                model,
-                target.map(|run| (run, control.is_some())),
-            )? {
+            if steering {
+                match self.store.open_run(agent_id)? {
+                    Some(open) if target.is_none_or(|run| run == open) => {}
+                    Some(_) => {
+                        return Err(Error::Conflict("target run is no longer active".into()));
+                    }
+                    None => {
+                        return Err(Error::Conflict(
+                            "no open run; deliver a turn instead".into(),
+                        ));
+                    }
+                }
+            }
+            if let Some((duplicate, position)) =
+                self.store.accept_delivery(agent_id, &stored, model)?
+            {
                 return Ok(DeliverAck {
                     delivery_id: id,
                     duplicate,
@@ -609,11 +620,6 @@ impl<F: BackendFactory> Engine<F> {
     /// can be cut without leaving a half turn behind (an assistant without its end, a call
     /// without its result, a compaction without its summary).
     pub fn checkpoints(&self, session_id: &str) -> Result<Vec<Checkpoint>> {
-        if self.store.session_format(session_id)? == session::COMPLETED_FORMAT_VERSION {
-            return Err(Error::Conflict(
-                "rewind checkpoints are only available in format 1".into(),
-            ));
-        }
         let journal = self.session(session_id)?;
         Ok(journal
             .rewind_points()?
@@ -636,11 +642,6 @@ impl<F: BackendFactory> Engine<F> {
         let agent_id = self.session_of(session_id)?.ok_or(Error::NotFound)?;
         let _gate = self.lock_idle(&agent_id)?;
         self.agent(&agent_id)?;
-        if self.store.session_format(session_id)? == session::COMPLETED_FORMAT_VERSION {
-            return Err(Error::Conflict(
-                "completed-item sessions cannot be rewound in place".into(),
-            ));
-        }
         let journal = self.session(session_id)?;
         if to_seq >= journal.last_seq() {
             return Err(Error::InvalidArgument(
@@ -1002,8 +1003,10 @@ impl<F: BackendFactory> Engine<F> {
                 usage: None,
             });
         }
-        let rejected = if !legacy && let Some(run) = state.run() {
-            self.store.pending_target_ids(agent_id, run)?
+        let rejected = if !legacy && state.run().is_some() {
+            // Steering belongs to the run that was open when it was accepted. A restart
+            // cannot resume that run, so these are closed here, not carried forward.
+            self.store.pending_steering_ids(agent_id)?
         } else {
             Vec::new()
         };
