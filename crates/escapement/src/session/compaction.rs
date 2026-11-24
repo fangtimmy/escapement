@@ -13,7 +13,6 @@ use serde_json::{Value, json};
 use super::compile::{check_request_size, project_messages};
 use super::{Capabilities, CompiledRequest, Content, Entry, Event, Seq, Session};
 use crate::Result;
-use crate::limits::Limits;
 
 /// Default summarizer instructions. A session may replace them without changing the
 /// cut, summary framing, or run invariants.
@@ -51,30 +50,12 @@ turns will be replaced by your summary, so anything you leave out is lost.";
 /// where paths, identifiers and failures usually are.
 const SUMMARY_TOOL_CHARS: usize = 2000;
 
-/// Build the request that produces a summary for `[floor, keep_from)`.
-///
-/// The recent turns are deliberately excluded: we compact precisely because the context no
-/// longer fits, so sending it again would fail the same way. An earlier summary is included
-/// by `compile`, which is what makes compaction chain instead of forgetting.
-pub fn compile_compaction(
-    journal: &Session,
-    keep_from: Seq,
-    capabilities: Capabilities,
-) -> Result<CompiledRequest> {
-    compile_summary(journal, keep_from, capabilities, false)
-}
-
 pub(crate) fn compile_checkpoint(
     journal: &Session,
     keep_from: Seq,
     request: super::RequestSnapshot,
 ) -> Result<CompiledRequest> {
-    let mut compiled = compile_summary(
-        journal,
-        keep_from,
-        request.capabilities,
-        request.compile_version == 1,
-    )?;
+    let mut compiled = compile_summary(journal, keep_from, request.capabilities)?;
     compiled.max_output_tokens = request.max_output_tokens;
     Ok(compiled)
 }
@@ -83,7 +64,6 @@ pub(super) fn compile_summary(
     journal: &Session,
     keep_from: Seq,
     capabilities: Capabilities,
-    legacy: bool,
 ) -> Result<CompiledRequest> {
     let entries = journal.entries();
     let limits = journal.limits();
@@ -94,13 +74,7 @@ pub(super) fn compile_summary(
     let config = journal.request_config();
     let system =
         json!({ "role": "system", "content": config.compaction_prompt.unwrap_or(SUMMARIZER) });
-    let mut messages = project_messages(
-        &entries[..cut],
-        journal.state(),
-        capabilities,
-        system,
-        legacy,
-    );
+    let mut messages = project_messages(&entries[..cut], journal.state(), capabilities, system);
     // Trim what the summariser reads so its own prompt fits: long tool dumps are the main
     // reason history stopped fitting in the first place.
     truncate_for_summary(&mut messages);
@@ -241,7 +215,7 @@ fn file_appendix(entries: &[Entry]) -> String {
     let mut calls: std::collections::HashMap<(Seq, usize), (String, Option<String>)> =
         Default::default();
     for entry in entries {
-        if let Event::AssistantEnd {
+        if let Event::AssistantFinished {
             assistant,
             calls: made,
             ..
@@ -311,11 +285,9 @@ pub fn estimate_tokens(event: &Event) -> u32 {
         Event::AssistantFinished {
             text, reasoning, ..
         } => text.len().saturating_add(reasoning.len()),
-        Event::AssistantDelta { text, .. }
-        | Event::ThinkingDelta { text, .. }
-        | Event::InstructionsChanged { text } => text.len(),
+        Event::InstructionsChanged { text } => text.len(),
         Event::ToolEnd { content, .. } => content_text_len(content),
-        Event::CompactionEnd { summary, .. } => summary.as_deref().map_or(0, str::len),
+        Event::CheckpointEnd { summary, .. } => summary.as_deref().map_or(0, str::len),
         _ => 0,
     };
     (bytes / 4) as u32
@@ -331,85 +303,6 @@ fn content_text_len(content: &[Content]) -> usize {
             Content::Image { .. } => 4 * 1024,
         })
         .sum()
-}
-
-/// How big the next request would be, in tokens.
-///
-/// The last observed prompt size is the truth; before any usage has been reported (first
-/// turn, or a provider that never sends usage) fall back to estimating the projection.
-pub fn context_tokens(entries: &[Entry], floor: Seq) -> u32 {
-    // What the next request will carry, as far as the journal can tell: everything from the
-    // floor on. The provider's report is exact but one turn old, so using it alone lets a
-    // turn push the next request past the window before anyone notices.
-    let estimated: u32 = entries
-        .iter()
-        .filter(|entry| entry.seq >= floor)
-        .map(|entry| estimate_tokens(&entry.event))
-        .sum();
-    let observed = entries.iter().rev().find_map(|entry| match &entry.event {
-        Event::UsageReport { report, .. } => Some(report),
-        _ => None,
-    });
-    let observed = observed.map_or(0, |report| {
-        // Cached tokens are still part of the prompt; providers differ on whether they are
-        // counted in `input_tokens`, so include both and never under-estimate.
-        report.input_tokens.saturating_add(report.cache_read_tokens) as u32
-    });
-    estimated.max(observed)
-}
-
-/// Should the next request be preceded by a compaction?
-pub fn should_compact(entries: &[Entry], floor: Seq, context_window: u32, limits: &Limits) -> bool {
-    if context_window == 0 {
-        return false;
-    }
-    let budget = context_window.saturating_sub(limits.reserve_tokens);
-    context_tokens(entries, floor) > budget
-}
-
-/// Where the kept region should start.
-///
-/// The newest turn is always kept; older turns are added back while they still fit in
-/// `keep_recent` tokens. A boundary is a `user.message`, which is a turn boundary by
-/// definition, so the kept part never begins with an orphaned tool result.
-///
-/// Returns `None` when there would be nothing to summarise — compacting a conversation
-/// that fits gains nothing and only loses detail.
-pub fn keep_from(entries: &[Entry], floor: Seq, keep_recent: u32) -> Option<Seq> {
-    // (boundary, tokens from that boundary to the end), newest first.
-    let mut sizes: Vec<(Seq, u32)> = Vec::new();
-    let mut running = 0u32;
-    for entry in entries.iter().rev() {
-        if entry.seq < floor {
-            break;
-        }
-        running = running.saturating_add(estimate_tokens(&entry.event));
-        if matches!(entry.event, Event::UserMessage { .. }) {
-            sizes.push((entry.seq, running));
-        }
-    }
-    let (mut chosen, _) = *sizes.first()?;
-    for (boundary, size) in sizes.iter().skip(1) {
-        if *size > keep_recent {
-            break;
-        }
-        chosen = *boundary;
-    }
-
-    // Is there anything before the kept region worth keeping? A summary of nothing is
-    // worse than no summary: it looks like history was preserved.
-    let droppable = entries.iter().any(|entry| {
-        entry.seq >= floor
-            && entry.seq < chosen
-            && matches!(
-                entry.event,
-                Event::UserMessage { .. }
-                    | Event::AssistantDelta { .. }
-                    | Event::AssistantFinished { .. }
-                    | Event::ToolEnd { .. }
-            )
-    });
-    droppable.then_some(chosen)
 }
 
 #[cfg(test)]
@@ -436,13 +329,14 @@ mod tests {
     fn tool_turn(assistant: u64, calls: Vec<Call>) -> Vec<Entry> {
         let mut entries = vec![entry(
             assistant,
-            Event::AssistantEnd {
+            Event::AssistantFinished {
                 assistant,
                 status: Outcome::Completed,
                 finish: Some(Finish::ToolCalls),
+                text: String::new(),
+                reasoning: String::new(),
                 calls: calls.clone(),
                 response: Default::default(),
-                elapsed_ms: None,
             },
         )];
         for (index, _) in calls.iter().enumerate() {

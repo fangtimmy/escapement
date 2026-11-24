@@ -4,8 +4,7 @@
 //! capabilities. The rules that are easy to get wrong, and therefore live here and
 //! nowhere else (docs/spec/core.md §5.1–§5.3):
 //!
-//! * Failed, interrupted and internal compaction attempts are not conversation
-//!   messages. Historical compile v1 kept partial text.
+//! * Failed or interrupted assistant attempts are not conversation messages.
 //! * Images never reach the request un-normalized; an image the model cannot take is
 //!   replaced by a text placeholder instead of failing the run.
 //! * A completed compaction replaces everything before `floor` with one framed
@@ -15,10 +14,7 @@ use serde_json::{Map, Value, json};
 
 use crate::{Error, Limits, Result};
 
-use super::{
-    COMPILE_VERSION, Call, Capabilities, Content, Entry, Event, Outcome, Purpose, Seq, Session,
-    State, ToolDecl,
-};
+use super::{Call, Capabilities, Content, Entry, Event, Outcome, Seq, Session, State, ToolDecl};
 
 /// Everything the provider layer needs except the model id and the API key, which
 /// live on the immutable `provider_models` row.
@@ -58,74 +54,13 @@ pub fn compile(
     capabilities: Capabilities,
     max_output_tokens: u32,
 ) -> Result<CompiledRequest> {
-    compile_reply(journal, capabilities, max_output_tokens, false)
-}
-
-/// Rebuild the request for a recorded `assistant.start` using its context and
-/// projection version, rather than the rules in effect today.
-pub fn compile_at(journal: &Session, assistant: Seq) -> Result<CompiledRequest> {
-    let invalid = |reason| Error::Invalid {
-        seq: assistant,
-        reason,
-    };
-    let index = usize::try_from(assistant).map_err(|_| invalid("assistant seq out of range"))?;
-    if let Some(Event::CheckpointStart {
-        context,
-        keep_from,
-        request,
-    }) = journal.entries().get(index).map(|entry| &entry.event)
-    {
-        return super::compaction::compile_checkpoint(
-            &journal.prefix(*context)?,
-            *keep_from,
-            *request,
-        );
-    }
-    let Some(Event::AssistantStart {
-        context,
-        purpose,
-        request,
-        ..
-    }) = journal.entries().get(index).map(|entry| &entry.event)
-    else {
-        return Err(invalid("not an assistant start"));
-    };
-    let legacy = match request.compile_version {
-        1 => true,
-        COMPILE_VERSION => false,
-        _ => return Err(invalid("unsupported compile version")),
-    };
-    let prefix = journal.prefix(*context)?;
-    match purpose {
-        Purpose::Reply => compile_reply(
-            &prefix,
-            request.capabilities,
-            request.max_output_tokens,
-            legacy,
-        ),
-        Purpose::Compaction => {
-            let keep_from = journal.entries()[..index]
-                .iter()
-                .rev()
-                .find_map(|entry| match &entry.event {
-                    Event::CompactionStart {
-                        context: source,
-                        keep_from,
-                    } if source == context => Some(*keep_from),
-                    _ => None,
-                })
-                .flatten()
-                .ok_or_else(|| invalid("no recorded compaction cut"))?;
-            super::compaction::compile_summary(&prefix, keep_from, request.capabilities, legacy)
-        }
-    }
+    compile_reply(journal, capabilities, max_output_tokens)
 }
 
 fn compile_reply(
     journal: &Session,
     capabilities: Capabilities,
     max_output_tokens: u32,
-    legacy: bool,
 ) -> Result<CompiledRequest> {
     let config = journal.request_config();
     // Code mode replaces the model-facing tool surface with one `codemode` declaration.
@@ -154,7 +89,6 @@ fn compile_reply(
             journal.state(),
             capabilities,
             system_message(journal.cwd(), config.instructions),
-            legacy,
         ),
         tools,
         max_output_tokens,
@@ -169,7 +103,6 @@ pub(super) fn project_messages(
     state: &State,
     capabilities: Capabilities,
     system: Value,
-    legacy: bool,
 ) -> Vec<Value> {
     let mut messages = vec![system];
 
@@ -189,8 +122,6 @@ pub(super) fn project_messages(
     // The current batch is published only when all its calls have results.
     let mut batch: Option<(usize, usize)> = None; // (first message, remaining results)
     let mut trailing_images = Vec::new();
-    let mut text = String::new();
-    let mut reasoning = String::new();
     let mut open: Option<Seq> = None;
 
     for entry in entries {
@@ -198,60 +129,28 @@ pub(super) fn project_messages(
             continue;
         }
         match &entry.event {
-            Event::AssistantStart { purpose, .. } => {
-                text.clear();
-                reasoning.clear();
-                open = (legacy || *purpose == Purpose::Reply).then_some(entry.seq);
+            Event::AssistantStart { .. } => {
+                open = Some(entry.seq);
             }
-            Event::AssistantDelta {
-                assistant,
-                text: delta,
-            } => {
-                if open == Some(*assistant) {
-                    text.push_str(delta);
-                }
-            }
-            Event::ThinkingDelta {
-                thinking: _,
-                text: delta,
-            } => {
-                if open.is_some() {
-                    reasoning.push_str(delta);
-                }
-            }
-            Event::AssistantEnd {
+            Event::AssistantFinished {
                 assistant,
                 status,
                 calls,
-                ..
-            }
-            | Event::AssistantFinished {
-                assistant,
-                status,
-                calls,
+                text,
+                reasoning,
                 ..
             } => {
                 if open != Some(*assistant) {
                     continue;
                 }
                 open = None;
-                let completed = *status == Outcome::Completed;
-                if !legacy && !completed {
+                if *status != Outcome::Completed {
                     continue;
                 }
-                let wire_calls: &[Call] = if completed { calls } else { &[] };
-                if !wire_calls.is_empty() {
-                    batch_calls = Some((*assistant, wire_calls));
-                    if !legacy {
-                        batch = Some((messages.len(), wire_calls.len()));
-                    }
+                if !calls.is_empty() {
+                    batch_calls = Some((*assistant, calls));
+                    batch = Some((messages.len(), calls.len()));
                 }
-                let (text, reasoning) = match &entry.event {
-                    Event::AssistantFinished {
-                        text, reasoning, ..
-                    } => (text, reasoning),
-                    _ => (&text, &reasoning),
-                };
                 let content = if text.is_empty() {
                     Value::Null
                 } else {
@@ -260,13 +159,13 @@ pub(super) fn project_messages(
                 let mut message = Map::new();
                 message.insert("role".into(), json!("assistant"));
                 message.insert("content".into(), content);
-                if !wire_calls.is_empty() {
+                if !calls.is_empty() {
                     message.insert(
                         "tool_calls".into(),
-                        Value::Array(wire_calls.iter().map(wire_call).collect()),
+                        Value::Array(calls.iter().map(wire_call).collect()),
                     );
                 }
-                if completed && capabilities.reasoning && !reasoning.is_empty() {
+                if capabilities.reasoning && !reasoning.is_empty() {
                     message.insert("reasoning_content".into(), json!(reasoning));
                 }
                 if message.get("content").is_some_and(Value::is_null)
@@ -295,7 +194,6 @@ pub(super) fn project_messages(
                     .and_then(|(_, calls)| calls.get(call.index))
                 {
                     Some(call) => call.wire_id.clone(),
-                    None if legacy => format!("call_{}_{}", call.assistant, call.index),
                     None => continue,
                 };
                 let texts: Vec<&str> = content.iter().filter_map(|part| part.as_text()).collect();
@@ -326,12 +224,7 @@ pub(super) fn project_messages(
                         "text": format!("Images returned by tool call {wire_id}:"),
                     })];
                     parts.extend(content_parts(&images, capabilities));
-                    let message = json!({ "role": "user", "content": parts });
-                    if legacy {
-                        messages.push(message);
-                    } else {
-                        trailing_images.push(message);
-                    }
+                    trailing_images.push(json!({ "role": "user", "content": parts }));
                 }
                 if let Some((_, remaining)) = &mut batch {
                     *remaining -= 1;

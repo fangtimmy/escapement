@@ -31,8 +31,8 @@ use std::time::{Duration, Instant};
 use escapement::provider::ModelInfo;
 use escapement::runtime::{CreateAgent, Delivery, Engine, HttpFactory, now};
 use escapement::session::{
-    COMPILE_VERSION, Capabilities, Content, Event, FORMAT_VERSION, Finish, Inject, Outcome,
-    Purpose, RequestSnapshot, ResponseMeta, Session, compile,
+    COMPILE_VERSION, Capabilities, Content, Event, Finish, Inject, Outcome, RequestSnapshot,
+    ResponseMeta, Session, compile,
 };
 use escapement::store::{AgentRow, Store};
 use escapement::{Error, Limits, Result};
@@ -217,6 +217,7 @@ async fn make_agent(
 ) -> AgentRow {
     engine
         .create_agent(CreateAgent {
+            format_version: None,
             name: name.into(),
             instructions: instructions.into(),
             provider_model,
@@ -320,12 +321,7 @@ fn synthetic(data_dir: &Path, report: &mut Value) {
         let mut session =
             Session::create(&session_id, "/tmp", &at, limits.clone()).expect("create");
         store
-            .insert_session(
-                &session_id,
-                &format!("ag_synth_{target}"),
-                FORMAT_VERSION,
-                &at,
-            )
+            .insert_session(&session_id, &format!("ag_synth_{target}"), &at)
             .expect("session row");
         for event in [
             Event::ProviderModelChanged { provider_model: 1 },
@@ -354,13 +350,12 @@ fn synthetic(data_dir: &Path, report: &mut Value) {
                 )
                 .expect("user");
             let run = session
-                .append(Event::RunStart { compact: false }, at.clone())
+                .append(Event::RunStart {}, at.clone())
                 .expect("run start");
             let assistant = session
                 .append(
                     Event::AssistantStart {
                         run,
-                        purpose: Purpose::Reply,
                         context: user,
                         config,
                         request: RequestSnapshot {
@@ -381,23 +376,25 @@ fn synthetic(data_dir: &Path, report: &mut Value) {
             for _ in 0..40 {
                 session
                     .append(
-                        Event::AssistantDelta {
-                            assistant,
-                            text: "padding padding padding".into(),
+                        Event::UserMessage {
+                            content: vec![Content::text("padding padding padding")],
+                            source: None,
+                            delivery: None,
                         },
                         at.clone(),
                     )
-                    .expect("delta");
+                    .expect("padding");
             }
             session
                 .append(
-                    Event::AssistantEnd {
+                    Event::AssistantFinished {
                         assistant,
                         status: Outcome::Completed,
                         finish: Some(Finish::Stop),
+                        text: "benchmark reply".into(),
+                        reasoning: String::new(),
                         calls: vec![],
                         response: ResponseMeta::default(),
-                        elapsed_ms: None,
                     },
                     at.clone(),
                 )
@@ -655,14 +652,10 @@ async fn compaction(options: &Options, store: &Arc<Store>, report: &mut Value) {
         .entries()
         .iter()
         .filter_map(|entry| match &entry.event {
-            Event::CompactionEnd {
-                status,
-                summary,
-                elapsed_ms,
-                ..
+            Event::CheckpointEnd {
+                status, summary, ..
             } => Some(json!({
                 "status": status,
-                "elapsed_ms": elapsed_ms,
                 "summary_chars": summary.as_ref().map(|text| text.chars().count()),
                 "summary_head": summary.as_ref().map(|text| text.chars().take(80).collect::<String>()),
             })),
@@ -891,6 +884,7 @@ async fn bigctx(options: &Options, engine: &Arc<Engine<HttpFactory>>, report: &m
     } else {
         engine
             .create_agent(CreateAgent {
+                format_version: None,
                 name: "bigctx".into(),
                 instructions: "You read source code. Answer every request in at most two \
                                sentences. Never write, edit, or run commands."
@@ -943,7 +937,7 @@ async fn bigctx(options: &Options, engine: &Arc<Engine<HttpFactory>>, report: &m
         let compactions_before = session_before
             .entries()
             .iter()
-            .filter(|entry| matches!(entry.event, Event::CompactionEnd { .. }))
+            .filter(|entry| matches!(entry.event, Event::CheckpointEnd { .. }))
             .count();
         let started = Instant::now();
         let result = turn(engine, &agent.id, &prompt).await;
@@ -965,7 +959,7 @@ async fn bigctx(options: &Options, engine: &Arc<Engine<HttpFactory>>, report: &m
         let compactions = session
             .entries()
             .iter()
-            .filter(|entry| matches!(entry.event, Event::CompactionEnd { .. }))
+            .filter(|entry| matches!(entry.event, Event::CheckpointEnd { .. }))
             .count();
         let summary_chars = session
             .state()
@@ -978,7 +972,6 @@ async fn bigctx(options: &Options, engine: &Arc<Engine<HttpFactory>>, report: &m
             "ms": round(elapsed.as_secs_f64() * 1000.0),
             "prompt_tokens": prompt_tokens,
             "output_tokens": output_tokens,
-            "context_tokens": escapement::session::context_tokens(session.entries(), session.state().floor()),
             "entries": session.entries().len(),
             "floor": session.state().floor(),
             "compactions": compactions,
@@ -1004,7 +997,7 @@ async fn bigctx(options: &Options, engine: &Arc<Engine<HttpFactory>>, report: &m
         .entries()
         .iter()
         .filter_map(|entry| match &entry.event {
-            Event::CompactionEnd {
+            Event::CheckpointEnd {
                 status, summary, ..
             } => Some(json!({
                 "status": status,
@@ -1040,7 +1033,7 @@ fn read_paths(engine: &Engine<HttpFactory>, agent: &str) -> std::collections::Ha
     let mut paths = std::collections::HashSet::new();
     if let Ok(session) = engine.load(agent) {
         for entry in session.entries() {
-            if let Event::AssistantEnd { calls, .. } = &entry.event {
+            if let Event::AssistantFinished { calls, .. } = &entry.event {
                 for call in calls {
                     if call.name == "read"
                         && let Some(path) =

@@ -18,8 +18,7 @@ use std::collections::BTreeMap;
 use crate::{Error, Limits, Result};
 
 pub(crate) use compaction::{checkpoint_cut, compile_checkpoint, projected_tokens};
-pub use compaction::{compile_compaction, context_tokens, keep_from, should_compact};
-pub use compile::{CompiledRequest, compile, compile_at};
+pub use compile::{CompiledRequest, compile};
 pub use config::{McpBinding, McpServer, McpServers, RequestConfig};
 pub use state::{CompactionInfo, State};
 
@@ -35,12 +34,10 @@ pub fn validate_arguments(
 pub type Seq = u64;
 
 /// Journal format version. Bump when an event shape changes incompatibly.
-pub const FORMAT_VERSION: u32 = 1;
-/// The opt-in format for completed assistant messages and non-durable live frames.
-pub const COMPLETED_FORMAT_VERSION: u32 = 2;
+pub const FORMAT_VERSION: u32 = 2;
 
 pub(crate) fn supports_format(version: u32) -> bool {
-    matches!(version, FORMAT_VERSION | COMPLETED_FORMAT_VERSION)
+    version == FORMAT_VERSION
 }
 
 /// Projection rules version. Bump when `compile` output for the same journal changes.
@@ -173,15 +170,6 @@ pub enum Finish {
     ToolCalls,
     Length,
     Error,
-}
-
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Purpose {
-    Reply,
-    /// Summarizing context inside a compaction run.
-    Compaction,
 }
 
 /// Where a delivery enters the loop.
@@ -319,10 +307,7 @@ pub enum Event {
         delivery_id: String,
         reason: String,
     },
-    RunStart {
-        #[serde(default)]
-        compact: bool,
-    },
+    RunStart {},
     RunEnd {
         run: Seq,
         status: Outcome,
@@ -331,25 +316,9 @@ pub enum Event {
     },
     AssistantStart {
         run: Seq,
-        purpose: Purpose,
         context: Seq,
         config: ConfigRefs,
         request: RequestSnapshot,
-    },
-    AssistantDelta {
-        assistant: Seq,
-        text: String,
-    },
-    AssistantEnd {
-        assistant: Seq,
-        status: Outcome,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        finish: Option<Finish>,
-        calls: Vec<Call>,
-        #[serde(default)]
-        response: ResponseMeta,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        elapsed_ms: Option<u64>,
     },
     /// Format 2 commits the full assistant output once, not individual chunks.
     AssistantFinished {
@@ -364,21 +333,6 @@ pub enum Event {
         calls: Vec<Call>,
         #[serde(default)]
         response: ResponseMeta,
-    },
-    ThinkingStart {
-        assistant: Seq,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        source: Option<String>,
-    },
-    ThinkingDelta {
-        thinking: Seq,
-        text: String,
-    },
-    ThinkingEnd {
-        thinking: Seq,
-        status: Outcome,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        elapsed_ms: Option<u64>,
     },
     UsageReport {
         assistant: Seq,
@@ -422,19 +376,6 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<UsageReport>,
     },
-    CompactionStart {
-        context: Seq,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        keep_from: Option<Seq>,
-    },
-    CompactionEnd {
-        compaction: Seq,
-        status: Outcome,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        summary: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        elapsed_ms: Option<u64>,
-    },
 }
 
 impl Event {
@@ -452,19 +393,13 @@ impl Event {
             Event::RunStart { .. } => "run.start",
             Event::RunEnd { .. } => "run.end",
             Event::AssistantStart { .. } => "assistant.start",
-            Event::AssistantDelta { .. } => "assistant.delta",
-            Event::AssistantEnd { .. } | Event::AssistantFinished { .. } => "assistant.end",
-            Event::ThinkingStart { .. } => "thinking.start",
-            Event::ThinkingDelta { .. } => "thinking.delta",
-            Event::ThinkingEnd { .. } => "thinking.end",
+            Event::AssistantFinished { .. } => "assistant.end",
             Event::UsageReport { .. } => "usage.report",
             Event::ToolStart { .. } => "toolcall.start",
             Event::ToolOutput { .. } => "toolcall.output",
             Event::ToolEnd { .. } => "toolcall.end",
-            Event::CompactionStart { .. } | Event::CheckpointStart { .. } => {
-                "context.compaction.start"
-            }
-            Event::CompactionEnd { .. } | Event::CheckpointEnd { .. } => "context.compaction.end",
+            Event::CheckpointStart { .. } => "context.compaction.start",
+            Event::CheckpointEnd { .. } => "context.compaction.end",
         }
     }
 }
@@ -525,22 +460,6 @@ impl std::fmt::Debug for Session {
 impl Session {
     /// Create a brand-new session journal: `session.created` followed by nothing else.
     pub fn create(id: &str, cwd: &str, at: &str, limits: Limits) -> Result<Self> {
-        Self::create_with_format(id, cwd, at, limits, FORMAT_VERSION)
-    }
-
-    pub fn create_with_format(
-        id: &str,
-        cwd: &str,
-        at: &str,
-        limits: Limits,
-        format_version: u32,
-    ) -> Result<Self> {
-        if !supports_format(format_version) {
-            return Err(Error::FormatVersion {
-                found: format_version,
-                expected: COMPLETED_FORMAT_VERSION,
-            });
-        }
         let entries = Vec::new();
         let mut session = Session {
             id: id.to_string(),
@@ -551,7 +470,7 @@ impl Session {
         };
         session.append(
             Event::SessionCreated {
-                format_version,
+                format_version: FORMAT_VERSION,
                 id: id.to_string(),
                 cwd: cwd.to_string(),
             },
@@ -579,7 +498,7 @@ impl Session {
         if !supports_format(*format_version) {
             return Err(Error::FormatVersion {
                 found: *format_version,
-                expected: COMPLETED_FORMAT_VERSION,
+                expected: FORMAT_VERSION,
             });
         }
         let cwd = cwd.clone();
@@ -704,7 +623,7 @@ impl Session {
                 initial = Some(entry);
             } else if matches!(
                 &entry.event,
-                Event::RunEnd { .. } | Event::CompactionEnd { .. } | Event::CheckpointEnd { .. }
+                Event::RunEnd { .. } | Event::CheckpointEnd { .. }
             ) {
                 points.push((entry, "turn"));
             }

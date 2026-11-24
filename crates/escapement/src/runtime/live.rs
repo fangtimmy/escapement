@@ -8,8 +8,8 @@ use serde::Serialize;
 use tokio::sync::broadcast;
 
 use super::{BackendFactory, Engine};
-use crate::session::{COMPLETED_FORMAT_VERSION, Seq};
-use crate::{Error, Result};
+use crate::Result;
+use crate::session::Seq;
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -66,11 +66,7 @@ impl Live {
 
 impl<F: BackendFactory> Engine<F> {
     pub fn subscribe_live(&self, session: &str) -> Result<LiveSubscription> {
-        if self.store.session_format(session)? != COMPLETED_FORMAT_VERSION {
-            return Err(Error::Conflict(
-                "live frames require journal format 2".into(),
-            ));
-        }
+        self.store.session_format(session)?;
         Ok(self.live.subscribe(session))
     }
 }

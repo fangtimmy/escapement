@@ -1,12 +1,12 @@
 //! Model request setup, streaming and settlement. No tool execution happens here.
 
 use super::live::LiveFrame;
-use super::{BackendFactory, Engine, control::Operation, persist_transition, turn_end_events};
+use super::{BackendFactory, Engine, control::Operation};
 use serde_json::Value;
 
 use crate::provider::{Cancel, ChatBackend, Completion, Delta, ModelInfo, StreamSink};
-use crate::session::{self, Call, Event, Finish, Outcome, Purpose, Seq, Session};
-use crate::store::{Consumption, ProviderModelRow, Store};
+use crate::session::{self, Call, Event, Outcome, Seq, Session};
+use crate::store::ProviderModelRow;
 use crate::{Error, Result};
 
 pub(super) enum Step {
@@ -32,12 +32,10 @@ impl<F: BackendFactory> Engine<F> {
         })?;
         let (row, info) = self.model_row(journal)?;
         let mut snapshot = info.snapshot(row.id);
-        if journal.state().format_version() == session::COMPLETED_FORMAT_VERSION {
-            snapshot.max_output_tokens = snapshot
-                .max_output_tokens
-                .min(info.context_window / 4)
-                .max(1);
-        }
+        snapshot.max_output_tokens = snapshot
+            .max_output_tokens
+            .min(info.context_window / 4)
+            .max(1);
         let compiled = self
             .compile_reply_with_budget(
                 journal,
@@ -56,35 +54,20 @@ impl<F: BackendFactory> Engine<F> {
             agent_id,
             Event::AssistantStart {
                 run,
-                purpose: Purpose::Reply,
                 context,
                 config,
                 request: snapshot,
             },
         )?;
-        let completed_items = journal.state().format_version() == session::COMPLETED_FORMAT_VERSION;
-        let (result, text, reasoning) = if completed_items {
-            self.capture_turn(
+        let (result, text, reasoning) = self
+            .capture_turn(
                 journal.id(),
                 assistant,
                 &backend,
                 compiled,
                 operation.cancel.clone(),
             )
-            .await
-        } else {
-            let result = self
-                .stream_turn(
-                    journal,
-                    agent_id,
-                    assistant,
-                    &backend,
-                    compiled,
-                    operation.cancel.clone(),
-                )
-                .await;
-            (result, String::new(), String::new())
-        };
+            .await;
         let preempted = operation.finish();
         let completion = match result {
             Ok(completion) => completion,
@@ -95,17 +78,12 @@ impl<F: BackendFactory> Engine<F> {
                 } else {
                     Outcome::Failed
                 };
-                let events = if completed_items {
-                    vec![interrupted_assistant(
-                        journal.state().format_version(),
-                        assistant,
-                        status,
-                        text,
-                    )]
-                } else {
-                    turn_end_events(journal.state(), status)
-                };
-                self.commit_batch(journal, agent_id, events, &[])?;
+                self.commit_batch(
+                    journal,
+                    agent_id,
+                    [interrupted_assistant(assistant, status, text)],
+                    &[],
+                )?;
                 return if interrupted && preempted {
                     Ok(Step::Steered)
                 } else {
@@ -126,29 +104,18 @@ impl<F: BackendFactory> Engine<F> {
             Vec::new()
         };
         let end = journal.last_seq() + 1;
-        let event = if completed_items {
-            Event::AssistantFinished {
-                assistant,
-                status,
-                finish: completion.finish,
-                text,
-                reasoning: if validation.is_ok() {
-                    reasoning
-                } else {
-                    String::new()
-                },
-                calls: calls.clone(),
-                response: completion.response,
-            }
-        } else {
-            Event::AssistantEnd {
-                assistant,
-                status,
-                finish: completion.finish,
-                calls: calls.clone(),
-                response: completion.response,
-                elapsed_ms: None,
-            }
+        let event = Event::AssistantFinished {
+            assistant,
+            status,
+            finish: completion.finish,
+            text,
+            reasoning: if validation.is_ok() {
+                reasoning
+            } else {
+                String::new()
+            },
+            calls: calls.clone(),
+            response: completion.response,
         };
         let (usage, cost) = completion
             .usage
@@ -249,52 +216,6 @@ impl<F: BackendFactory> Engine<F> {
         (result, text, reasoning)
     }
 
-    /// Stream one assistant turn, journalling deltas as they arrive.
-    ///
-    /// Deltas are buffered (type switches and 2 KiB boundaries flush) so a fast provider
-    /// does not turn into thousands of journal rows. The returned error is the provider's:
-    /// the caller decides whether the turn ends `interrupted` or `failed`.
-    pub(super) async fn stream_turn<B: ChatBackend>(
-        &self,
-        journal: &mut Session,
-        agent_id: &str,
-        assistant: Seq,
-        backend: &B,
-        compiled: session::CompiledRequest,
-        cancel: Cancel,
-    ) -> Result<Completion> {
-        let mut streamed = StreamState::new(assistant);
-        let mut stream_error: Option<Error> = None;
-        let (result, flush) = {
-            let sink = StreamSink::new(|delta| {
-                if stream_error.is_none()
-                    && let Err(error) = streamed.apply(journal, &self.store, agent_id, delta)
-                {
-                    stream_error = Some(error);
-                }
-            });
-            let result = backend.stream(compiled, sink, cancel.clone()).await;
-            let status = if stream_error.is_none()
-                && result
-                    .as_ref()
-                    .is_ok_and(|completion| completion.validate().is_ok())
-            {
-                Outcome::Completed
-            } else {
-                Outcome::Interrupted
-            };
-            let flush = streamed.finish(journal, &self.store, agent_id, status);
-            (result, flush)
-        };
-        // A journal write failure outranks the provider result: the log is the truth, and a
-        // log we could not write must not be papered over.
-        flush?;
-        if let Some(error) = stream_error {
-            return Err(error);
-        }
-        result
-    }
-
     /// The provider row and its metadata, which every request needs.
     pub(super) fn model_row(&self, journal: &Session) -> Result<(ProviderModelRow, ModelInfo)> {
         let provider_model = journal
@@ -310,120 +231,6 @@ impl<F: BackendFactory> Engine<F> {
             .ok_or(Error::NotFound)?;
         let info = ModelInfo::from_metadata(&row.metadata);
         Ok((row, info))
-    }
-}
-
-/// Streamed text that has not reached the journal yet. Deltas are flushed on a type
-/// change or once they are big enough, which keeps the write path quiet without losing
-/// the interesting part of a cancellation.
-struct StreamState {
-    assistant: Seq,
-    thinking: Option<Seq>,
-    pending: Option<(bool, String)>,
-}
-
-impl StreamState {
-    fn new(assistant: Seq) -> Self {
-        StreamState {
-            assistant,
-            thinking: None,
-            pending: None,
-        }
-    }
-
-    fn apply(
-        &mut self,
-        journal: &mut Session,
-        store: &Store,
-        agent_id: &str,
-        delta: Delta,
-    ) -> Result<()> {
-        let (reasoning, text) = match delta {
-            Delta::Text(text) => (false, text),
-            Delta::Reasoning(text) => (true, text),
-        };
-        if reasoning && self.thinking.is_none() {
-            persist_transition(
-                store,
-                journal,
-                agent_id,
-                [Event::ThinkingStart {
-                    assistant: self.assistant,
-                    source: None,
-                }],
-                Consumption::AtTail(&[]),
-                None,
-            )?;
-            self.thinking = Some(journal.last_seq());
-        }
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|(kind, _)| *kind != reasoning)
-        {
-            self.flush(journal, store, agent_id)?;
-        }
-        let (_, pending) = self
-            .pending
-            .get_or_insert_with(|| (reasoning, String::new()));
-        pending.push_str(&text);
-        if pending.len() >= 2048 {
-            self.flush(journal, store, agent_id)?;
-        }
-        Ok(())
-    }
-
-    fn flush(&mut self, journal: &mut Session, store: &Store, agent_id: &str) -> Result<()> {
-        let Some((reasoning, text)) = self.pending.take() else {
-            return Ok(());
-        };
-        if text.is_empty() {
-            return Ok(());
-        }
-        let event = if reasoning {
-            Event::ThinkingDelta {
-                thinking: self.thinking.unwrap_or(self.assistant),
-                text,
-            }
-        } else {
-            Event::AssistantDelta {
-                assistant: self.assistant,
-                text,
-            }
-        };
-        persist_transition(
-            store,
-            journal,
-            agent_id,
-            [event],
-            Consumption::AtTail(&[]),
-            None,
-        )
-    }
-
-    fn finish(
-        &mut self,
-        journal: &mut Session,
-        store: &Store,
-        agent_id: &str,
-        status: Outcome,
-    ) -> Result<()> {
-        self.flush(journal, store, agent_id)?;
-        if let Some(thinking) = self.thinking.take() {
-            persist_transition(
-                store,
-                journal,
-                agent_id,
-                [Event::ThinkingEnd {
-                    thinking,
-                    status,
-                    elapsed_ms: None,
-                }],
-                Consumption::AtTail(&[]),
-                None,
-            )?;
-        }
-        Ok(())
     }
 }
 
@@ -444,36 +251,14 @@ pub(super) fn usage_event(
     )
 }
 
-pub(super) fn interrupted_assistant(
-    format: u32,
-    assistant: Seq,
-    status: Outcome,
-    text: String,
-) -> Event {
-    if format == session::COMPLETED_FORMAT_VERSION {
-        Event::AssistantFinished {
-            assistant,
-            status,
-            finish: None,
-            text,
-            reasoning: String::new(),
-            calls: Vec::new(),
-            response: Default::default(),
-        }
-    } else {
-        assistant_end(assistant, status, None)
-    }
-}
-
-pub(super) fn assistant_end(assistant: Seq, status: Outcome, result: Option<&Completion>) -> Event {
-    Event::AssistantEnd {
+pub(super) fn interrupted_assistant(assistant: Seq, status: Outcome, text: String) -> Event {
+    Event::AssistantFinished {
         assistant,
         status,
-        finish: result
-            .and_then(|c| c.finish)
-            .filter(|finish| *finish != Finish::ToolCalls),
+        finish: None,
+        text,
+        reasoning: String::new(),
         calls: Vec::new(),
-        response: result.map(|c| c.response.clone()).unwrap_or_default(),
-        elapsed_ms: None,
+        response: Default::default(),
     }
 }

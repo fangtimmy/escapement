@@ -68,9 +68,7 @@ fn purging_a_session_removes_its_journal_but_not_the_agent() {
     let store = Store::in_memory().unwrap();
     let limits = Limits::default();
     let at = escapement::runtime::now();
-    store
-        .insert_session("se_1", "ag_1", escapement::session::FORMAT_VERSION, &at)
-        .unwrap();
+    store.insert_session("se_1", "ag_1", &at).unwrap();
     let session = escapement::Session::create("se_1", "/work", &at, limits).unwrap();
     for entry in session.entries() {
         store.append_entry("se_1", entry).unwrap();

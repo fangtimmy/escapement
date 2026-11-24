@@ -14,7 +14,6 @@ mod runner;
 mod tool_batch;
 
 pub use live::{LiveFrame, LiveSubscription};
-use model::{assistant_end, usage_event};
 
 use control::{RunControl, RunnerLease};
 use std::collections::HashMap;
@@ -31,8 +30,7 @@ use crate::environment::{EnvSpec, Environment};
 use crate::mcp::{self, McpServerInputs};
 use crate::provider::{Cancel, ChatBackend, Gateway, ModelInfo};
 use crate::session::{
-    self, Content, DeliveryRef, Effect, Event, FORMAT_VERSION, Finish, Inject, Outcome, Purpose,
-    Seq, Session, ToolDecl, ToolOutcome,
+    self, Content, DeliveryRef, Effect, Event, Inject, Outcome, Seq, Session, ToolDecl, ToolOutcome,
 };
 use crate::store::{
     AgentRow, Consumption, Cursor, ProviderModelRow, Store, StoredDelivery, UsageTotals,
@@ -42,6 +40,10 @@ use crate::{Error, Limits, Result};
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct CreateAgent {
+    /// Retired. Only 2 is accepted; the field stays so an old client gets a clear error
+    /// instead of silently creating a journal it cannot read.
+    #[serde(default)]
+    pub format_version: Option<u32>,
     pub name: String,
     pub instructions: String,
     pub provider_model: i64,
@@ -212,19 +214,13 @@ impl<F: BackendFactory> Engine<F> {
     // ------------------------------------------------------------- lifecycle
 
     pub async fn create_agent(&self, input: CreateAgent) -> Result<AgentRow> {
-        self.create_agent_with_format(input, session::COMPLETED_FORMAT_VERSION)
-            .await
-    }
-
-    pub async fn create_agent_with_format(
-        &self,
-        input: CreateAgent,
-        format_version: u32,
-    ) -> Result<AgentRow> {
-        if !session::supports_format(format_version) {
+        if input
+            .format_version
+            .is_some_and(|version| version != session::FORMAT_VERSION)
+        {
             return Err(Error::FormatVersion {
-                found: format_version,
-                expected: session::COMPLETED_FORMAT_VERSION,
+                found: input.format_version.unwrap_or_default(),
+                expected: session::FORMAT_VERSION,
             });
         }
         self.store
@@ -254,13 +250,7 @@ impl<F: BackendFactory> Engine<F> {
         // Reject an unusable environment at creation, not on the first tool call.
         env_spec(&cwd, &env)?;
 
-        let mut journal = Session::create_with_format(
-            &session_id,
-            &cwd,
-            &now,
-            self.limits.clone(),
-            format_version,
-        )?;
+        let mut journal = Session::create(&session_id, &cwd, &now, self.limits.clone())?;
         journal.append(
             Event::ProviderModelChanged {
                 provider_model: input.provider_model,
@@ -306,8 +296,7 @@ impl<F: BackendFactory> Engine<F> {
             preview: None,
             usage: UsageTotals::default(),
         };
-        self.store
-            .create_agent_session(&agent, format_version, journal.entries())?;
+        self.store.create_agent_session(&agent, journal.entries())?;
         Ok(agent)
     }
 
@@ -671,8 +660,7 @@ impl<F: BackendFactory> Engine<F> {
         let mut text = String::new();
         for entry in journal.entries().iter().rev() {
             match &entry.event {
-                Event::AssistantDelta { text: delta, .. }
-                | Event::AssistantFinished { text: delta, .. } => text.insert_str(0, delta),
+                Event::AssistantFinished { text: delta, .. } => text.insert_str(0, delta),
                 Event::AssistantStart { .. } => break,
                 _ => {}
             }
@@ -730,118 +718,6 @@ impl<F: BackendFactory> Engine<F> {
         self.runners.lock().unwrap().contains_key(agent_id)
     }
 
-    /// Replace history before `keep_from` with a summary.
-    ///
-    /// A compaction is a real run in the journal (`compact: true`, purpose `compaction`),
-    /// so its prompt, usage and outcome are all inspectable. If it fails, nothing moves:
-    /// the floor only advances when a summary was actually produced.
-    #[allow(clippy::too_many_arguments)]
-    async fn compact(
-        &self,
-        journal: &mut Session,
-        agent_id: &str,
-        row: &ProviderModelRow,
-        info: &ModelInfo,
-        keep_from: Seq,
-        deliveries: &[&str],
-        cancel: &Cancel,
-    ) -> Result<()> {
-        let config = journal.state().config().ok_or(Error::Invalid {
-            seq: journal.last_seq(),
-            reason: "configuration incomplete",
-        })?;
-        let context = journal.last_seq();
-        let compiled = session::compile_compaction(journal, keep_from, info.capabilities)?;
-        let backend = self.factory.build(row)?;
-        let compaction = context + 1;
-        let run = compaction + 1;
-        let assistant = run + 1;
-        self.commit_batch(
-            journal,
-            agent_id,
-            [
-                Event::CompactionStart {
-                    context,
-                    keep_from: Some(keep_from),
-                },
-                Event::RunStart { compact: true },
-                Event::AssistantStart {
-                    run,
-                    purpose: Purpose::Compaction,
-                    context,
-                    config,
-                    request: info.snapshot(row.id),
-                },
-            ],
-            &[],
-        )?;
-        self.store.set_status(agent_id, "running")?;
-
-        let result = self
-            .stream_turn(
-                journal,
-                agent_id,
-                assistant,
-                &backend,
-                compiled,
-                cancel.clone(),
-            )
-            .await;
-
-        let summary = result
-            .as_ref()
-            .ok()
-            .filter(|completion| {
-                completion.finish == Some(Finish::Stop) && completion.calls.is_empty()
-            })
-            .map(|completion| completion.text.trim())
-            .filter(|text| !text.is_empty() && text.len() <= self.limits.max_summary_bytes);
-        let outcome = match (&result, summary) {
-            (Ok(_), Some(_)) => Outcome::Completed,
-            (Err(Error::Cancelled), _) => Outcome::Interrupted,
-            _ => Outcome::Failed,
-        };
-        let (usage, cost) = result
-            .as_ref()
-            .ok()
-            .and_then(|completion| completion.usage)
-            .map(|report| usage_event(assistant, report, info))
-            .unzip();
-        let events = [assistant_end(assistant, outcome, result.as_ref().ok())]
-            .into_iter()
-            .chain(usage)
-            .chain([
-                Event::RunEnd {
-                    run,
-                    status: outcome,
-                    elapsed_ms: None,
-                },
-                Event::CompactionEnd {
-                    compaction,
-                    status: outcome,
-                    summary: summary.map(str::to_owned),
-                    elapsed_ms: None,
-                },
-            ]);
-        let deliveries = if outcome == Outcome::Interrupted {
-            &[]
-        } else {
-            deliveries
-        };
-        self.persist(journal, agent_id, events, deliveries, cost)?;
-
-        match result {
-            // Failing to compact is not a reason to fail the agent: the next request may
-            // still fit, and if it does not, the provider says so with a specific error.
-            Err(Error::Upstream(message)) => {
-                eprintln!("compaction for {agent_id} failed: {message}");
-                Ok(())
-            }
-            Err(Error::Cancelled) => Err(Error::Cancelled),
-            _ => Ok(()),
-        }
-    }
-
     /// Validate the whole transition, durably append it (and settle its inbox rows),
     /// then advance the live projection. Network I/O never runs in a transaction.
     fn commit_batch(
@@ -896,29 +772,15 @@ impl<F: BackendFactory> Engine<F> {
             .map(|delivery| delivery.id.as_str())
             .collect();
         let (row, info) = self.model_row(journal)?;
-        // `keep_from` is the same rule the automatic trigger uses: the newest turn is always
-        // kept, so "nothing droppable" means there is no conversation to summarise yet.
-        let completed = journal.state().format_version() == session::COMPLETED_FORMAT_VERSION;
-        let keep = if completed {
-            session::checkpoint_cut(
-                journal,
-                self.limits.keep_recent_tokens.min(info.context_window / 4),
-            )
-        } else {
-            session::keep_from(
-                journal.entries(),
-                journal.state().floor(),
-                self.limits.keep_recent_tokens,
-            )
-        };
+        // The newest turn is always kept, so "nothing droppable" means there is no
+        // conversation to summarise yet.
+        let keep = session::checkpoint_cut(
+            journal,
+            self.limits.keep_recent_tokens.min(info.context_window / 4),
+        );
         if let Some(keep) = keep {
-            if completed {
-                self.checkpoint(journal, agent_id, &row, &info, keep, &asked, cancel)
-                    .await?;
-            } else {
-                self.compact(journal, agent_id, &row, &info, keep, &asked, cancel)
-                    .await?;
-            }
+            self.checkpoint(journal, agent_id, &row, &info, keep, &asked, cancel)
+                .await?;
         } else {
             self.store.append_transition(
                 journal.id(),
@@ -975,7 +837,7 @@ impl<F: BackendFactory> Engine<F> {
             events.push(event);
         }
         if injected && open_run {
-            events.push(Event::RunStart { compact: false });
+            events.push(Event::RunStart {});
         }
         if !events.is_empty() {
             persist_transition(
@@ -990,13 +852,12 @@ impl<F: BackendFactory> Engine<F> {
         Ok(injected)
     }
 
-    /// Settle open facts from a crashed runner (including legacy half-written compaction).
+    /// Settle open facts from a crashed runner.
     fn recover(&self, journal: &mut Session, agent_id: &str) -> Result<()> {
         let state = journal.state();
-        let mut events = turn_end_events(state, Outcome::Interrupted);
+        let mut events = turn_end_events(state);
         events.extend(interrupted_tools(state, "interrupted by restart"));
-        let legacy = state.format_version() == FORMAT_VERSION;
-        if !legacy && let Some(checkpoint) = state.compaction() {
+        if let Some(checkpoint) = state.compaction() {
             events.push(Event::CheckpointEnd {
                 checkpoint,
                 status: Outcome::Interrupted,
@@ -1004,7 +865,7 @@ impl<F: BackendFactory> Engine<F> {
                 usage: None,
             });
         }
-        let rejected = if !legacy && state.run().is_some() {
+        let rejected = if state.run().is_some() {
             // Steering belongs to the run that was open when it was accepted. A restart
             // cannot resume that run, so these are closed here, not carried forward.
             self.store.pending_steering_ids(agent_id)?
@@ -1023,18 +884,6 @@ impl<F: BackendFactory> Engine<F> {
                 status: Outcome::Interrupted,
                 elapsed_ms: None,
             });
-        }
-        if legacy && let Some(compaction) = state.compaction() {
-            events.push(Event::CompactionEnd {
-                compaction,
-                status: Outcome::Interrupted,
-                summary: None,
-                elapsed_ms: None,
-            });
-        }
-        // Legacy writes could consume input before run.start. Do not reopen an interrupted run.
-        if legacy && state.has_input() && state.run().is_none() {
-            events.push(Event::RunStart { compact: false });
         }
         if !events.is_empty() {
             let consumption: Vec<_> = rejected
@@ -1075,24 +924,14 @@ fn persist_transition(
     })
 }
 
-fn turn_end_events(state: &session::State, status: Outcome) -> Vec<Event> {
-    let mut events = Vec::new();
-    if let Some(thinking) = state.active_thinking() {
-        events.push(Event::ThinkingEnd {
-            thinking,
-            status: Outcome::Interrupted,
-            elapsed_ms: None,
-        });
-    }
-    if let Some(assistant) = state.active_assistant() {
-        events.push(model::interrupted_assistant(
-            state.format_version(),
-            assistant,
-            status,
-            String::new(),
-        ));
-    }
-    events
+fn turn_end_events(state: &session::State) -> Vec<Event> {
+    state
+        .active_assistant()
+        .map(|assistant| {
+            model::interrupted_assistant(assistant, Outcome::Interrupted, String::new())
+        })
+        .into_iter()
+        .collect()
 }
 
 fn interrupted_tools<'a>(

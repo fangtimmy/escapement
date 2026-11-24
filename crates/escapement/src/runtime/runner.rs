@@ -9,7 +9,7 @@ use super::{
 };
 use crate::environment::Environment;
 use crate::mcp::McpClients;
-use crate::session::{self, Event, Outcome, Session};
+use crate::session::{Event, Outcome, Session};
 use crate::store::PendingKind;
 use crate::{Error, Result};
 
@@ -131,24 +131,6 @@ impl<F: BackendFactory> Engine<F> {
             .pending_batch(agent_id, PendingKind::Messages, budget)?;
         if pending.is_empty() {
             return Ok(BoundaryWork::Idle);
-        }
-        let (row, info) = self.model_row(journal)?;
-        if journal.state().format_version() == session::FORMAT_VERSION
-            && session::should_compact(
-                journal.entries(),
-                journal.state().floor(),
-                info.context_window,
-                &self.limits,
-            )
-            && let Some(keep) = session::keep_from(
-                journal.entries(),
-                journal.state().floor(),
-                self.limits.keep_recent_tokens,
-            )
-        {
-            self.compact(journal, agent_id, &row, &info, keep, &[], &control.stop)
-                .await?;
-            self.store.set_status(agent_id, "idle")?;
         }
         if control.stop.is_cancelled() || !self.inject(journal, agent_id, &pending, true)? {
             return Ok(BoundaryWork::Retry);

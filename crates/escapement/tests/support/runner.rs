@@ -121,7 +121,7 @@ async fn dropping_a_foreground_runner_releases_its_slot_for_recovery() {
 
 #[tokio::test]
 async fn preempt_on_a_completed_item_journal_interrupts_and_continues_the_same_run() {
-    let h = Harness::new_v2(vec![
+    let h = Harness::new(vec![
         Scripted {
             wait_for_cancel: true,
             ..Default::default()
@@ -163,7 +163,7 @@ async fn preempt_on_a_completed_item_journal_interrupts_and_continues_the_same_r
 #[tokio::test]
 async fn step_on_a_completed_item_journal_lands_at_the_next_step() {
     let release = Arc::new(Notify::new());
-    let h = Harness::new_v2(vec![
+    let h = Harness::new(vec![
         Scripted {
             release: Some(release.clone()),
             ..turn("first reply")
@@ -207,7 +207,7 @@ async fn step_on_a_completed_item_journal_lands_at_the_next_step() {
 
 #[tokio::test]
 async fn steering_without_an_open_run_is_refused() {
-    let h = Harness::new_v2(vec![turn("unused")]).await;
+    let h = Harness::new(vec![turn("unused")]).await;
     let error = h
         .engine
         .deliver(
@@ -240,7 +240,7 @@ async fn steering_without_an_open_run_is_refused() {
 
 #[tokio::test]
 async fn cancel_rejects_queued_steering_instead_of_carrying_it_into_the_next_run() {
-    let h = Harness::new_v2(vec![
+    let h = Harness::new(vec![
         Scripted {
             wait_for_cancel: true,
             ..Default::default()
@@ -272,7 +272,7 @@ async fn cancel_rejects_queued_steering_instead_of_carrying_it_into_the_next_run
 
 #[tokio::test]
 async fn a_completed_item_journal_can_be_rewound_to_a_run_end() {
-    let h = Harness::new_v2(vec![turn("first"), turn("second"), turn("third")]).await;
+    let h = Harness::new(vec![turn("first"), turn("second"), turn("third")]).await;
     let session = h.journal().id().to_string();
     submit(&h, Inject::Turn, "one");
     wait_for_idle(&h).await;

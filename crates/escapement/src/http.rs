@@ -176,7 +176,7 @@ async fn health() -> Json<Value> {
         "api_version": API_VERSION,
         "format_version": crate::session::FORMAT_VERSION,
         "compile_version": crate::session::COMPILE_VERSION,
-        "supported_format_versions": [crate::session::FORMAT_VERSION, crate::session::COMPLETED_FORMAT_VERSION],
+        "supported_format_versions": [crate::session::FORMAT_VERSION],
         "time": now(),
     }))
 }
@@ -247,20 +247,13 @@ async fn get_provider_model(State(ctx): State<Ctx>, Path(id): Path<i64>) -> ApiR
 struct NewAgent {
     #[serde(flatten)]
     agent: CreateAgent,
-    format_version: Option<u32>,
 }
 
 async fn create_agent(
     State(ctx): State<Ctx>,
     Json(body): Json<NewAgent>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    let agent = ctx
-        .create_agent_with_format(
-            body.agent,
-            body.format_version
-                .unwrap_or(crate::session::COMPLETED_FORMAT_VERSION),
-        )
-        .await?;
+    let agent = ctx.create_agent(body.agent).await?;
     let view = agent_json(&ctx, &agent, true)?;
     Ok((StatusCode::CREATED, Json(view)))
 }

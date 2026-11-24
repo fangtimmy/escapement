@@ -75,7 +75,6 @@ CREATE TABLE IF NOT EXISTS inbox (
   -- primary key stays a durable idempotency gate: two concurrent `deliver` calls with the same
   -- id can never both be "fresh", even if the journal entry is written in between.
   consumed_seq INTEGER,
-  target_run INTEGER,
   PRIMARY KEY (agent_id, delivery_id)
 );
 "#;
@@ -116,12 +115,7 @@ fn migrate(conn: &Connection) -> Result<()> {
         tx.pragma_update(None, "user_version", 1)?;
     }
     if schema_version < 2 {
-        if !tx
-            .prepare("SELECT 1 FROM pragma_table_info('inbox') WHERE name = 'target_run'")?
-            .exists([])?
-        {
-            tx.execute("ALTER TABLE inbox ADD COLUMN target_run INTEGER", [])?;
-        }
+        // `target_run` is no longer used; an older database may still carry the column.
         tx.pragma_update(None, "user_version", 2)?;
     }
     tx.commit()?;
@@ -266,19 +260,14 @@ impl Store {
         insert_agent_row(&self.lock(), agent)
     }
 
-    pub(crate) fn create_agent_session(
-        &self,
-        agent: &AgentRow,
-        format_version: u32,
-        entries: &[Entry],
-    ) -> Result<()> {
+    pub(crate) fn create_agent_session(&self, agent: &AgentRow, entries: &[Entry]) -> Result<()> {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
         insert_session_row(
             &tx,
             &agent.session_id,
             &agent.id,
-            format_version,
+            crate::session::FORMAT_VERSION,
             &agent.created_at,
         )?;
         insert_agent_row(&tx, agent)?;
@@ -287,18 +276,12 @@ impl Store {
         Ok(())
     }
 
-    pub fn insert_session(
-        &self,
-        session_id: &str,
-        agent_id: &str,
-        format_version: u32,
-        created_at: &str,
-    ) -> Result<()> {
+    pub fn insert_session(&self, session_id: &str, agent_id: &str, created_at: &str) -> Result<()> {
         insert_session_row(
             &self.lock(),
             session_id,
             agent_id,
-            format_version,
+            crate::session::FORMAT_VERSION,
             created_at,
         )
     }
@@ -1205,11 +1188,7 @@ mod tests {
         store.lock().execute_batch("CREATE TRIGGER fail_consumption BEFORE UPDATE OF consumed_seq ON inbox BEGIN SELECT RAISE(ABORT, 'forced fault'); END;").unwrap();
         assert!(
             journal
-                .transition(
-                    [event.clone(), Event::RunStart { compact: false }],
-                    "b".into(),
-                    persist
-                )
+                .transition([event.clone(), Event::RunStart {}], "b".into(), persist)
                 .is_err()
         );
         assert_eq!(journal.last_seq(), 0);
@@ -1222,11 +1201,7 @@ mod tests {
             .execute_batch("DROP TRIGGER fail_consumption")
             .unwrap();
         journal
-            .transition(
-                [event, Event::RunStart { compact: false }],
-                "b".into(),
-                persist,
-            )
+            .transition([event, Event::RunStart {}], "b".into(), persist)
             .unwrap();
         let replay = crate::Session::open(
             journal.id(),
@@ -1299,7 +1274,6 @@ mod tests {
         store
             .create_agent_session(
                 &agent,
-                1,
                 &[Entry {
                     seq: 0,
                     at: "a".into(),

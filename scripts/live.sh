@@ -6,6 +6,11 @@
 #   scripts/live.sh reset         stop, delete the data dir, start fresh
 #   scripts/live.sh smoke [text|tool] [model]
 #   scripts/live.sh matrix        text + tool smoke on both configured models
+#   scripts/live.sh steer [model] steer an active run
+#   scripts/live.sh preempt [model] interrupt and continue the same run
+#   scripts/live.sh control       steer + preempt on both configured models
+#   scripts/live.sh rewind [model] truncate a journal and continue after it
+#   scripts/live.sh formats       assert only format 2 exists
 #   scripts/live.sh events <sid>  print a compact journal tail
 #   scripts/live.sh logs          tail the daemon log
 #
@@ -35,7 +40,6 @@ BIN="$ROOT/target/debug/escapementd"
 PID_FILE="$ESCAPEMENT_DATA_DIR/daemon.pid"
 LOG_FILE="$ESCAPEMENT_DATA_DIR/daemon.log"
 TOKEN_FILE="$ESCAPEMENT_DATA_DIR/token"
-FORMAT="${ESCAPEMENT_FORMAT:-2}"
 
 die() { echo "error: $*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null 2>&1 || die "$1 is required"; }
@@ -128,11 +132,10 @@ ensure_model() { # model -> provider_models.id
 
 create_agent() { # model_row name -> agent json
     local row=$1 name=$2 body out
-    body=$(jq -nc --arg n "$name" --argjson pm "$row" --argjson fmt "$FORMAT" '{
+    body=$(jq -nc --arg n "$name" --argjson pm "$row" '{
         name: $n,
         instructions: "You are a smoke-test agent. Follow the user instruction exactly and keep replies short.",
         provider_model: $pm,
-        format_version: $fmt,
         code_mode: true
     }')
     out=$(api POST /agents "$body")
@@ -149,8 +152,8 @@ deliver_turn() { # agent_id text
 }
 
 # Poll the durable journal until the first run.end lands. Writes one JSON entry per line.
-wait_run() { # session_id out_file timeout_seconds
-    local sid=$1 out=$2 timeout=${3:-240} cursor=0 deadline page next
+wait_run() { # session_id out_file timeout_seconds [from_seq]
+    local sid=$1 out=$2 timeout=${3:-240} cursor=${4:-0} deadline page next
     deadline=$((SECONDS + timeout))
     : >"$out"
     while ((SECONDS < deadline)); do
@@ -241,6 +244,17 @@ cmd_smoke() {
 open_run() { # session_id -> run.start seq of the last run
     api GET "/sessions/$1/events?from_seq=0&limit=1000" \
         | jq -r '[.items[] | select(.kind == "run.start")] | last | .seq // empty'
+}
+
+wait_agent_idle() { # agent_id timeout
+    local aid=$1 timeout=${2:-30} deadline status
+    deadline=$((SECONDS + timeout))
+    while ((SECONDS < deadline)); do
+        status=$(api GET "/agents/$aid" | jq -r '.status // empty')
+        [[ "$status" == idle ]] && return 0
+        sleep 0.1
+    done
+    return 1
 }
 
 wait_open_run() { # session_id timeout -> run.start seq
@@ -334,6 +348,63 @@ cmd_preempt() {
     return 1
 }
 
+# Rewind must truncate the journal and leave the session usable, without touching the model.
+cmd_rewind() {
+    local model=${1:-$ESCAPEMENT_MODEL} row agent aid sid tmp cut last events
+    row=$(ensure_model "$model")
+    agent=$(create_agent "$row" "rewind-$(date +%s)-$RANDOM")
+    aid=$(jq -r '.id' <<<"$agent")
+    sid=$(jq -r '.session.id' <<<"$agent")
+    echo "==> rewind / $model  agent=$aid session=$sid"
+    deliver_turn "$aid" "Reply with exactly: FIRST-OK" >/dev/null
+    tmp=$(mktemp)
+    wait_run "$sid" "$tmp" 120 || die "first turn timed out"
+    rm -f "$tmp"
+    wait_agent_idle "$aid" || die "agent never went idle"
+    cut=$(api GET "/sessions/$sid/checkpoints" | jq -r '[.items[] | select(.kind == "turn")] | first | .seq // empty')
+    [[ -n "$cut" ]] || die "no turn checkpoint"
+    deliver_turn "$aid" "Reply with exactly: SECOND-OK" >/dev/null
+    tmp=$(mktemp)
+    wait_run "$sid" "$tmp" 120 || die "second turn timed out"
+    rm -f "$tmp"
+    wait_agent_idle "$aid" || die "agent never went idle"
+    out=$(api POST "/sessions/$sid/rewind" "$(jq -nc --argjson s "$cut" '{to_seq:$s}')")
+    jq -e --argjson s "$cut" '.last_seq == $s' >/dev/null <<<"$out" || die "rewind failed: $out"
+    last=$(api GET "/sessions/$sid" | jq -r '.last_seq')
+    [[ "$last" == "$cut" ]] || die "last_seq $last != $cut"
+    events=$(api GET "/sessions/$sid/events?from_seq=0&limit=1000")
+    jq -e '[.items[] | select(.kind == "run.start")] | length == 1' >/dev/null <<<"$events" \
+        || die "rewind left more than one run"
+    jq -e '[.items[] | select(.kind == "assistant.end") | (.event.text // "") | contains("SECOND-OK")] | any | not' >/dev/null <<<"$events" \
+        || die "rewind kept the truncated turn"
+    deliver_turn "$aid" "Reply with exactly: THIRD-OK" >/dev/null
+    tmp=$(mktemp)
+    wait_run "$sid" "$tmp" 120 $((cut + 1)) || die "post-rewind turn timed out"
+    status=$(run_status "$tmp")
+    text=$(assistant_text "$tmp")
+    rm -f "$tmp"
+    [[ "$status" == completed ]] || die "post-rewind run ended $status"
+    jq -en --arg t "$text" '$t | contains("THIRD-OK")' >/dev/null || die "post-rewind reply missing"
+    echo "    truncated to $cut and continued with THIRD-OK"
+    echo "    OK"
+}
+
+# Only format 2 exists; a create request asking for 1 must be refused.
+cmd_formats() {
+    local health code
+    health=$(api GET /health)
+    jq -e '.supported_format_versions == [2]' >/dev/null <<<"$health" \
+        || die "health advertises $health"
+    code=$(curl -s -o /tmp/escapement-format.out -w '%{http_code}' \
+        -X POST "$BASE/agents" \
+        -H "authorization: Bearer $(token)" \
+        -H 'content-type: application/json' \
+        -d '{"name":"old","instructions":"x","provider_model":1,"format_version":1}')
+    [[ "$code" == 400 ]] || die "format 1 create returned $code"
+    rm -f /tmp/escapement-format.out
+    echo "==> formats: supported [2], format 1 rejected with 400  OK"
+}
+
 cmd_control() {
     local model failed=0
     for model in "$ESCAPEMENT_MODEL" "$ESCAPEMENT_MODEL_ALT"; do
@@ -375,6 +446,8 @@ case "${1:-}" in
     steer) shift; cmd_steer "$@" ;;
     preempt) shift; cmd_preempt "$@" ;;
     control) cmd_control ;;
+    rewind) shift; cmd_rewind "$@" ;;
+    formats) cmd_formats ;;
     events) shift; [[ $# -eq 1 ]] || die "usage: $0 events <session_id>"; cmd_events "$1" ;;
     logs) cmd_logs ;;
     *)

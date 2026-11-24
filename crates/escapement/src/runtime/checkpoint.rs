@@ -19,9 +19,7 @@ impl<F: BackendFactory> Engine<F> {
         let compile =
             |journal: &Session| session::compile(journal, info.capabilities, max_output_tokens);
         let first = compile(journal);
-        if journal.state().format_version() != session::COMPLETED_FORMAT_VERSION
-            || info.context_window == 0
-        {
+        if journal.state().format_version() != session::FORMAT_VERSION || info.context_window == 0 {
             return first;
         }
         let hard_budget = info.context_window.saturating_sub(max_output_tokens);

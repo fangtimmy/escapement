@@ -52,7 +52,6 @@ export type Event =
       type: "delivery_rejected";
     }
   | {
-      compact: boolean;
       type: "run_start";
     }
   | {
@@ -64,24 +63,9 @@ export type Event =
   | {
       config: ConfigRefs;
       context: number;
-      purpose: Purpose;
       request: RequestSnapshot;
       run: number;
       type: "assistant_start";
-    }
-  | {
-      assistant: number;
-      text: string;
-      type: "assistant_delta";
-    }
-  | {
-      assistant: number;
-      calls: Call[];
-      elapsed_ms?: number | null;
-      finish?: Finish | null;
-      response: ResponseMeta;
-      status: Outcome;
-      type: "assistant_end";
     }
   | {
       assistant: number;
@@ -92,22 +76,6 @@ export type Event =
       status: Outcome;
       text?: string;
       type: "assistant_finished";
-    }
-  | {
-      assistant: number;
-      source?: string | null;
-      type: "thinking_start";
-    }
-  | {
-      text: string;
-      thinking: number;
-      type: "thinking_delta";
-    }
-  | {
-      elapsed_ms?: number | null;
-      status: Outcome;
-      thinking: number;
-      type: "thinking_end";
     }
   | {
       assistant: number;
@@ -156,18 +124,6 @@ export type Event =
       summary?: string | null;
       type: "checkpoint_end";
       usage?: UsageReport | null;
-    }
-  | {
-      context: number;
-      keep_from?: number | null;
-      type: "compaction_start";
-    }
-  | {
-      compaction: number;
-      elapsed_ms?: number | null;
-      status: Outcome;
-      summary?: string | null;
-      type: "compaction_end";
     };
 export type McpServer = {
   /**
@@ -200,7 +156,6 @@ export type ImageDetail = "low" | "high" | "auto";
  */
 export type Inject = "turn" | "step" | "preempt" | "compact";
 export type Outcome = "completed" | "interrupted" | "failed" | "cancelled";
-export type Purpose = "reply" | "compaction";
 export type Finish = "stop" | "tool_calls" | "length" | "error";
 /**
  * Side-effect classification. `Unknown` is never retried automatically.

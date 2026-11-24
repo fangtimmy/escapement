@@ -402,9 +402,6 @@
         {
           "type": "object",
           "properties": {
-            "compact": {
-              "type": "boolean"
-            },
             "type": {
               "type": "string",
               "const": "run_start"
@@ -412,8 +409,7 @@
           },
           "additionalProperties": false,
           "required": [
-            "type",
-            "compact"
+            "type"
           ]
         },
         {
@@ -458,9 +454,6 @@
               "format": "uint64",
               "minimum": 0
             },
-            "purpose": {
-              "$ref": "#/definitions/Purpose"
-            },
             "request": {
               "$ref": "#/definitions/RequestSnapshot"
             },
@@ -478,89 +471,9 @@
           "required": [
             "type",
             "run",
-            "purpose",
             "context",
             "config",
             "request"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "assistant": {
-              "type": "integer",
-              "format": "uint64",
-              "minimum": 0
-            },
-            "text": {
-              "type": "string"
-            },
-            "type": {
-              "type": "string",
-              "const": "assistant_delta"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "type",
-            "assistant",
-            "text"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "assistant": {
-              "type": "integer",
-              "format": "uint64",
-              "minimum": 0
-            },
-            "calls": {
-              "type": "array",
-              "items": {
-                "$ref": "#/definitions/Call"
-              }
-            },
-            "elapsed_ms": {
-              "type": [
-                "integer",
-                "null"
-              ],
-              "format": "uint64",
-              "minimum": 0
-            },
-            "finish": {
-              "anyOf": [
-                {
-                  "$ref": "#/definitions/Finish"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            },
-            "response": {
-              "allOf": [
-                {
-                  "$ref": "#/definitions/ResponseMeta"
-                }
-              ]
-            },
-            "status": {
-              "$ref": "#/definitions/Outcome"
-            },
-            "type": {
-              "type": "string",
-              "const": "assistant_end"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "type",
-            "assistant",
-            "status",
-            "calls",
-            "response"
           ]
         },
         {
@@ -616,85 +529,6 @@
             "status",
             "calls",
             "response"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "assistant": {
-              "type": "integer",
-              "format": "uint64",
-              "minimum": 0
-            },
-            "source": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "type": {
-              "type": "string",
-              "const": "thinking_start"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "type",
-            "assistant"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "text": {
-              "type": "string"
-            },
-            "thinking": {
-              "type": "integer",
-              "format": "uint64",
-              "minimum": 0
-            },
-            "type": {
-              "type": "string",
-              "const": "thinking_delta"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "type",
-            "thinking",
-            "text"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "elapsed_ms": {
-              "type": [
-                "integer",
-                "null"
-              ],
-              "format": "uint64",
-              "minimum": 0
-            },
-            "status": {
-              "$ref": "#/definitions/Outcome"
-            },
-            "thinking": {
-              "type": "integer",
-              "format": "uint64",
-              "minimum": 0
-            },
-            "type": {
-              "type": "string",
-              "const": "thinking_end"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "type",
-            "thinking",
-            "status"
           ]
         },
         {
@@ -883,70 +717,6 @@
             "checkpoint",
             "status"
           ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "context": {
-              "type": "integer",
-              "format": "uint64",
-              "minimum": 0
-            },
-            "keep_from": {
-              "type": [
-                "integer",
-                "null"
-              ],
-              "format": "uint64",
-              "minimum": 0
-            },
-            "type": {
-              "type": "string",
-              "const": "compaction_start"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "type",
-            "context"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "compaction": {
-              "type": "integer",
-              "format": "uint64",
-              "minimum": 0
-            },
-            "elapsed_ms": {
-              "type": [
-                "integer",
-                "null"
-              ],
-              "format": "uint64",
-              "minimum": 0
-            },
-            "status": {
-              "$ref": "#/definitions/Outcome"
-            },
-            "summary": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "type": {
-              "type": "string",
-              "const": "compaction_end"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "type",
-            "compaction",
-            "status"
-          ]
         }
       ]
     },
@@ -1044,21 +814,6 @@
         "interrupted",
         "failed",
         "cancelled"
-      ]
-    },
-    "Purpose": {
-      "oneOf": [
-        {
-          "type": "string",
-          "enum": [
-            "reply"
-          ]
-        },
-        {
-          "description": "Summarizing context inside a compaction run.",
-          "type": "string",
-          "const": "compaction"
-        }
       ]
     },
     "RequestSnapshot": {

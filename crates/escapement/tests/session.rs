@@ -3,7 +3,7 @@
 
 use escapement::session::{
     COMPILE_VERSION, Call, CallRef, Capabilities, Content, DeliveryRef, Effect, Event, Finish,
-    Inject, Outcome, Purpose, RequestSnapshot, Session, ToolDecl, ToolOutcome, compile, compile_at,
+    Inject, Outcome, RequestSnapshot, Session, ToolDecl, ToolOutcome, compile,
 };
 use escapement::{Error, Limits};
 use serde_json::json;
@@ -76,11 +76,11 @@ fn user(session: &mut Session, text: &str) {
         .unwrap();
 }
 
-fn start_turn(session: &mut Session, purpose: Purpose) -> u64 {
-    start_turn_version(session, purpose, COMPILE_VERSION)
+fn start_turn(session: &mut Session) -> u64 {
+    start_turn_version(session, COMPILE_VERSION)
 }
 
-fn start_turn_version(session: &mut Session, purpose: Purpose, compile_version: u32) -> u64 {
+fn start_turn_version(session: &mut Session, compile_version: u32) -> u64 {
     let config = session.state().config().unwrap();
     let run = session.state().run().unwrap();
     let context = session.last_seq();
@@ -88,7 +88,6 @@ fn start_turn_version(session: &mut Session, purpose: Purpose, compile_version: 
         .append(
             Event::AssistantStart {
                 run,
-                purpose,
                 context,
                 config,
                 request: RequestSnapshot {
@@ -104,70 +103,41 @@ fn start_turn_version(session: &mut Session, purpose: Purpose, compile_version: 
         .unwrap()
 }
 
-/// One completed `compact: true` run: the machinery a compaction needs in order to finish.
-fn compact_turn(session: &mut Session, summary: &str) {
-    session
-        .append(Event::RunStart { compact: true }, at())
-        .unwrap();
-    let assistant = start_turn(session, Purpose::Compaction);
+fn reply(session: &mut Session, text: &str) {
+    let assistant = start_turn(session);
     session
         .append(
-            Event::AssistantDelta {
-                assistant,
-                text: summary.to_string(),
-            },
-            at(),
-        )
-        .unwrap();
-    session
-        .append(
-            Event::AssistantEnd {
+            Event::AssistantFinished {
                 assistant,
                 status: Outcome::Completed,
                 finish: Some(Finish::Stop),
+                text: text.to_string(),
+                reasoning: String::new(),
                 calls: Vec::new(),
                 response: Default::default(),
-                elapsed_ms: None,
-            },
-            at(),
-        )
-        .unwrap();
-    session
-        .append(
-            Event::RunEnd {
-                run: session.state().run().unwrap(),
-                status: Outcome::Completed,
-                elapsed_ms: None,
             },
             at(),
         )
         .unwrap();
 }
 
-fn reply(session: &mut Session, text: &str) {
-    let assistant = start_turn(session, Purpose::Reply);
+fn checkpoint_start(session: &mut Session, keep_from: u64) -> u64 {
     session
         .append(
-            Event::AssistantDelta {
-                assistant,
-                text: text.to_string(),
+            Event::CheckpointStart {
+                context: session.last_seq(),
+                keep_from,
+                request: RequestSnapshot {
+                    compile_version: COMPILE_VERSION,
+                    provider_model: 1,
+                    max_output_tokens: 1024,
+                    context_window: 100_000,
+                    capabilities: caps(),
+                },
             },
             at(),
         )
-        .unwrap();
-    session
-        .append(
-            Event::AssistantEnd {
-                assistant,
-                status: Outcome::Completed,
-                finish: Some(Finish::Stop),
-                calls: Vec::new(),
-                response: Default::default(),
-                elapsed_ms: None,
-            },
-            at(),
-        )
-        .unwrap();
+        .unwrap()
 }
 
 #[test]
@@ -204,6 +174,23 @@ fn unknown_format_version_is_refused_on_open() {
     };
     let err = Session::open("s1", entries, limits).unwrap_err();
     assert!(matches!(err, Error::FormatVersion { found: 99, .. }));
+
+    // Format 1 is retired: it is refused, not translated on read.
+    let session = Session::create("s1", "/work", &at(), Limits::default()).unwrap();
+    let mut entries = session.entries().to_vec();
+    entries[0].event = Event::SessionCreated {
+        format_version: 1,
+        id: "s1".into(),
+        cwd: "/work".into(),
+    };
+    let err = Session::open("s1", entries, Limits::default()).unwrap_err();
+    assert!(matches!(
+        err,
+        Error::FormatVersion {
+            found: 1,
+            expected: 2
+        }
+    ));
     let _ = session;
 }
 
@@ -221,9 +208,7 @@ fn a_gap_in_the_journal_is_refused() {
 fn configuration_changes_only_at_a_run_boundary() {
     let mut session = configured();
     user(&mut session, "hi");
-    session
-        .append(Event::RunStart { compact: false }, at())
-        .unwrap();
+    session.append(Event::RunStart {}, at()).unwrap();
     let err = session
         .append(
             Event::InstructionsChanged {
@@ -238,9 +223,7 @@ fn configuration_changes_only_at_a_run_boundary() {
 #[test]
 fn a_run_needs_input() {
     let mut session = configured();
-    let err = session
-        .append(Event::RunStart { compact: false }, at())
-        .unwrap_err();
+    let err = session.append(Event::RunStart {}, at()).unwrap_err();
     assert!(matches!(
         err,
         Error::Invalid {
@@ -254,10 +237,8 @@ fn a_run_needs_input() {
 fn a_turn_cannot_start_before_tools_settle() {
     let mut session = configured();
     user(&mut session, "run ls");
-    session
-        .append(Event::RunStart { compact: false }, at())
-        .unwrap();
-    let assistant = start_turn(&mut session, Purpose::Reply);
+    session.append(Event::RunStart {}, at()).unwrap();
+    let assistant = start_turn(&mut session);
     let call = Call {
         name: "bash".into(),
         arguments: json!({ "path": "/work" }),
@@ -265,13 +246,14 @@ fn a_turn_cannot_start_before_tools_settle() {
     };
     session
         .append(
-            Event::AssistantEnd {
+            Event::AssistantFinished {
                 assistant,
                 status: Outcome::Completed,
                 finish: Some(Finish::ToolCalls),
+                text: String::new(),
+                reasoning: String::new(),
                 calls: vec![call],
                 response: Default::default(),
-                elapsed_ms: None,
             },
             at(),
         )
@@ -281,7 +263,6 @@ fn a_turn_cannot_start_before_tools_settle() {
         .append(
             Event::AssistantStart {
                 run: session.state().run().unwrap(),
-                purpose: Purpose::Reply,
                 context: session.last_seq(),
                 config: session.state().config().unwrap(),
                 request: RequestSnapshot {
@@ -329,119 +310,29 @@ fn a_turn_cannot_start_before_tools_settle() {
             at(),
         )
         .unwrap();
-    start_turn(&mut session, Purpose::Reply);
-}
-
-#[test]
-fn thinking_must_close_before_the_turn_ends() {
-    let mut session = configured();
-    user(&mut session, "hi");
-    session
-        .append(Event::RunStart { compact: false }, at())
-        .unwrap();
-    let assistant = start_turn(&mut session, Purpose::Reply);
-    session
-        .append(
-            Event::ThinkingStart {
-                assistant,
-                source: None,
-            },
-            at(),
-        )
-        .unwrap();
-    let err = session
-        .append(
-            Event::AssistantEnd {
-                assistant,
-                status: Outcome::Completed,
-                finish: Some(Finish::Stop),
-                calls: Vec::new(),
-                response: Default::default(),
-                elapsed_ms: None,
-            },
-            at(),
-        )
-        .unwrap_err();
-    assert!(matches!(
-        err,
-        Error::Invalid {
-            reason: "thinking must end first",
-            ..
-        }
-    ));
-}
-
-#[test]
-fn a_completed_turn_cannot_rest_on_interrupted_thinking() {
-    let mut session = configured();
-    user(&mut session, "hi");
-    session
-        .append(Event::RunStart { compact: false }, at())
-        .unwrap();
-    let assistant = start_turn(&mut session, Purpose::Reply);
-    session
-        .append(
-            Event::ThinkingStart {
-                assistant,
-                source: None,
-            },
-            at(),
-        )
-        .unwrap();
-    let thinking = session.last_seq();
-    session
-        .append(
-            Event::ThinkingEnd {
-                thinking,
-                status: Outcome::Interrupted,
-                elapsed_ms: None,
-            },
-            at(),
-        )
-        .unwrap();
-    let err = session
-        .append(
-            Event::AssistantEnd {
-                assistant,
-                status: Outcome::Completed,
-                finish: Some(Finish::Stop),
-                calls: Vec::new(),
-                response: Default::default(),
-                elapsed_ms: None,
-            },
-            at(),
-        )
-        .unwrap_err();
-    assert!(matches!(
-        err,
-        Error::Invalid {
-            reason: "completed assistant has interrupted thinking",
-            ..
-        }
-    ));
+    start_turn(&mut session);
 }
 
 #[test]
 fn finish_must_match_the_calls() {
     let mut session = configured();
     user(&mut session, "hi");
-    session
-        .append(Event::RunStart { compact: false }, at())
-        .unwrap();
-    let assistant = start_turn(&mut session, Purpose::Reply);
+    session.append(Event::RunStart {}, at()).unwrap();
+    let assistant = start_turn(&mut session);
     let err = session
         .append(
-            Event::AssistantEnd {
+            Event::AssistantFinished {
                 assistant,
                 status: Outcome::Completed,
                 finish: Some(Finish::Stop),
+                text: String::new(),
+                reasoning: String::new(),
                 calls: vec![Call {
                     name: "read".into(),
                     arguments: json!({ "path": "/work/a" }),
                     wire_id: "w1".into(),
                 }],
                 response: Default::default(),
-                elapsed_ms: None,
             },
             at(),
         )
@@ -456,46 +347,25 @@ fn finish_must_match_the_calls() {
 }
 
 #[test]
-fn deltas_are_bounded() {
-    let mut session = configured();
-    user(&mut session, "hi");
-    session
-        .append(Event::RunStart { compact: false }, at())
-        .unwrap();
-    let assistant = start_turn(&mut session, Purpose::Reply);
-    let err = session
-        .append(
-            Event::AssistantDelta {
-                assistant,
-                text: "x".repeat(1024 * 1024),
-            },
-            at(),
-        )
-        .unwrap_err();
-    assert!(matches!(err, Error::Limit { .. }));
-}
-
-#[test]
 fn wire_ids_are_unique_across_the_session() {
     let mut session = configured();
     for round in 0..2 {
         user(&mut session, "go");
-        session
-            .append(Event::RunStart { compact: false }, at())
-            .unwrap();
-        let assistant = start_turn(&mut session, Purpose::Reply);
+        session.append(Event::RunStart {}, at()).unwrap();
+        let assistant = start_turn(&mut session);
         let result = session.append(
-            Event::AssistantEnd {
+            Event::AssistantFinished {
                 assistant,
                 status: Outcome::Completed,
                 finish: Some(Finish::ToolCalls),
+                text: String::new(),
+                reasoning: String::new(),
                 calls: vec![Call {
                     name: "read".into(),
                     arguments: json!({ "path": "/work/a" }),
                     wire_id: "same".into(),
                 }],
                 response: Default::default(),
-                elapsed_ms: None,
             },
             at(),
         );
@@ -571,23 +441,22 @@ fn a_delivery_is_consumed_at_most_once() {
 fn a_rejected_call_needs_no_start_and_no_effect() {
     let mut session = configured();
     user(&mut session, "go");
-    session
-        .append(Event::RunStart { compact: false }, at())
-        .unwrap();
-    let assistant = start_turn(&mut session, Purpose::Reply);
+    session.append(Event::RunStart {}, at()).unwrap();
+    let assistant = start_turn(&mut session);
     session
         .append(
-            Event::AssistantEnd {
+            Event::AssistantFinished {
                 assistant,
                 status: Outcome::Completed,
                 finish: Some(Finish::ToolCalls),
+                text: String::new(),
+                reasoning: String::new(),
                 calls: vec![Call {
                     name: "nope".into(),
                     arguments: json!({}),
                     wire_id: "w1".into(),
                 }],
                 response: Default::default(),
-                elapsed_ms: None,
             },
             at(),
         )
@@ -631,9 +500,7 @@ fn a_rejected_call_needs_no_start_and_no_effect() {
 fn step_input_is_allowed_inside_a_run() {
     let mut session = configured();
     user(&mut session, "first");
-    session
-        .append(Event::RunStart { compact: false }, at())
-        .unwrap();
+    session.append(Event::RunStart {}, at()).unwrap();
     reply(&mut session, "working");
     // Turn boundary, run still open: this is the step-injection point.
     user(&mut session, "steer");
@@ -655,16 +522,13 @@ fn step_input_is_allowed_inside_a_run() {
 fn config_drift_is_refused() {
     let mut session = configured();
     user(&mut session, "hi");
-    session
-        .append(Event::RunStart { compact: false }, at())
-        .unwrap();
+    session.append(Event::RunStart {}, at()).unwrap();
     let mut config = session.state().config().unwrap();
     config.tools -= 1;
     let err = session
         .append(
             Event::AssistantStart {
                 run: session.state().run().unwrap(),
-                purpose: Purpose::Reply,
                 context: session.last_seq(),
                 config,
                 request: RequestSnapshot {
@@ -688,12 +552,10 @@ fn config_drift_is_refused() {
 }
 
 #[test]
-fn compaction_needs_a_wrapping_run_and_a_summary() {
+fn a_completed_checkpoint_needs_a_summary() {
     let mut session = configured();
     user(&mut session, "hi");
-    session
-        .append(Event::RunStart { compact: false }, at())
-        .unwrap();
+    session.append(Event::RunStart {}, at()).unwrap();
     reply(&mut session, "hello");
     session
         .append(
@@ -705,24 +567,16 @@ fn compaction_needs_a_wrapping_run_and_a_summary() {
             at(),
         )
         .unwrap();
-
-    let compaction = session
-        .append(
-            Event::CompactionStart {
-                context: session.last_seq(),
-                keep_from: Some(5),
-            },
-            at(),
-        )
-        .unwrap();
-    compact_turn(&mut session, "## Goal\nsummary");
+    let keep_from = session.last_seq() + 1;
+    user(&mut session, "next");
+    let checkpoint = checkpoint_start(&mut session, keep_from);
     let err = session
         .append(
-            Event::CompactionEnd {
-                compaction,
+            Event::CheckpointEnd {
+                checkpoint,
                 status: Outcome::Completed,
                 summary: None,
-                elapsed_ms: None,
+                usage: None,
             },
             at(),
         )
@@ -730,19 +584,17 @@ fn compaction_needs_a_wrapping_run_and_a_summary() {
     assert!(matches!(
         err,
         Error::Invalid {
-            reason: "completed compaction without summary",
+            reason: "checkpoint outcome and summary disagree",
             ..
         }
     ));
 }
 
 #[test]
-fn a_failed_compaction_does_not_move_the_floor() {
+fn a_failed_checkpoint_does_not_move_the_floor() {
     let mut session = configured();
     user(&mut session, "hi");
-    session
-        .append(Event::RunStart { compact: false }, at())
-        .unwrap();
+    session.append(Event::RunStart {}, at()).unwrap();
     reply(&mut session, "hello");
     session
         .append(
@@ -754,23 +606,16 @@ fn a_failed_compaction_does_not_move_the_floor() {
             at(),
         )
         .unwrap();
-    let compaction = session
-        .append(
-            Event::CompactionStart {
-                context: session.last_seq(),
-                keep_from: Some(5),
-            },
-            at(),
-        )
-        .unwrap();
-    compact_turn(&mut session, "## Goal\nsummary");
+    let keep_from = session.last_seq() + 1;
+    user(&mut session, "next");
+    let checkpoint = checkpoint_start(&mut session, keep_from);
     session
         .append(
-            Event::CompactionEnd {
-                compaction,
+            Event::CheckpointEnd {
+                checkpoint,
                 status: Outcome::Failed,
                 summary: None,
-                elapsed_ms: None,
+                usage: None,
             },
             at(),
         )
@@ -780,12 +625,10 @@ fn a_failed_compaction_does_not_move_the_floor() {
 }
 
 #[test]
-fn a_completed_compaction_moves_the_floor_and_hides_older_turns() {
+fn a_completed_checkpoint_moves_the_floor_and_hides_older_turns() {
     let mut session = configured();
     user(&mut session, "old question");
-    session
-        .append(Event::RunStart { compact: false }, at())
-        .unwrap();
+    session.append(Event::RunStart {}, at()).unwrap();
     reply(&mut session, "old answer");
     session
         .append(
@@ -800,59 +643,14 @@ fn a_completed_compaction_moves_the_floor_and_hides_older_turns() {
 
     let keep_from = session.last_seq() + 1;
     user(&mut session, "new question");
-    let compaction = session
-        .append(
-            Event::CompactionStart {
-                context: session.last_seq(),
-                keep_from: Some(keep_from),
-            },
-            at(),
-        )
-        .unwrap();
-    // The compaction summarises inside its own run.
-    session
-        .append(Event::RunStart { compact: true }, at())
-        .unwrap();
-    let assistant = start_turn(&mut session, Purpose::Compaction);
+    let checkpoint = checkpoint_start(&mut session, keep_from);
     session
         .append(
-            Event::AssistantDelta {
-                assistant,
-                text: "## Goal\nfinish the task".into(),
-            },
-            at(),
-        )
-        .unwrap();
-    session
-        .append(
-            Event::AssistantEnd {
-                assistant,
-                status: Outcome::Completed,
-                finish: Some(Finish::Stop),
-                calls: Vec::new(),
-                response: Default::default(),
-                elapsed_ms: None,
-            },
-            at(),
-        )
-        .unwrap();
-    session
-        .append(
-            Event::RunEnd {
-                run: session.state().run().unwrap(),
-                status: Outcome::Completed,
-                elapsed_ms: None,
-            },
-            at(),
-        )
-        .unwrap();
-    session
-        .append(
-            Event::CompactionEnd {
-                compaction,
+            Event::CheckpointEnd {
+                checkpoint,
                 status: Outcome::Completed,
                 summary: Some("## Goal\nfinish the task".into()),
-                elapsed_ms: None,
+                usage: None,
             },
             at(),
         )
@@ -865,7 +663,7 @@ fn a_completed_compaction_moves_the_floor_and_hides_older_turns() {
     assert!(rendered.contains("finish the task"));
     assert!(!rendered.contains("old question"));
     assert!(rendered.contains("new question"));
-    let historical = session.prefix(compaction - 1).unwrap();
+    let historical = session.prefix(checkpoint - 1).unwrap();
     assert_eq!(historical.state().floor(), 0);
     let before = compile(&historical, caps(), 1024).unwrap();
     let before = serde_json::to_string(&before.messages).unwrap();
@@ -877,32 +675,22 @@ fn a_completed_compaction_moves_the_floor_and_hides_older_turns() {
 fn compile_maps_roles_and_tools() {
     let mut session = configured();
     user(&mut session, "read a file");
-    session
-        .append(Event::RunStart { compact: false }, at())
-        .unwrap();
-    let assistant = start_turn(&mut session, Purpose::Reply);
+    session.append(Event::RunStart {}, at()).unwrap();
+    let assistant = start_turn(&mut session);
     session
         .append(
-            Event::AssistantDelta {
-                assistant,
-                text: "reading".into(),
-            },
-            at(),
-        )
-        .unwrap();
-    session
-        .append(
-            Event::AssistantEnd {
+            Event::AssistantFinished {
                 assistant,
                 status: Outcome::Completed,
                 finish: Some(Finish::ToolCalls),
+                text: "reading".into(),
+                reasoning: String::new(),
                 calls: vec![Call {
                     name: "read".into(),
                     arguments: json!({ "path": "/work/a" }),
                     wire_id: "w1".into(),
                 }],
                 response: Default::default(),
-                elapsed_ms: None,
             },
             at(),
         )
@@ -950,16 +738,16 @@ fn compile_maps_roles_and_tools() {
 fn a_tool_batch_stays_contiguous_even_when_its_first_result_has_an_image() {
     let mut session = configured();
     user(&mut session, "read two files");
-    session
-        .append(Event::RunStart { compact: false }, at())
-        .unwrap();
-    let assistant = start_turn(&mut session, Purpose::Reply);
+    session.append(Event::RunStart {}, at()).unwrap();
+    let assistant = start_turn(&mut session);
     session
         .append(
-            Event::AssistantEnd {
+            Event::AssistantFinished {
                 assistant,
                 status: Outcome::Completed,
                 finish: Some(Finish::ToolCalls),
+                text: String::new(),
+                reasoning: String::new(),
                 calls: ["pic", "note"]
                     .map(|name| Call {
                         name: "read".into(),
@@ -968,7 +756,6 @@ fn a_tool_batch_stays_contiguous_even_when_its_first_result_has_an_image() {
                     })
                     .to_vec(),
                 response: Default::default(),
-                elapsed_ms: None,
             },
             at(),
         )
@@ -1013,85 +800,34 @@ fn a_tool_batch_stays_contiguous_even_when_its_first_result_has_an_image() {
     assert_eq!(compiled.messages[3]["tool_call_id"], "pic");
     assert_eq!(compiled.messages[4]["tool_call_id"], "note");
     assert_eq!(compiled.messages[5]["content"][1]["type"], "image_url");
-    let legacy = start_turn_version(&mut session, Purpose::Reply, 1);
-    let rebuilt = compile_at(&session, legacy).unwrap();
-    assert_eq!(rebuilt.messages[4]["role"], "user");
-    assert_eq!(rebuilt.messages[5]["tool_call_id"], "note");
 }
 
 #[test]
 fn an_interrupted_turn_stays_in_journal_but_not_in_the_current_projection() {
     let mut session = configured();
     user(&mut session, "go");
-    session
-        .append(Event::RunStart { compact: false }, at())
-        .unwrap();
-    let assistant = start_turn(&mut session, Purpose::Reply);
+    session.append(Event::RunStart {}, at()).unwrap();
+    let assistant = start_turn(&mut session);
     session
         .append(
-            Event::ThinkingStart {
-                assistant,
-                source: None,
-            },
-            at(),
-        )
-        .unwrap();
-    let thinking = session.last_seq();
-    session
-        .append(
-            Event::ThinkingDelta {
-                thinking,
-                text: "half a thought".into(),
-            },
-            at(),
-        )
-        .unwrap();
-    session
-        .append(
-            Event::ThinkingEnd {
-                thinking,
-                status: Outcome::Interrupted,
-                elapsed_ms: None,
-            },
-            at(),
-        )
-        .unwrap();
-    session
-        .append(
-            Event::AssistantDelta {
-                assistant,
-                text: "partial answer".into(),
-            },
-            at(),
-        )
-        .unwrap();
-    session
-        .append(
-            Event::AssistantEnd {
+            Event::AssistantFinished {
                 assistant,
                 status: Outcome::Interrupted,
                 finish: None,
-                calls: vec![Call {
-                    name: "bash".into(),
-                    arguments: json!({ "path": "/work" }),
-                    wire_id: "w9".into(),
-                }],
+                text: "partial answer".into(),
+                reasoning: String::new(),
+                calls: Vec::new(),
                 response: Default::default(),
-                elapsed_ms: None,
             },
             at(),
         )
         .unwrap();
 
-    assert!(session.entries().iter().any(|entry| matches!(&entry.event, Event::AssistantDelta { text, .. } if text == "partial answer")));
+    assert!(session.entries().iter().any(|entry| matches!(
+        &entry.event,
+        Event::AssistantFinished { text, .. } if text == "partial answer"
+    )));
     assert_eq!(compile(&session, caps(), 1024).unwrap().messages.len(), 2);
-    let legacy = start_turn_version(&mut session, Purpose::Reply, 1);
-    let compiled = compile_at(&session, legacy).unwrap();
-    let message = &compiled.messages[2];
-    assert_eq!(message["role"], "assistant");
-    assert_eq!(message["content"][0]["text"], "partial answer");
-    assert!(message.get("tool_calls").is_none());
-    assert!(message.get("reasoning_content").is_none());
 }
 
 #[test]
@@ -1212,52 +948,10 @@ fn latest_changes_are_read_from_the_selected_prefix() {
 }
 
 #[test]
-fn compaction_uses_latest_prompt_even_if_changed_after_the_message_cut() {
-    use escapement::session::compile_compaction;
-
-    let mut session = configured();
-    user(&mut session, "old history");
-    let keep_from = session.last_seq() + 1;
-    user(&mut session, "recent history");
-    session
-        .append(
-            Event::CompactionPromptChanged {
-                text: Some("Extract only durable facts.".into()),
-            },
-            at(),
-        )
-        .unwrap();
-    let request = compile_compaction(&session, keep_from, caps()).unwrap();
-    assert_eq!(
-        request.messages[0]["content"],
-        "Extract only durable facts."
-    );
-    assert!(request.tools.is_empty());
-    assert!(
-        !json!(request.messages)
-            .to_string()
-            .contains("recent history")
-    );
-
-    session
-        .append(Event::CompactionPromptChanged { text: None }, at())
-        .unwrap();
-    let request = compile_compaction(&session, keep_from, caps()).unwrap();
-    assert!(
-        request.messages[0]["content"]
-            .as_str()
-            .unwrap()
-            .contains("## Goal")
-    );
-}
-
-#[test]
 fn opening_a_session_reproduces_its_state() {
     let mut session = configured();
     user(&mut session, "hi");
-    session
-        .append(Event::RunStart { compact: false }, at())
-        .unwrap();
+    session.append(Event::RunStart {}, at()).unwrap();
     reply(&mut session, "hello");
     session
         .append(
@@ -1283,63 +977,10 @@ fn opening_a_session_reproduces_its_state() {
 }
 
 #[test]
-fn a_compaction_without_an_inner_run_is_refused() {
-    // One `compaction.start` + one `compaction.end{completed}` with a hand-written summary would
-    // otherwise move the floor and delete history that no model ever saw — and the floor never
-    // moves back.
-    let mut session = configured();
-    user(&mut session, "hi");
-    session
-        .append(Event::RunStart { compact: false }, at())
-        .unwrap();
-    reply(&mut session, "hello");
-    session
-        .append(
-            Event::RunEnd {
-                run: session.state().run().unwrap(),
-                status: Outcome::Completed,
-                elapsed_ms: None,
-            },
-            at(),
-        )
-        .unwrap();
-    let compaction = session
-        .append(
-            Event::CompactionStart {
-                context: session.last_seq(),
-                keep_from: Some(5),
-            },
-            at(),
-        )
-        .unwrap();
-    let err = session
-        .append(
-            Event::CompactionEnd {
-                compaction,
-                status: Outcome::Completed,
-                summary: Some("## Goal\npretend this was summarised".into()),
-                elapsed_ms: None,
-            },
-            at(),
-        )
-        .unwrap_err();
-    assert!(matches!(
-        err,
-        Error::Invalid {
-            reason: "compaction must contain exactly one compact run",
-            ..
-        }
-    ));
-    assert_eq!(session.state().floor(), 0);
-}
-
-#[test]
 fn a_floor_must_land_on_a_user_message() {
     let mut session = configured();
     user(&mut session, "hi");
-    session
-        .append(Event::RunStart { compact: false }, at())
-        .unwrap();
+    session.append(Event::RunStart {}, at()).unwrap();
     reply(&mut session, "hello");
     session
         .append(
@@ -1355,9 +996,16 @@ fn a_floor_must_land_on_a_user_message() {
     // in the middle of a turn, permanently.
     let err = session
         .append(
-            Event::CompactionStart {
+            Event::CheckpointStart {
                 context: session.last_seq(),
-                keep_from: Some(1),
+                keep_from: 1,
+                request: RequestSnapshot {
+                    compile_version: COMPILE_VERSION,
+                    provider_model: 1,
+                    max_output_tokens: 1024,
+                    context_window: 100_000,
+                    capabilities: caps(),
+                },
             },
             at(),
         )
@@ -1365,7 +1013,7 @@ fn a_floor_must_land_on_a_user_message() {
     assert!(matches!(
         err,
         Error::Invalid {
-            reason: "keep_from must be a user message",
+            reason: "checkpoint cut must be a user message",
             ..
         }
     ));

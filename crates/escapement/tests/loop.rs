@@ -216,13 +216,7 @@ impl Harness {
         limits: Limits,
         script: Vec<Scripted>,
     ) -> Harness {
-        Harness::with_format(context_window, images, limits, script, 2).await
-    }
-
-    /// The same harness on the completed-item journal, where steering and rewind must
-    /// behave identically.
-    async fn new_v2(script: Vec<Scripted>) -> Harness {
-        Harness::with_format(100_000, false, Limits::default(), script, 2).await
+        Harness::with_format(context_window, images, limits, script).await
     }
 
     async fn with_format(
@@ -230,7 +224,6 @@ impl Harness {
         images: bool,
         limits: Limits,
         script: Vec<Scripted>,
-        format: u32,
     ) -> Harness {
         let dir = std::env::temp_dir().join(format!(
             "escapement-test-{}-{}",
@@ -257,21 +250,19 @@ impl Harness {
             &dir,
         ));
         let agent = engine
-            .create_agent_with_format(
-                CreateAgent {
-                    name: "test".into(),
-                    instructions: "You are a test agent.".into(),
-                    provider_model,
-                    reasoning: None,
-                    tools: None,
-                    code_mode: Some(false),
-                    mcp_servers: Default::default(),
-                    compaction_prompt: None,
-                    cwd: Some(dir.join("workspace").display().to_string()),
-                    environment: None,
-                },
-                format,
-            )
+            .create_agent(CreateAgent {
+                format_version: None,
+                name: "test".into(),
+                instructions: "You are a test agent.".into(),
+                provider_model,
+                reasoning: None,
+                tools: None,
+                code_mode: Some(false),
+                mcp_servers: Default::default(),
+                compaction_prompt: None,
+                cwd: Some(dir.join("workspace").display().to_string()),
+                environment: None,
+            })
             .await
             .unwrap();
         Harness {
@@ -962,6 +953,7 @@ async fn an_agent_can_run_its_tools_in_a_container() {
     let agent = harness
         .engine
         .create_agent(CreateAgent {
+            format_version: None,
             name: "boxed".into(),
             instructions: "Run inside a container.".into(),
             provider_model: harness.provider_model,
@@ -1021,6 +1013,7 @@ async fn an_unknown_environment_kind_is_refused_at_creation() {
     let error = harness
         .engine
         .create_agent(CreateAgent {
+            format_version: None,
             name: "bad".into(),
             instructions: "nope".into(),
             provider_model: harness.provider_model,
@@ -1098,7 +1091,7 @@ async fn a_crashed_journal_is_recovered_at_the_next_run() {
     let mut session =
         escapement::Session::create(&session_id, &agent.cwd, &now(), Limits::default()).unwrap();
     use escapement::session::Capabilities;
-    use escapement::session::{Purpose, RequestSnapshot};
+    use escapement::session::RequestSnapshot;
     session
         .append(Event::ProviderModelChanged { provider_model: 1 }, now())
         .unwrap();
@@ -1132,14 +1125,11 @@ async fn a_crashed_journal_is_recovered_at_the_next_run() {
             now(),
         )
         .unwrap();
-    let run = session
-        .append(Event::RunStart { compact: false }, now())
-        .unwrap();
+    let run = session.append(Event::RunStart {}, now()).unwrap();
     session
         .append(
             Event::AssistantStart {
                 run,
-                purpose: Purpose::Reply,
                 context: session.last_seq(),
                 config: session.state().config().unwrap(),
                 request: RequestSnapshot {
@@ -1153,15 +1143,6 @@ async fn a_crashed_journal_is_recovered_at_the_next_run() {
                         reasoning: false,
                     },
                 },
-            },
-            now(),
-        )
-        .unwrap();
-    session
-        .append(
-            Event::AssistantDelta {
-                assistant: session.last_seq(),
-                text: "half an answer".into(),
             },
             now(),
         )
@@ -1181,7 +1162,7 @@ async fn a_crashed_journal_is_recovered_at_the_next_run() {
     };
     harness
         .store
-        .insert_session(&row.session_id, &row.id, 1, &now())
+        .insert_session(&row.session_id, &row.id, &now())
         .unwrap();
     for entry in session.entries() {
         harness.store.append_entry(&row.session_id, entry).unwrap();
@@ -1207,7 +1188,7 @@ async fn a_crashed_journal_is_recovered_at_the_next_run() {
     let interrupted = journal.entries().iter().any(|entry| {
         matches!(
             &entry.event,
-            Event::AssistantEnd {
+            Event::AssistantFinished {
                 status: Outcome::Interrupted,
                 ..
             }
@@ -1219,7 +1200,7 @@ async fn a_crashed_journal_is_recovered_at_the_next_run() {
     let completed = journal.entries().iter().any(|entry| {
         matches!(
             &entry.event,
-            Event::AssistantEnd {
+            Event::AssistantFinished {
                 status: Outcome::Completed,
                 ..
             }
@@ -1250,7 +1231,7 @@ async fn provider_metadata_is_resolved_once_and_reused() {
 
 #[tokio::test]
 async fn recovery_distinguishes_started_and_never_started_tools() {
-    use escapement::session::{CallRef, Purpose};
+    use escapement::session::CallRef;
     let harness = Harness::new(Vec::new()).await;
     let mut journal = harness.journal();
     let first = journal.entries().len();
@@ -1264,9 +1245,7 @@ async fn recovery_distinguishes_started_and_never_started_tools() {
             now(),
         )
         .unwrap();
-    let run = journal
-        .append(Event::RunStart { compact: false }, now())
-        .unwrap();
+    let run = journal.append(Event::RunStart {}, now()).unwrap();
     let row = harness
         .store
         .get_provider_model(harness.provider_model)
@@ -1276,7 +1255,6 @@ async fn recovery_distinguishes_started_and_never_started_tools() {
         .append(
             Event::AssistantStart {
                 run,
-                purpose: Purpose::Reply,
                 context: journal.last_seq(),
                 config: journal.state().config().unwrap(),
                 request: escapement::provider::ModelInfo::from_metadata(&row.metadata)
@@ -1448,92 +1426,6 @@ async fn one_delivery_id_is_accepted_once_even_under_concurrency() {
             .unwrap()
             .is_empty()
     );
-}
-
-#[tokio::test]
-async fn a_crash_between_inject_and_run_start_is_repaired() {
-    // `inject` consumes deliveries and writes `user.message`; the run.start that follows is a
-    // second commit. A kill in between leaves input in the journal with nothing driving it, and
-    // the loop's "open a run only if the queue is non-empty" would never pick it up again — the
-    // message would sit there looking answered.
-    let harness = Harness::new(vec![Scripted {
-        text: "answered after all".into(),
-        ..Default::default()
-    }])
-    .await;
-    let agent = harness.agent_row();
-    let session_id = "se_orphan_input".to_string();
-    let mut session =
-        escapement::Session::create(&session_id, &agent.cwd, &now(), Limits::default()).unwrap();
-    session
-        .append(Event::ProviderModelChanged { provider_model: 1 }, now())
-        .unwrap();
-    session
-        .append(Event::ReasoningChanged { effort: None }, now())
-        .unwrap();
-    session
-        .append(
-            Event::InstructionsChanged {
-                text: "You are a test agent.".into(),
-            },
-            now(),
-        )
-        .unwrap();
-    session
-        .append(
-            Event::ToolsChanged {
-                mcp_servers: Default::default(),
-                tools: escapement::tools::builtin_tools(&Limits::default()),
-            },
-            now(),
-        )
-        .unwrap();
-    session
-        .append(
-            Event::UserMessage {
-                content: vec![Content::text("do the thing")],
-                source: None,
-                delivery: None,
-            },
-            now(),
-        )
-        .unwrap();
-    assert!(session.state().run().is_none());
-    assert!(session.state().has_input());
-
-    let row = escapement::store::AgentRow {
-        id: "ag_orphan".into(),
-        name: "orphan".into(),
-        cwd: agent.cwd.clone(),
-        env: json!({ "kind": "local" }),
-        session_id: session_id.clone(),
-        status: "running".into(),
-        created_at: now(),
-        updated_at: now(),
-        preview: None,
-        usage: Default::default(),
-    };
-    harness
-        .store
-        .insert_session(&row.session_id, &row.id, 1, &now())
-        .unwrap();
-    for entry in session.entries() {
-        harness.store.append_entry(&row.session_id, entry).unwrap();
-    }
-    harness.store.insert_agent(&row).unwrap();
-
-    // No delivery: the queue is empty, exactly as it is after a crash in that window.
-    harness.engine.run("ag_orphan").await.unwrap();
-
-    let journal = harness.engine.load("ag_orphan").unwrap();
-    assert!(journal.state().is_boundary());
-    assert!(journal.entries().iter().any(|entry| matches!(
-        &entry.event,
-        Event::AssistantEnd {
-            status: Outcome::Completed,
-            ..
-        }
-    )));
 }
 
 #[tokio::test]
@@ -2323,6 +2215,7 @@ async fn code_mode_is_the_default_tool_surface() {
     let agent = harness
         .engine
         .create_agent(CreateAgent {
+            format_version: None,
             name: "default".into(),
             instructions: "You are a test agent.".into(),
             provider_model: harness.provider_model,

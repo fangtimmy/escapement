@@ -10,8 +10,7 @@ use serde_json::Value;
 use crate::{Error, Limits, Result};
 
 use super::{
-    Call, CallRef, ConfigRefs, Content, DeliveryRef, Event, Outcome, Purpose, Seq, ToolOutcome,
-    UsageReport,
+    Call, CallRef, ConfigRefs, Content, DeliveryRef, Event, Outcome, Seq, ToolOutcome, UsageReport,
 };
 
 /// A step boundary (the assistant turn and its tools have settled) admits new input.
@@ -43,8 +42,6 @@ const MAX_STORE_TOTAL_BYTES: usize = 1024 * 1024;
 #[derive(Clone, Debug)]
 struct AssistantTurn {
     status: Option<Outcome>,
-    generated: usize,
-    incomplete_thinking: bool,
     calls: Vec<Call>,
 }
 
@@ -79,19 +76,15 @@ pub struct State {
 
     run: Option<Seq>,
     run_progress: bool,
-    run_compact: bool,
     has_input: bool,
     input_start: Option<Seq>,
 
     assistant: Option<Seq>,
-    thinking: Option<Seq>,
     assistants: BTreeMap<Seq, AssistantTurn>,
     batch: Option<ToolBatch>,
 
     compaction: Option<Seq>,
     compaction_keep_from: Option<Seq>,
-    /// Outcome of the one inner run, if it ended. A legacy crash may leave no run.
-    compaction_run_end: Option<Outcome>,
     latest_compaction: Option<CompactionInfo>,
     floor: Seq,
 
@@ -155,10 +148,6 @@ impl State {
         self.assistant
     }
 
-    pub fn active_thinking(&self) -> Option<Seq> {
-        self.thinking
-    }
-
     pub fn compaction(&self) -> Option<Seq> {
         self.compaction
     }
@@ -182,7 +171,6 @@ impl State {
 
     pub fn is_step_boundary(&self) -> bool {
         self.assistant.is_none()
-            && self.thinking.is_none()
             && self
                 .batch
                 .as_ref()
@@ -259,35 +247,12 @@ impl State {
             });
         }
 
-        if self.format_version == super::COMPLETED_FORMAT_VERSION {
+        if self.compaction.is_some() {
             require(
-                !matches!(
-                    entry.event,
-                    Event::AssistantDelta { .. }
-                        | Event::ThinkingStart { .. }
-                        | Event::ThinkingDelta { .. }
-                        | Event::ThinkingEnd { .. }
-                ),
+                matches!(entry.event, Event::CheckpointEnd { .. }),
                 seq,
-                "deltas are not durable in this format",
+                "checkpoint must finish before other events",
             )?;
-            require(
-                !matches!(
-                    entry.event,
-                    Event::CompactionStart { .. }
-                        | Event::CompactionEnd { .. }
-                        | Event::RunStart { compact: true }
-                ),
-                seq,
-                "legacy compaction in format 2",
-            )?;
-            if self.compaction.is_some() {
-                require(
-                    matches!(entry.event, Event::CheckpointEnd { .. }),
-                    seq,
-                    "checkpoint must finish before other events",
-                )?;
-            }
         }
         match &entry.event {
             Event::SessionCreated { .. } => {
@@ -372,30 +337,16 @@ impl State {
                     "delivery rejected inside a step",
                 )?;
             }
-            Event::RunStart { compact } => {
+            Event::RunStart {} => {
                 require(self.run.is_none(), seq, "run already open")?;
                 require(self.is_step_boundary(), seq, "run starts inside a step")?;
                 require(
-                    self.compaction.is_none() || *compact,
+                    self.compaction.is_none(),
                     seq,
                     "run starts inside a compaction",
                 )?;
-                // A `compact: true` run is the machinery of a compaction and exists nowhere
-                // else; a plain run inside one would be a turn the summary does not account
-                // for.
-                require(
-                    *compact == self.compaction.is_some(),
-                    seq,
-                    "compact flag does not match the compaction window",
-                )?;
-                require(
-                    !*compact || self.compaction_run_end.is_none(),
-                    seq,
-                    "compaction already ran",
-                )?;
-                require(*compact || self.has_input, seq, "run starts without input")?;
+                require(self.has_input, seq, "run starts without input")?;
                 self.run = Some(seq);
-                self.run_compact = *compact;
                 self.run_progress = false;
                 self.has_input = false;
             }
@@ -413,32 +364,29 @@ impl State {
                         "completed run without a completed turn",
                     )?;
                 }
-                if self.run_compact {
-                    self.compaction_run_end = Some(*status);
-                }
                 self.run = None;
-                self.run_compact = false;
                 self.run_progress = false;
-                if self.format_version == super::COMPLETED_FORMAT_VERSION {
-                    self.input_start = None;
-                    self.has_input = false;
-                }
+                self.input_start = None;
+                self.has_input = false;
             }
 
             Event::AssistantStart {
                 run,
-                purpose,
                 context,
                 config,
                 request,
             } => {
                 require(self.open_run(seq)? == *run, seq, "wrong run")?;
                 require(self.assistant.is_none(), seq, "assistant already active")?;
-                require(self.thinking.is_none(), seq, "thinking already active")?;
                 require(
                     self.is_step_boundary(),
                     seq,
                     "turn starts before tools settle",
+                )?;
+                require(
+                    self.compaction.is_none(),
+                    seq,
+                    "reply turn inside a compaction",
                 )?;
                 require(
                     *context < seq,
@@ -465,69 +413,17 @@ impl State {
                     seq,
                     "invalid request budget",
                 )?;
-                match purpose {
-                    Purpose::Reply => require(
-                        self.compaction.is_none(),
-                        seq,
-                        "reply turn inside a compaction",
-                    )?,
-                    Purpose::Compaction => require(
-                        self.compaction.is_some(),
-                        seq,
-                        "compaction turn without compaction",
-                    )?,
-                }
                 self.assistants.insert(
                     seq,
                     AssistantTurn {
                         status: None,
-                        generated: 0,
-                        incomplete_thinking: false,
                         calls: Vec::new(),
                     },
                 );
                 self.assistant = Some(seq);
                 self.batch = None;
-                if *purpose == Purpose::Reply {
-                    self.input_start = None;
-                    self.has_input = false;
-                }
-            }
-            Event::AssistantDelta { assistant, text } => {
-                require(
-                    self.assistant == Some(*assistant),
-                    seq,
-                    "wrong active assistant",
-                )?;
-                require(!text.is_empty(), seq, "empty delta")?;
-                require_limit(text.len() <= limits.max_delta_bytes, seq, "delta bytes")?;
-                let turn = self.assistants.get(assistant).ok_or(Error::Invalid {
-                    seq,
-                    reason: "unknown assistant",
-                })?;
-                require_limit(
-                    turn.generated + text.len() <= limits.max_assistant_bytes,
-                    seq,
-                    "assistant bytes",
-                )?;
-                self.assistants
-                    .get_mut(assistant)
-                    .expect("checked above")
-                    .generated += text.len();
-            }
-            Event::AssistantEnd {
-                assistant,
-                status,
-                finish,
-                calls,
-                ..
-            } => {
-                require(
-                    self.format_version == super::FORMAT_VERSION,
-                    seq,
-                    "legacy assistant result in completed-item format",
-                )?;
-                self.finish_assistant(seq, *assistant, *status, *finish, calls, None, limits)?;
+                self.input_start = None;
+                self.has_input = false;
             }
             Event::AssistantFinished {
                 assistant,
@@ -538,11 +434,6 @@ impl State {
                 calls,
                 ..
             } => {
-                require(
-                    self.format_version == super::COMPLETED_FORMAT_VERSION,
-                    seq,
-                    "completed-item result in legacy format",
-                )?;
                 let generated = text.len().saturating_add(reasoning.len());
                 require_limit(
                     generated <= limits.max_assistant_bytes,
@@ -554,74 +445,7 @@ impl State {
                     seq,
                     "incomplete assistant contains reasoning or calls",
                 )?;
-                self.finish_assistant(
-                    seq,
-                    *assistant,
-                    *status,
-                    *finish,
-                    calls,
-                    Some(generated),
-                    limits,
-                )?;
-            }
-            Event::ThinkingStart {
-                assistant,
-                source: _,
-            } => {
-                require(
-                    self.assistant == Some(*assistant),
-                    seq,
-                    "thinking without active assistant",
-                )?;
-                require(self.thinking.is_none(), seq, "thinking already active")?;
-                self.thinking = Some(seq);
-            }
-            Event::ThinkingDelta { thinking, text } => {
-                require(
-                    self.thinking == Some(*thinking),
-                    seq,
-                    "wrong active thinking",
-                )?;
-                require(!text.is_empty(), seq, "empty thinking delta")?;
-                require_limit(text.len() <= limits.max_delta_bytes, seq, "delta bytes")?;
-                let assistant = self.assistant.ok_or(Error::Invalid {
-                    seq,
-                    reason: "thinking without active assistant",
-                })?;
-                let turn = self.assistants.get(&assistant).ok_or(Error::Invalid {
-                    seq,
-                    reason: "unknown assistant",
-                })?;
-                require_limit(
-                    turn.generated + text.len() <= limits.max_assistant_bytes,
-                    seq,
-                    "assistant bytes",
-                )?;
-                self.assistants
-                    .get_mut(&assistant)
-                    .expect("checked above")
-                    .generated += text.len();
-            }
-            Event::ThinkingEnd {
-                thinking,
-                status,
-                elapsed_ms: _,
-            } => {
-                require(
-                    self.thinking == Some(*thinking),
-                    seq,
-                    "wrong active thinking",
-                )?;
-                if *status != Outcome::Completed {
-                    let assistant = self.assistant.ok_or(Error::Invalid {
-                        seq,
-                        reason: "thinking without active assistant",
-                    })?;
-                    if let Some(turn) = self.assistants.get_mut(&assistant) {
-                        turn.incomplete_thinking = true;
-                    }
-                }
-                self.thinking = None;
+                self.finish_assistant(seq, *assistant, *status, *finish, calls, generated, limits)?;
             }
             Event::UsageReport {
                 assistant,
@@ -730,11 +554,6 @@ impl State {
                 request,
             } => {
                 require(
-                    self.format_version == super::COMPLETED_FORMAT_VERSION,
-                    seq,
-                    "checkpoint requires format 2",
-                )?;
-                require(
                     self.is_step_boundary() && self.compaction.is_none(),
                     seq,
                     "checkpoint requires a settled step",
@@ -750,10 +569,9 @@ impl State {
                     "checkpoint cut does not advance the floor",
                 )?;
                 require(
-                    self.user_messages.contains(keep_from)
-                        || self.assistants.contains_key(keep_from),
+                    self.user_messages.contains(keep_from),
                     seq,
-                    "checkpoint cut is not a message or model boundary",
+                    "checkpoint cut must be a user message",
                 )?;
                 require(
                     self.input_start.is_none_or(|start| *keep_from <= start),
@@ -774,11 +592,6 @@ impl State {
                 summary,
                 usage,
             } => {
-                require(
-                    self.format_version == super::COMPLETED_FORMAT_VERSION,
-                    seq,
-                    "checkpoint requires format 2",
-                )?;
                 require(
                     self.compaction == Some(*checkpoint),
                     seq,
@@ -829,82 +642,6 @@ impl State {
                 self.compaction = None;
                 self.compaction_keep_from = None;
             }
-            Event::CompactionStart { context, keep_from } => {
-                require(self.is_boundary(), seq, "compaction starts mid-run")?;
-                require(
-                    *context < seq,
-                    seq,
-                    "context must reference an earlier entry",
-                )?;
-                if let Some(keep_from) = keep_from {
-                    require(*keep_from < seq, seq, "keep_from must be earlier")?;
-                    // The floor has to land on a turn boundary, otherwise the projection
-                    // begins with a tool result or a half turn and every later request is
-                    // malformed — and the floor never moves back.
-                    require(
-                        self.user_messages.contains(keep_from),
-                        seq,
-                        "keep_from must be a user message",
-                    )?;
-                }
-                self.compaction = Some(seq);
-                self.compaction_keep_from = *keep_from;
-                self.compaction_run_end = None;
-            }
-            Event::CompactionEnd {
-                compaction,
-                status,
-                summary,
-                elapsed_ms: _,
-            } => {
-                require(
-                    self.compaction == Some(*compaction),
-                    seq,
-                    "no compaction open",
-                )?;
-                require(self.run.is_none(), seq, "compaction ends inside a run")?;
-                require(
-                    self.compaction_run_end.is_some() || *status == Outcome::Interrupted,
-                    seq,
-                    "compaction must contain exactly one compact run",
-                )?;
-                require(
-                    self.is_step_boundary(),
-                    seq,
-                    "compaction ends inside a turn",
-                )?;
-                require(
-                    *status == Outcome::Completed || summary.is_none(),
-                    seq,
-                    "failed compaction cannot carry a summary",
-                )?;
-                if *status == Outcome::Completed {
-                    require(
-                        self.compaction_run_end == Some(Outcome::Completed),
-                        seq,
-                        "compaction run did not complete",
-                    )?;
-                    let summary = summary.as_ref().ok_or(Error::Invalid {
-                        seq,
-                        reason: "completed compaction without summary",
-                    })?;
-                    require(!summary.trim().is_empty(), seq, "empty summary")?;
-                    require_limit(
-                        summary.len() <= limits.max_summary_bytes,
-                        seq,
-                        "summary bytes",
-                    )?;
-                    self.floor = self.compaction_keep_from.unwrap_or(seq + 1);
-                    self.latest_compaction = Some(CompactionInfo {
-                        end: seq,
-                        summary: summary.clone(),
-                        keep_from: self.compaction_keep_from,
-                    });
-                }
-                self.compaction = None;
-                self.compaction_keep_from = None;
-                self.compaction_run_end = None;
-            }
         }
 
         Ok(())
@@ -918,7 +655,7 @@ impl State {
         status: Outcome,
         finish: Option<super::Finish>,
         calls: &[Call],
-        generated: Option<usize>,
+        generated: usize,
         limits: &Limits,
     ) -> Result<()> {
         require(
@@ -926,12 +663,6 @@ impl State {
             seq,
             "wrong active assistant",
         )?;
-        require(self.thinking.is_none(), seq, "thinking must end first")?;
-        let incomplete = self
-            .assistants
-            .get(&assistant)
-            .map(|turn| turn.incomplete_thinking)
-            .unwrap_or(false);
         let mut wire_ids = Vec::with_capacity(calls.len());
         for call in calls {
             require(!call.name.trim().is_empty(), seq, "empty tool name in call")?;
@@ -955,11 +686,6 @@ impl State {
             wire_ids.push(call.wire_id.clone());
         }
         if status == Outcome::Completed {
-            require(
-                !incomplete,
-                seq,
-                "completed assistant has interrupted thinking",
-            )?;
             let expected = if calls.is_empty() {
                 super::Finish::Stop
             } else {
@@ -967,9 +693,7 @@ impl State {
             };
             require(finish == Some(expected), seq, "inconsistent finish")?;
             require(
-                self.assistants.get(&assistant).is_some_and(|turn| {
-                    generated.unwrap_or(turn.generated) > 0 || !calls.is_empty()
-                }),
+                generated > 0 || !calls.is_empty(),
                 seq,
                 "completed assistant has no content",
             )?;
