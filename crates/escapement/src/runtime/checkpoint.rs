@@ -35,15 +35,50 @@ impl<F: BackendFactory> Engine<F> {
         }
 
         let keep_budget = self.limits.keep_recent_tokens.min(soft_budget / 2);
-        if let Some(cut) = session::checkpoint_cut(journal, keep_budget)
-            && !journal.entries().iter().rev().take_while(|entry| entry.seq > journal.state().floor())
+        let cut = session::checkpoint_cut(journal, keep_budget);
+        let already = cut.is_some_and(|cut| {
+            journal.entries().iter().rev()
+                .take_while(|entry| entry.seq > journal.state().floor())
                 .any(|entry| matches!(entry.event, Event::CheckpointStart { keep_from, .. } if keep_from == cut))
-        {
-            self.checkpoint(journal, agent, row, info, cut, &[], cancel).await?;
-            let request = compile(journal)?;
-            return checked_context(journal, request, hard_budget);
+        });
+        match cut {
+            None => {
+                self.commit(
+                    journal,
+                    agent,
+                    Event::CompactionSkipped {
+                        reason: "no_cut".into(),
+                    },
+                )?;
+                checked_context(journal, first?, hard_budget)
+            }
+            Some(_) if already => {
+                self.commit(
+                    journal,
+                    agent,
+                    Event::CompactionSkipped {
+                        reason: "already_checkpointed".into(),
+                    },
+                )?;
+                checked_context(journal, first?, hard_budget)
+            }
+            Some(cut) => {
+                self.checkpoint(journal, agent, row, info, cut, &[], cancel)
+                    .await?;
+                let request = compile(journal)?;
+                let checked = checked_context(journal, request, hard_budget);
+                if checked.is_err() {
+                    self.commit(
+                        journal,
+                        agent,
+                        Event::CompactionSkipped {
+                            reason: "still_over_budget".into(),
+                        },
+                    )?;
+                }
+                checked
+            }
         }
-        checked_context(journal, first?, hard_budget)
     }
 
     #[allow(clippy::too_many_arguments)]

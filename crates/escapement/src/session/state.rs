@@ -642,6 +642,13 @@ impl State {
                 self.compaction = None;
                 self.compaction_keep_from = None;
             }
+            Event::CompactionSkipped { reason } => {
+                require(
+                    !reason.trim().is_empty() && reason.len() <= 256,
+                    seq,
+                    "invalid compaction skip reason",
+                )?;
+            }
         }
 
         Ok(())

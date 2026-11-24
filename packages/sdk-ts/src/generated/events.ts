@@ -129,6 +129,10 @@ export type Event =
       summary?: string | null;
       type: "checkpoint_end";
       usage?: UsageReport | null;
+    }
+  | {
+      reason: string;
+      type: "compaction_skipped";
     };
 export type McpServer = {
   /**

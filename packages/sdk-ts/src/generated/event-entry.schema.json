@@ -724,6 +724,24 @@
             "checkpoint",
             "status"
           ]
+        },
+        {
+          "description": "Context was over budget but no checkpoint was taken. Recorded so an operator can\ntell \"under budget\" from \"no cut point\" and \"still too large after a checkpoint\".",
+          "type": "object",
+          "properties": {
+            "reason": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "compaction_skipped"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "reason"
+          ]
         }
       ]
     },

@@ -380,6 +380,11 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<UsageReport>,
     },
+    /// Context was over budget but no checkpoint was taken. Recorded so an operator can
+    /// tell "under budget" from "no cut point" and "still too large after a checkpoint".
+    CompactionSkipped {
+        reason: String,
+    },
 }
 
 impl Event {
@@ -404,6 +409,7 @@ impl Event {
             Event::ToolEnd { .. } => "toolcall.end",
             Event::CheckpointStart { .. } => "context.compaction.start",
             Event::CheckpointEnd { .. } => "context.compaction.end",
+            Event::CompactionSkipped { .. } => "context.compaction.skipped",
         }
     }
 }

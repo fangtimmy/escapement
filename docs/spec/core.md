@@ -133,6 +133,7 @@ struct Entry {
 | `toolcall.end` | `call: CallRef, status, effect, content: Vec<Content>, store?（codemode 成功脚本的写入）, trace?（嵌套调用摘要，≤256）, elapsed_ms?` | 工具结束（被拒绝的调用可无 start） |
 | `context.compaction.start` | `context: Seq, keep_from: Seq`（必须是一条 `user.message` 的 seq）, `request: RequestSnapshot` | 边界 |
 | `context.compaction.end` | `checkpoint: Seq, status: Outcome, summary: Option<String>, usage?` | 边界 |
+| `context.compaction.skipped` | `reason: no_cut / already_checkpointed / still_over_budget` | 超预算但未压缩 |
 
 ```rust
 enum Finish { Stop, ToolCalls, Length, Error }

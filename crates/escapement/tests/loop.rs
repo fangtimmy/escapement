@@ -915,6 +915,33 @@ async fn compaction_replaces_old_history_with_a_summary() {
 }
 
 #[tokio::test]
+async fn an_over_budget_context_with_no_cut_says_why() {
+    // 45.5k bytes projects to about 15.2k tokens: over the 15k soft budget with a 20k
+    // window, but under the 15.9k hard budget. There is only one user message and no
+    // completed assistant before it, so nothing can be cut.
+    let h = Harness::with_window(
+        20_000,
+        vec![Scripted {
+            text: "ok".into(),
+            ..Default::default()
+        }],
+    )
+    .await;
+    h.deliver(Inject::Turn, &"x".repeat(45_500));
+    h.run().await;
+    let journal = h.journal();
+    let reasons = journal
+        .entries()
+        .iter()
+        .filter_map(|entry| match &entry.event {
+            Event::CompactionSkipped { reason } => Some(reason.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(reasons, ["no_cut"]);
+}
+
+#[tokio::test]
 async fn a_failed_compaction_does_not_move_the_floor() {
     let limits = Limits {
         keep_recent_tokens: 1,
