@@ -50,8 +50,8 @@ The default tool surface is a single `codemode` tool: the model writes a short
 JavaScript program and calls the built-ins and MCP tools from it as `await tools.*`.
 Only what the script emits (`text()`, `image()`, `console.log()`, `return`) goes back
 to the model, and MCP tools are never projected directly. Scripts run in an embedded
-QuickJS sandbox; nested calls execute in parallel. Set `code_mode: false` to restore
-direct tool calls. See spec §7.1.
+QuickJS sandbox for at most five minutes, with at most 1000 nested calls and 8 in flight;
+nested calls execute in parallel. Set `code_mode: false` to restore direct tool calls. See spec §7.1.
 
 ## Run it
 
