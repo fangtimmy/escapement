@@ -146,10 +146,7 @@ pub(crate) fn checkpoint_cut(journal: &Session, budget: u32) -> Option<Seq> {
         if pending.is_some_and(|seq| entry.seq > seq) {
             continue;
         }
-        if !matches!(
-            entry.event,
-            Event::AssistantStart { .. } | Event::UserMessage { .. }
-        ) {
+        if !matches!(entry.event, Event::UserMessage { .. }) {
             continue;
         }
         if boundary.is_some() && tokens > budget {

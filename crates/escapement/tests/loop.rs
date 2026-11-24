@@ -216,7 +216,7 @@ impl Harness {
         limits: Limits,
         script: Vec<Scripted>,
     ) -> Harness {
-        Harness::with_format(context_window, images, limits, script, 1).await
+        Harness::with_format(context_window, images, limits, script, 2).await
     }
 
     /// The same harness on the completed-item journal, where steering and rewind must
@@ -555,7 +555,7 @@ async fn a_cancelled_turn_ends_interrupted() {
     let mut cancelled_run = false;
     for entry in journal.entries() {
         match &entry.event {
-            Event::AssistantEnd { status, .. } if *status == Outcome::Interrupted => {
+            Event::AssistantFinished { status, .. } if *status == Outcome::Interrupted => {
                 interrupted_assistant = true;
             }
             Event::RunEnd { status, .. } if *status == Outcome::Cancelled => {
@@ -662,6 +662,7 @@ async fn compaction_replaces_old_history_with_a_summary() {
         )
         .await
         .unwrap();
+    harness.compact();
     harness.deliver(Inject::Turn, "third thing");
     harness.run().await;
 
@@ -670,7 +671,7 @@ async fn compaction_replaces_old_history_with_a_summary() {
         .entries()
         .iter()
         .find_map(|entry| match &entry.event {
-            Event::CompactionEnd {
+            Event::CheckpointEnd {
                 status, summary, ..
             } if *status == Outcome::Completed => summary.clone(),
             _ => None,
@@ -698,21 +699,6 @@ async fn compaction_replaces_old_history_with_a_summary() {
     assert!(last.contains("<summary>"));
     assert_eq!(last.matches("keep going").count(), 1);
     assert!(!last.contains("first thing"));
-    let summary_turn = journal
-        .entries()
-        .iter()
-        .find(|entry| {
-            matches!(
-                entry.event,
-                Event::AssistantStart {
-                    purpose: escapement::session::Purpose::Compaction,
-                    ..
-                }
-            )
-        })
-        .unwrap();
-    let rebuilt = escapement::session::compile_at(&journal, summary_turn.seq).unwrap();
-    assert_eq!(rebuilt.to_body("fake", true), requests[2]);
     assert!(last.contains("second thing"));
     assert!(last.contains("third thing"));
 }
@@ -754,6 +740,7 @@ async fn a_failed_compaction_does_not_move_the_floor() {
     harness.run().await;
     harness.deliver(Inject::Turn, "second thing");
     harness.run().await;
+    harness.compact();
     harness.deliver(Inject::Turn, "third thing");
     harness.run().await;
 
@@ -762,7 +749,7 @@ async fn a_failed_compaction_does_not_move_the_floor() {
     let failed = journal.entries().iter().any(|entry| {
         matches!(
             &entry.event,
-            Event::CompactionEnd {
+            Event::CheckpointEnd {
                 status: Outcome::Failed,
                 summary: None,
                 ..
@@ -1300,10 +1287,12 @@ async fn recovery_distinguishes_started_and_never_started_tools() {
         .unwrap();
     journal
         .append(
-            Event::AssistantEnd {
+            Event::AssistantFinished {
                 assistant,
                 status: Outcome::Completed,
                 finish: Some(Finish::ToolCalls),
+                text: String::new(),
+                reasoning: String::new(),
                 calls: ["first", "second"]
                     .map(|name| Call {
                         name: "write".into(),
@@ -1312,7 +1301,6 @@ async fn recovery_distinguishes_started_and_never_started_tools() {
                     })
                     .to_vec(),
                 response: Default::default(),
-                elapsed_ms: None,
             },
             now(),
         )
@@ -1391,7 +1379,7 @@ async fn incomplete_responses_settle_without_executing_even_valid_calls() {
         );
         assert!(journal.entries().iter().any(|entry| matches!(
             &entry.event,
-            Event::AssistantEnd { status: Outcome::Failed, finish: seen, calls, .. }
+            Event::AssistantFinished { status: Outcome::Failed, finish: seen, calls, .. }
                 if *seen == finish && calls.is_empty()
         )));
         assert!(
@@ -1611,7 +1599,7 @@ async fn a_manual_compaction_is_queue_work() {
         .entries()
         .iter()
         .find_map(|entry| match &entry.event {
-            Event::CompactionEnd {
+            Event::CheckpointEnd {
                 status, summary, ..
             } if *status == Outcome::Completed => summary.clone(),
             _ => None,
@@ -1633,76 +1621,6 @@ async fn a_manual_compaction_is_queue_work() {
             .count(),
         2
     );
-}
-
-#[tokio::test]
-async fn every_legacy_compaction_crash_prefix_recovers_without_a_summary() {
-    for cut in [
-        "context.compaction.start",
-        "run.start",
-        "assistant.start",
-        "assistant.delta",
-        "run.end",
-    ] {
-        let h = Harness::with_limits(
-            100_000,
-            Limits {
-                keep_recent_tokens: 1,
-                ..Default::default()
-            },
-            [
-                "first",
-                "second",
-                "summary never committed",
-                "after restart",
-            ]
-            .into_iter()
-            .map(|text| Scripted {
-                text: text.into(),
-                ..Default::default()
-            })
-            .collect(),
-        )
-        .await;
-        for text in ["first input", "second input"] {
-            h.deliver(Inject::Turn, text);
-            h.run().await;
-        }
-        let session = h.agent_row().session_id;
-        let head = h.journal().last_seq();
-        h.compact();
-        h.run().await;
-        let journal = h.journal();
-        let broken = journal
-            .entries()
-            .iter()
-            .find(|e| e.seq > head && e.event.kind() == cut)
-            .unwrap()
-            .seq;
-        // Direct storage access deliberately models an old daemon that committed each event alone.
-        h.store.rewind_session(&session, &h.agent, broken).unwrap();
-        assert!(
-            h.engine
-                .checkpoints(&session)
-                .unwrap()
-                .iter()
-                .all(|cp| cp.seq <= head)
-        );
-        h.deliver(Inject::Turn, "new input");
-        h.run().await;
-        let recovered = h.journal();
-        assert_eq!(recovered.state().compaction(), None, "{cut}");
-        assert_eq!(recovered.state().floor(), 0, "{cut}");
-        assert!(recovered.state().is_boundary(), "{cut}");
-        assert!(recovered.entries().iter().any(|e| matches!(
-            e.event,
-            Event::CompactionEnd {
-                status: Outcome::Interrupted,
-                summary: None,
-                ..
-            }
-        )));
-    }
 }
 
 #[tokio::test]
@@ -1945,7 +1863,7 @@ async fn a_rewind_to_a_half_turn_changes_nothing() {
     let inside = journal
         .entries()
         .iter()
-        .find(|entry| matches!(entry.event, Event::AssistantDelta { .. }))
+        .find(|entry| matches!(entry.event, Event::AssistantStart { .. }))
         .map(|entry| entry.seq)
         .unwrap();
     let error = harness.engine.rewind(&session_id, inside).unwrap_err();

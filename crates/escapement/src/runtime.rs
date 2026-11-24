@@ -212,7 +212,8 @@ impl<F: BackendFactory> Engine<F> {
     // ------------------------------------------------------------- lifecycle
 
     pub async fn create_agent(&self, input: CreateAgent) -> Result<AgentRow> {
-        self.create_agent_with_format(input, FORMAT_VERSION).await
+        self.create_agent_with_format(input, session::COMPLETED_FORMAT_VERSION)
+            .await
     }
 
     pub async fn create_agent_with_format(

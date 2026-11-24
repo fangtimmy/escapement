@@ -258,7 +258,7 @@ async fn create_agent(
         .create_agent_with_format(
             body.agent,
             body.format_version
-                .unwrap_or(crate::session::FORMAT_VERSION),
+                .unwrap_or(crate::session::COMPLETED_FORMAT_VERSION),
         )
         .await?;
     let view = agent_json(&ctx, &agent, true)?;
