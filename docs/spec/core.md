@@ -533,7 +533,7 @@ trait Environment {
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| `GET` | `/health` | `{ok, version, format_version}` |
+| `GET` | `/health` | `{ok, api_version, compile_version, format_version, supported_format_versions, time}` |
 
 **agent 管理**
 
