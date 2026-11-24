@@ -110,6 +110,11 @@ export type Event =
       store?: {
         [k: string]: unknown;
       };
+      /**
+       * Bounded diagnostic trace of nested calls in a codemode script. Keys and outcomes
+       * of externally visible calls are still written immediately as `toolcall.output`.
+       */
+      trace?: string[];
       type: "tool_end";
     }
   | {

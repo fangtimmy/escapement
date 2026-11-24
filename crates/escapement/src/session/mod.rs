@@ -360,6 +360,10 @@ pub enum Event {
         /// other tool. Replay applies these in order, so a rewind also rewinds the store.
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         store: BTreeMap<String, Option<Value>>,
+        /// Bounded diagnostic trace of nested calls in a codemode script. Keys and outcomes
+        /// of externally visible calls are still written immediately as `toolcall.output`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        trace: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         elapsed_ms: Option<u64>,
     },

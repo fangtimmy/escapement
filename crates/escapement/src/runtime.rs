@@ -1013,6 +1013,7 @@ fn interrupted_tools<'a>(
             effect,
             content: vec![Content::text(text)],
             store: Default::default(),
+            trace: Vec::new(),
             elapsed_ms: None,
         }
     })

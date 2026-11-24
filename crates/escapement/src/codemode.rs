@@ -45,6 +45,7 @@ const HARD_TEXT_LIMIT: usize = 16 * 1024 * 1024;
 const MAX_IMAGES: usize = 8;
 const MAX_OUTPUT_CALLS: usize = 100_000;
 const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 10_000;
+const DEFAULT_TIMEOUT_MS: u64 = 300_000;
 /// Description budget, in characters (~4 per token). The rest of the catalog is named
 /// only, so a large MCP surface does not make every request huge.
 const DESCRIPTION_BUDGET: usize = 12_000;
@@ -137,7 +138,7 @@ fn description(
          `await describeTool(name)` and `await describeNamespace(name)` find tools that \
          are not listed below; each carries the JavaScript-safe `identifier` to call.\n\n\
          Optional first line: `// @options: {\"max_output_tokens\": 10000, \"timeout_ms\": 60000}`. \
-         `timeout_ms` has no default.",
+         `timeout_ms` defaults to 300000 ms.",
     );
     if tools.is_empty() {
         return text;
@@ -259,6 +260,8 @@ fn parse_options(code: &str) -> std::result::Result<Options, String> {
     if lines.any(|line| line.contains("@options:")) {
         return Err("the @options line must be the first line".into());
     }
+    let mut options = options;
+    options.timeout_ms.get_or_insert(DEFAULT_TIMEOUT_MS);
     Ok(options)
 }
 
@@ -1274,6 +1277,15 @@ mod tests {
             description: format!("{name} tool"),
             parameters,
         }
+    }
+
+    #[test]
+    fn a_script_gets_a_five_minute_timeout_by_default() {
+        let options = parse_options("return 1").unwrap();
+        assert_eq!(options.timeout_ms, Some(DEFAULT_TIMEOUT_MS));
+        assert_eq!(DEFAULT_TIMEOUT_MS, 300_000);
+        let explicit = parse_options("// @options: {\"timeout_ms\": 5}\nreturn 1").unwrap();
+        assert_eq!(explicit.timeout_ms, Some(5));
     }
 
     #[test]

@@ -636,6 +636,13 @@
               "type": "object",
               "additionalProperties": true
             },
+            "trace": {
+              "description": "Bounded diagnostic trace of nested calls in a codemode script. Keys and outcomes\nof externally visible calls are still written immediately as `toolcall.output`.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
             "type": {
               "type": "string",
               "const": "tool_end"

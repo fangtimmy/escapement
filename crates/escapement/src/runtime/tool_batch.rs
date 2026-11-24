@@ -55,6 +55,7 @@ impl<F: BackendFactory> Engine<F> {
                             effect: result.effect,
                             content: result.content,
                             store: Default::default(),
+                            trace: Vec::new(),
                             elapsed_ms: None,
                         },
                     )?;
@@ -73,7 +74,7 @@ impl<F: BackendFactory> Engine<F> {
             let started = std::time::Instant::now();
             let operation = control.operation(target.preemptible());
             let cancel = &operation.cancel;
-            let (result, codemode_store) = if matches!(target, Target::Codemode) {
+            let (result, codemode_store, codemode_trace) = if matches!(target, Target::Codemode) {
                 let output = self
                     .run_codemode(
                         journal,
@@ -85,7 +86,11 @@ impl<F: BackendFactory> Engine<F> {
                         cancel,
                     )
                     .await?;
-                (dispatch.normalize(output.result), output.store)
+                (
+                    dispatch.normalize(output.result),
+                    output.store,
+                    output.trace,
+                )
             } else {
                 (
                     dispatch
@@ -98,6 +103,7 @@ impl<F: BackendFactory> Engine<F> {
                         )
                         .await,
                     Default::default(),
+                    Vec::new(),
                 )
             };
             preempted = operation.finish();
@@ -110,6 +116,7 @@ impl<F: BackendFactory> Engine<F> {
                     effect: result.effect,
                     content: result.content,
                     store: codemode_store,
+                    trace: codemode_trace,
                     elapsed_ms: Some(started.elapsed().as_millis() as u64),
                 },
             )?;
@@ -138,6 +145,7 @@ impl<F: BackendFactory> Engine<F> {
             return Ok(CodemodeOutput {
                 result: tools::ToolResult::rejected("missing \"code\""),
                 store: Default::default(),
+                trace: Vec::new(),
             });
         };
         let catalog: Vec<ToolDecl> = journal
@@ -166,6 +174,7 @@ impl<F: BackendFactory> Engine<F> {
                 return Ok(CodemodeOutput {
                     result: tools::ToolResult::failed(error),
                     store: Default::default(),
+                    trace: Vec::new(),
                 });
             }
         };
@@ -175,7 +184,7 @@ impl<F: BackendFactory> Engine<F> {
             FuturesUnordered::new();
         let mut effect = Effect::None;
         let mut started = 0usize;
-        let mut traced = 0usize;
+        let mut trace: Vec<String> = Vec::new();
 
         loop {
             tokio::select! {
@@ -198,6 +207,7 @@ impl<F: BackendFactory> Engine<F> {
                             content,
                         },
                         store,
+                        trace,
                     });
                 }
                 step = sandbox.step() => match step {
@@ -219,9 +229,36 @@ impl<F: BackendFactory> Engine<F> {
                                 content: result.content,
                             },
                             store: result.store,
+                            trace,
                         });
                     }
                     codemode::Step::Call(nested_call) => {
+                        if started >= MAX_NESTED_CALLS {
+                            responder.send(
+                                &nested_call,
+                                &tools::ToolResult::rejected(format!(
+                                    "script exceeded {MAX_NESTED_CALLS} nested calls"
+                                )),
+                            );
+                            continue;
+                        }
+                        // Backpressure: Promise.allSettled can queue hundreds of calls.
+                        // Keep at most MAX_IN_FLIGHT running so a script cannot open an
+                        // unbounded number of processes or MCP requests.
+                        while in_flight.len() >= MAX_IN_FLIGHT {
+                            if let Some(completion) = in_flight.next().await {
+                                effect = merge_effect(effect, completion.result.effect);
+                                self.settle_nested(
+                                    journal,
+                                    agent_id,
+                                    call,
+                                    completion,
+                                    &responder,
+                                    &mut trace,
+                                )
+                                .await?;
+                            }
+                        }
                         started += 1;
                         let prepared = serde_json::from_str::<Value>(&nested_call.arguments)
                             .map_err(|error| tools::ToolResult::rejected(format!("arguments are not JSON: {error}")))
@@ -231,18 +268,23 @@ impl<F: BackendFactory> Engine<F> {
                             });
                         let nested_key = prepared.as_ref().ok().filter(|(target, _)| target.uses_key())
                             .map(|_| format!("{idempotency_key}/{started}"));
-                        if nested_key.is_some() || traced < MAX_NESTED_TRACES {
-                            let details = if traced < MAX_NESTED_TRACES {
-                                traced += 1;
-                                format!(" args={}", preview(&nested_call.arguments))
-                            } else {
-                                String::new()
-                            };
-                            let key = nested_key.as_ref().map_or_else(String::new, |key| format!(" key={key}"));
+                        let durable = nested_key.is_some()
+                            || prepared.as_ref().is_ok_and(|(target, _)| target.preemptible());
+                        let key = nested_key.as_ref().map_or_else(String::new, |key| format!(" key={key}"));
+                        // Keys and side-effecting starts are durable immediately: a crash must
+                        // not lose the idempotency key of a call that may have run.
+                        if durable {
                             self.commit(journal, agent_id, Event::ToolOutput {
                                 call,
-                                text: format!("nested {started}: {}{key}{details}", nested_call.name),
+                                text: format!("nested {started}: {} {key}", nested_call.name),
                             })?;
+                        }
+                        if trace.len() < MAX_NESTED_TRACES {
+                            trace.push(format!(
+                                "nested {started}: {}{key} args={}",
+                                nested_call.name,
+                                preview(&nested_call.arguments)
+                            ));
                         }
                         let session_id = &session_id;
                         let script_cancel = &script_cancel;
@@ -251,32 +293,56 @@ impl<F: BackendFactory> Engine<F> {
                                 Ok((target, arguments)) => dispatch.execute(target, &arguments, session_id, nested_key.as_deref(), script_cancel).await,
                                 Err(result) => result,
                             };
-                            NestedCompletion { call: nested_call, result, key: nested_key }
+                            NestedCompletion { call: nested_call, result, key: nested_key, durable }
                         }));
                     }
                 },
                 Some(completion) = in_flight.next(), if !in_flight.is_empty() => {
                     effect = merge_effect(effect, completion.result.effect);
-                    if completion.key.is_some() || traced < MAX_NESTED_TRACES {
-                        traced += usize::from(traced < MAX_NESTED_TRACES);
-                        let key = completion.key.as_ref().map_or_else(String::new, |key| format!(" key={key}"));
-                        let status = format!("{:?}", completion.result.status).to_lowercase();
-                        self.commit(
-                            journal,
-                            agent_id,
-                            Event::ToolOutput {
-                                call,
-                                text: format!(
-                                    "nested: {}{key} -> {status}",
-                                    completion.call.name
-                                ),
-                            },
-                        )?;
-                    }
-                    responder.send(&completion.call, &completion.result);
+                    self.settle_nested(
+                        journal,
+                        agent_id,
+                        call,
+                        completion,
+                        &responder,
+                        &mut trace,
+                    )
+                    .await?;
                 }
             }
         }
+    }
+
+    /// Record one finished nested call: durable key outcome, bounded trace, then answer.
+    async fn settle_nested(
+        &self,
+        journal: &mut Session,
+        agent_id: &str,
+        call: CallRef,
+        completion: NestedCompletion,
+        responder: &codemode::Responder,
+        trace: &mut Vec<String>,
+    ) -> Result<()> {
+        let key = completion
+            .key
+            .as_ref()
+            .map_or_else(String::new, |key| format!(" key={key}"));
+        let status = format!("{:?}", completion.result.status).to_lowercase();
+        if completion.durable {
+            self.commit(
+                journal,
+                agent_id,
+                Event::ToolOutput {
+                    call,
+                    text: format!("nested: {}{key} -> {status}", completion.call.name),
+                },
+            )?;
+        }
+        if trace.len() < MAX_NESTED_TRACES {
+            trace.push(format!("nested: {}{key} -> {status}", completion.call.name));
+        }
+        responder.send(&completion.call, &completion.result);
+        Ok(())
     }
 
     fn settle_remaining(&self, journal: &mut Session, agent_id: &str, reason: &str) -> Result<()> {
@@ -287,16 +353,22 @@ impl<F: BackendFactory> Engine<F> {
 
 /// Bound diagnostic traces; external call keys and outcomes are always recorded.
 const MAX_NESTED_TRACES: usize = 256;
+/// A script may not fan out without bound: one run should not start more than this many
+/// nested calls, and no more than `MAX_IN_FLIGHT` may run at once.
+const MAX_NESTED_CALLS: usize = 1_000;
+const MAX_IN_FLIGHT: usize = 8;
 
 struct NestedCompletion {
     call: codemode::NestedCall,
     result: tools::ToolResult,
     key: Option<String>,
+    durable: bool,
 }
 
 struct CodemodeOutput {
     result: tools::ToolResult,
     store: std::collections::BTreeMap<String, Option<Value>>,
+    trace: Vec<String>,
 }
 
 fn codemode_cancelled(started: usize) -> tools::ToolResult {

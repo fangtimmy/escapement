@@ -2118,9 +2118,9 @@ return { read: read.trim(), fulfilled: settled.filter((r) => r.status === "fulfi
     let traces = journal
         .entries()
         .iter()
-        .filter_map(|entry| match &entry.event {
-            Event::ToolOutput { text, .. } => Some(text.as_str()),
-            _ => None,
+        .flat_map(|entry| match &entry.event {
+            Event::ToolEnd { trace, .. } => trace.iter().map(String::as_str).collect(),
+            _ => Vec::new(),
         })
         .collect::<Vec<_>>();
     assert!(traces.iter().any(|trace| trace.contains("nested 1: write")));
@@ -2311,8 +2311,11 @@ return Date.now() - started;
     let traces = journal
         .entries()
         .iter()
-        .filter(|entry| matches!(entry.event, Event::ToolOutput { .. }))
-        .count();
+        .filter_map(|entry| match &entry.event {
+            Event::ToolEnd { trace, .. } => Some(trace.len()),
+            _ => None,
+        })
+        .sum::<usize>();
     assert_eq!(traces, 8, "one start and one end trace per call");
 }
 

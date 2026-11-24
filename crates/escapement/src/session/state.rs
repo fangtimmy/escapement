@@ -495,7 +495,7 @@ impl State {
                 effect,
                 content,
                 store,
-                elapsed_ms: _,
+                ..
             } => {
                 require(self.assistant.is_none(), seq, "tool ends inside a turn")?;
                 let batch = self.settle(seq, *call)?;

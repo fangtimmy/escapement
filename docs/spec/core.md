@@ -130,7 +130,7 @@ struct Entry {
 | `usage.report` | `assistant, codec, report, raw` | turn 结束前后 |
 | `toolcall.start` | `call: CallRef {assistant, index}, idempotency_key?`（MCP 调用持有该 key） | 工具批次 |
 | `toolcall.output` | `call: CallRef, text` | 工具执行中（可选） |
-| `toolcall.end` | `call: CallRef, status, effect, content: Vec<Content>, store?（codemode 成功脚本的写入）, elapsed_ms?` | 工具结束（被拒绝的调用可无 start） |
+| `toolcall.end` | `call: CallRef, status, effect, content: Vec<Content>, store?（codemode 成功脚本的写入）, trace?（嵌套调用摘要，≤256）, elapsed_ms?` | 工具结束（被拒绝的调用可无 start） |
 | `context.compaction.start` | `context: Seq, keep_from: Seq`（必须是一条 `user.message` 的 seq）, `request: RequestSnapshot` | 边界 |
 | `context.compaction.end` | `checkpoint: Seq, status: Outcome, summary: Option<String>, usage?` | 边界 |
 
@@ -330,14 +330,15 @@ core 管理 runner 唤醒和停止。`turn`、`compact` 或显式 `start` 可唤
 `text()/image()/console.log()/return` 回到模型。
 
 - 运行时实现：每个脚本一个独立线程，宿主与脚本用 channel 通信；一次脚本是一个 `toolcall.start/end`。
-  嵌套调用不新增事件类型，而是在该 `toolcall` 上顺序写 `toolcall.output` 轨迹（调用名、参数摘要、
-  MCP 幂等键、结果状态）。诊断 trace 最多 256 条，但外部调用的幂等键及已收到的结果仍会落盘。父调用的幂等键在 `toolcall.start` 落下，嵌套 MCP 用
-  `<parent>/<n>` 派生。
-- 嵌套调用并行执行（`tools.x()` 返回真正的 Promise）；`Promise.allSettled()` 会同时发起所有调用。
+  嵌套调用的诊断轨迹汇总在 `toolcall.end.trace`（调用名、参数摘要、结果状态，最多 256 条）；
+  外部调用的幂等键、以及可能已生效的调用起止，仍立即写 `toolcall.output`。父调用的幂等键在
+  `toolcall.start` 落下，嵌套 MCP 用 `<parent>/<n>` 派生。
+- 嵌套调用并行执行（`tools.x()` 返回真正的 Promise）；`Promise.allSettled()` 可同时发起多个调用，
+  但同时最多 8 个在飞，超出时脚本的下一次调用先等一个完成。单脚本最多 1000 次嵌套调用。
   脚本结束时仍在运行的调用被取消，`effect` 记为 `Unknown`（可能已经发生副作用）。
 - 取消：`preempt`/`cancel` 置沙箱取消标志并由 QuickJS 中断处理器停下执行；正在执行的嵌套工具收到同一取消。
 - 限额：256 MB 堆、脚本输出 50 KiB（超出保留头尾并 spill 到 `tool-output/<session>/`）、
-  16 MiB 文本/base64 硬上限、10 万次 `text()/image()/console` 调用、单图 4 MiB、最多 8 张图。首行可写 `// @options: {"max_output_tokens": 10000, "timeout_ms": 60000}`；`timeout_ms` 无默认值。
+  16 MiB 文本/base64 硬上限、10 万次 `text()/image()/console` 调用、单图 4 MiB、最多 8 张图。首行可写 `// @options: {"max_output_tokens": 10000, "timeout_ms": 60000}`；`timeout_ms` 默认 300000 ms（5 分钟）。
 - 脚本可用 `store(key, value)` / `load(key)` 跨调用保存小型 JSON 状态。成功脚本的写入随
   `toolcall.end.store` 落 journal（`null` 表示删除），重放/回滚自然恢复；失败/取消的脚本不写。
   单值 ≤256 KiB、总量 ≤1 MiB。

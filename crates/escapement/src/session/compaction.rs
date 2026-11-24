@@ -348,6 +348,7 @@ mod tests {
                     effect: Effect::Applied,
                     content: vec![crate::session::Content::text("ok")],
                     store: Default::default(),
+                    trace: Vec::new(),
                     elapsed_ms: None,
                 },
             ));
