@@ -252,6 +252,7 @@ impl Harness {
         let agent = engine
             .create_agent(CreateAgent {
                 format_version: None,
+                id: None,
                 name: "test".into(),
                 instructions: "You are a test agent.".into(),
                 provider_model,
@@ -567,6 +568,61 @@ async fn a_cancelled_turn_ends_interrupted() {
     );
     assert_eq!(journal.state().run(), None);
     let _ = delivery;
+}
+
+#[tokio::test]
+async fn a_client_supplied_agent_id_is_idempotent() {
+    let h = Harness::new(Vec::new()).await;
+    let input = |id: &str| CreateAgent {
+        format_version: None,
+        id: Some(id.into()),
+        name: "retry-safe".into(),
+        instructions: "You are a test agent.".into(),
+        provider_model: h.provider_model,
+        reasoning: None,
+        tools: None,
+        code_mode: Some(false),
+        mcp_servers: Default::default(),
+        compaction_prompt: None,
+        cwd: Some(h.dir.join("idempotent").display().to_string()),
+        environment: None,
+    };
+    let (first, created) = h
+        .engine
+        .create_agent_idempotent(input("ag_repeat"))
+        .await
+        .unwrap();
+    assert!(created);
+    assert_eq!(first.id, "ag_repeat");
+    let entries = h.store.all_entries(&first.session_id).unwrap().len();
+    let (again, created) = h
+        .engine
+        .create_agent_idempotent(input("ag_repeat"))
+        .await
+        .unwrap();
+    assert!(!created);
+    assert_eq!(again.id, first.id);
+    assert_eq!(again.session_id, first.session_id);
+    assert_eq!(h.store.all_entries(&first.session_id).unwrap().len(), entries);
+
+    // A different body under the same id still returns the original agent.
+    let (different, created) = h
+        .engine
+        .create_agent_idempotent(CreateAgent {
+            name: "other".into(),
+            ..input("ag_repeat")
+        })
+        .await
+        .unwrap();
+    assert!(!created);
+    assert_eq!(different.name, "retry-safe");
+
+    let error = h
+        .engine
+        .create_agent_idempotent(input("bad/id"))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::InvalidArgument(_)), "{error:?}");
 }
 
 #[tokio::test]
@@ -954,6 +1010,7 @@ async fn an_agent_can_run_its_tools_in_a_container() {
         .engine
         .create_agent(CreateAgent {
             format_version: None,
+            id: None,
             name: "boxed".into(),
             instructions: "Run inside a container.".into(),
             provider_model: harness.provider_model,
@@ -1014,6 +1071,7 @@ async fn an_unknown_environment_kind_is_refused_at_creation() {
         .engine
         .create_agent(CreateAgent {
             format_version: None,
+            id: None,
             name: "bad".into(),
             instructions: "nope".into(),
             provider_model: harness.provider_model,
@@ -2216,6 +2274,7 @@ async fn code_mode_is_the_default_tool_surface() {
         .engine
         .create_agent(CreateAgent {
             format_version: None,
+            id: None,
             name: "default".into(),
             instructions: "You are a test agent.".into(),
             provider_model: harness.provider_model,

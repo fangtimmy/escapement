@@ -11,6 +11,7 @@
 #   scripts/live.sh control       steer + preempt on both configured models
 #   scripts/live.sh rewind [model] truncate a journal and continue after it
 #   scripts/live.sh formats       assert only format 2 exists
+#   scripts/live.sh idempotency   create the same agent id twice
 #   scripts/live.sh events <sid>  print a compact journal tail
 #   scripts/live.sh logs          tail the daemon log
 #
@@ -405,6 +406,37 @@ cmd_formats() {
     echo "==> formats: supported [2], format 1 rejected with 400  OK"
 }
 
+# A client id makes POST /agents retry-safe: 201 once, then 200 with the same session.
+cmd_idempotency() {
+    local model=${1:-$ESCAPEMENT_MODEL} row body code sid1 sid2
+    row=$(ensure_model "$model")
+    body=$(jq -nc --argjson pm "$row" '{
+        id: "ag_live_idem",
+        name: "idem",
+        instructions: "You are a smoke-test agent.",
+        provider_model: $pm,
+        code_mode: true
+    }')
+    rm -f /tmp/escapement-idem-1.json /tmp/escapement-idem-2.json
+    if [[ -e /tmp/escapement-idem-1.json ]]; then
+        die "stale /tmp/escapement-idem-1.json; remove it first"
+    fi
+    echo "==> idempotency / $model"
+    code=$(curl -s -o /tmp/escapement-idem-1.json -w '%{http_code}' -X POST "$BASE/agents" \
+        -H "authorization: Bearer $(token)" -H 'content-type: application/json' -d "$body")
+    [[ "$code" == 201 ]] || die "first create returned $code"
+    jq -e '.created == true' >/dev/null < /tmp/escapement-idem-1.json || die "created flag missing"
+    sid1=$(jq -r '.session.id' < /tmp/escapement-idem-1.json)
+    code=$(curl -s -o /tmp/escapement-idem-2.json -w '%{http_code}' -X POST "$BASE/agents" \
+        -H "authorization: Bearer $(token)" -H 'content-type: application/json' -d "$body")
+    [[ "$code" == 200 ]] || die "second create returned $code"
+    jq -e '.created == false' >/dev/null < /tmp/escapement-idem-2.json || die "created flag not false"
+    sid2=$(jq -r '.session.id' < /tmp/escapement-idem-2.json)
+    [[ "$sid1" == "$sid2" ]] || die "session ids differ: $sid1 / $sid2"
+    rm -f /tmp/escapement-idem-1.json /tmp/escapement-idem-2.json
+    echo "    201 then 200, session $sid1  OK"
+}
+
 cmd_control() {
     local model failed=0
     for model in "$ESCAPEMENT_MODEL" "$ESCAPEMENT_MODEL_ALT"; do
@@ -448,6 +480,7 @@ case "${1:-}" in
     control) cmd_control ;;
     rewind) shift; cmd_rewind "$@" ;;
     formats) cmd_formats ;;
+    idempotency) shift; cmd_idempotency "$@" ;;
     events) shift; [[ $# -eq 1 ]] || die "usage: $0 events <session_id>"; cmd_events "$1" ;;
     logs) cmd_logs ;;
     *)

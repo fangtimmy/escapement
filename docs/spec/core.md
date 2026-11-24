@@ -274,7 +274,7 @@ enum Inject { Turn, Step, Preempt, Compact }
 
 ### 6.2 注入点与退化阶梯
 
-`deliver` 在所有格式上接收 `turn`、`step`、`preempt`、`compact`。`step`/`preempt` 只在有打开 run 时接受：没有 run 返回 409，不排队到下一次 run。`POST /agents/{id}/steer` 是 `step` 的别名，请求体为 `{run, id?, content, source?}`，其中 `run` 必须等于当前 `run.start` 的 seq。引导只在安全边界应用，不中断当前请求或工具；目标已结束时返回 409，同 ID 重投仍去重。若接受后目标先取消或因重启结束，写入 `delivery.rejected` 而不是传到下一 run。下表是统一的控制面。
+`deliver` 接收 `turn`、`step`、`preempt`、`compact`。`step`/`preempt` 只在有打开 run 时接受：没有 run 返回 409，不排队到下一次 run。`POST /agents/{id}/steer` 是 `step` 的别名，请求体为 `{run, id?, content, source?}`，其中 `run` 必须等于当前 `run.start` 的 seq。引导只在安全边界应用，不中断当前请求或工具；目标已结束时返回 409，同 ID 重投仍去重。若接受后目标先取消或因重启结束，写入 `delivery.rejected` 而不是传到下一 run。下表是统一的控制面。
 
 | 注入点 | 语义 | 与 cinnamon/pi 对应 |
 |---|---|---|
@@ -484,7 +484,7 @@ trait Environment {
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| `POST` | `/agents` | 建 agent：`{name, cwd?, instructions, provider_model, reasoning?, tools?, code_mode?, mcp_servers?, compaction_prompt?, environment?}`。创建即建 session（`session.created` + 配置事件），返回 agent |
+| `POST` | `/agents` | 建 agent：`{id?, name, cwd?, instructions, provider_model, reasoning?, tools?, code_mode?, mcp_servers?, compaction_prompt?, environment?}`。创建即建 session（`session.created` + 配置事件），首次返回 `201 {created: true}`；`id`（`ag_[A-Za-z0-9_-]{1,56}`）是幂等键，同 id 重投返回 `200 {created: false}` 与原 agent，session id 由 id 稳定推导 |
 | `GET` | `/agents` | 列表，游标；`?status=&include=preview&limit=&cursor=` |
 | `GET` | `/agents/{id}` | 单个 agent（含 status / session_id / last_seq / usage） |
 | `PATCH` | `/agents/{id}` | 改配置：`{instructions?, provider_model?, reasoning?, tools?, code_mode?, mcp_servers?, compaction_prompt?}`。**仅在空闲时允许**，否则 `409 conflict`，先 `cancel` |

@@ -253,9 +253,19 @@ async fn create_agent(
     State(ctx): State<Ctx>,
     Json(body): Json<NewAgent>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    let agent = ctx.create_agent(body.agent).await?;
-    let view = agent_json(&ctx, &agent, true)?;
-    Ok((StatusCode::CREATED, Json(view)))
+    let (agent, created) = ctx.create_agent_idempotent(body.agent).await?;
+    let mut view = agent_json(&ctx, &agent, true)?;
+    if let Some(object) = view.as_object_mut() {
+        object.insert("created".into(), Value::Bool(created));
+    }
+    Ok((
+        if created {
+            StatusCode::CREATED
+        } else {
+            StatusCode::OK
+        },
+        Json(view),
+    ))
 }
 
 #[derive(Debug, Default, Deserialize)]

@@ -44,6 +44,10 @@ pub struct CreateAgent {
     /// instead of silently creating a journal it cannot read.
     #[serde(default)]
     pub format_version: Option<u32>,
+    /// Client-chosen identity for retry-safe creation (`ag_[A-Za-z0-9_-]{1,56}`).
+    /// Repeating the request returns the existing agent instead of creating a duplicate.
+    #[serde(default)]
+    pub id: Option<String>,
     pub name: String,
     pub instructions: String,
     pub provider_model: i64,
@@ -214,6 +218,13 @@ impl<F: BackendFactory> Engine<F> {
     // ------------------------------------------------------------- lifecycle
 
     pub async fn create_agent(&self, input: CreateAgent) -> Result<AgentRow> {
+        Ok(self.create_agent_idempotent(input).await?.0)
+    }
+
+    /// Create an agent, or return the one already created for a client-supplied `id`.
+    ///
+    /// The second element is `true` only for the call that actually wrote the journal.
+    pub async fn create_agent_idempotent(&self, input: CreateAgent) -> Result<(AgentRow, bool)> {
         if input
             .format_version
             .is_some_and(|version| version != session::FORMAT_VERSION)
@@ -222,6 +233,13 @@ impl<F: BackendFactory> Engine<F> {
                 found: input.format_version.unwrap_or_default(),
                 expected: session::FORMAT_VERSION,
             });
+        }
+        let explicit = input.id.clone();
+        if let Some(id) = &explicit {
+            validate_agent_id(id)?;
+            if let Some(agent) = self.store.get_agent(id)? {
+                return Ok((agent, false));
+            }
         }
         self.store
             .get_provider_model(input.provider_model)?
@@ -235,8 +253,15 @@ impl<F: BackendFactory> Engine<F> {
             ));
         }
         let now = now();
-        let id = self.next_id("ag");
-        let session_id = self.next_id("se");
+        let (id, session_id) = match &explicit {
+            Some(id) => (id.clone(), derived_session_id(id)),
+            None => (self.next_id("ag"), self.next_id("se")),
+        };
+        if let Some(owner) = self.store.agent_of_session(&session_id)? {
+            return Err(Error::Conflict(format!(
+                "session {session_id} already belongs to {owner}"
+            )));
+        }
         let cwd = input.cwd.clone().unwrap_or_else(|| {
             self.data_dir
                 .join("workspaces")
@@ -296,8 +321,17 @@ impl<F: BackendFactory> Engine<F> {
             preview: None,
             usage: UsageTotals::default(),
         };
-        self.store.create_agent_session(&agent, journal.entries())?;
-        Ok(agent)
+        if let Err(error) = self.store.create_agent_session(&agent, journal.entries()) {
+            // Two concurrent requests with the same client id: the loser returns the
+            // winner's agent instead of surfacing a primary-key error.
+            if explicit.is_some()
+                && let Some(existing) = self.store.get_agent(&agent.id)?
+            {
+                return Ok((existing, false));
+            }
+            return Err(error);
+        }
+        Ok((agent, true))
     }
 
     pub async fn patch_agent(&self, agent_id: &str, patch: PatchAgent) -> Result<AgentRow> {
@@ -902,6 +936,32 @@ impl<F: BackendFactory> Engine<F> {
         }
         Ok(())
     }
+}
+
+fn validate_agent_id(id: &str) -> Result<()> {
+    let rest = id.strip_prefix("ag_").unwrap_or("");
+    let valid = !rest.is_empty()
+        && rest.len() <= 56
+        && rest
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-');
+    if valid {
+        Ok(())
+    } else {
+        Err(Error::InvalidArgument(
+            "id must match ag_[A-Za-z0-9_-]{1,56}".into(),
+        ))
+    }
+}
+
+/// A stable session id for a client-chosen agent id, so a retry cannot fork history.
+fn derived_session_id(id: &str) -> String {
+    let digest = Sha256::digest(id.as_bytes());
+    let hex: String = digest[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("se_{hex}")
 }
 
 fn rejected_steer(id: &str, reason: &str) -> Event {

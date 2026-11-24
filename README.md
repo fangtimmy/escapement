@@ -142,7 +142,10 @@ re-reading `/events` or `/stream`. Use `POST /agents/{id}/steer` with
 `{run, id?, content, source?}` to guide a specific active run (`run` is its `run.start`
 sequence); it is an alias for `deliver {inject:"step"}`. A new steer for an ended run
 conflicts; an accepted but unapplied steer is rejected in the journal if that run is
-cancelled or interrupted. There is exactly one format (`format_version: 2`): journals
+cancelled or interrupted. `POST /agents` accepts an optional client `id`
+(`ag_[A-Za-z0-9_-]{1,56}`); repeating the request returns the original agent with
+`created: false` (200) and the same session instead of forking history. There is exactly
+one format (`format_version: 2`): journals
 written by older format-1 daemons are refused on open, and older daemons cannot replay this
 one. Back up or export old sessions before upgrading.
 
