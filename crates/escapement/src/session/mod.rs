@@ -526,12 +526,17 @@ impl Session {
         Ok(session)
     }
 
-    fn prepare(
-        &self,
+    /// Validate and stage entries against the live state, persist, then publish them.
+    ///
+    /// Validation mutates the projection as it goes. If an event is rejected or the write
+    /// fails, the projection is rebuilt by replaying the journal: O(n), but only on the
+    /// error path. Cloning the state up front made every append O(n).
+    pub(crate) fn transition(
+        &mut self,
         events: impl IntoIterator<Item = Event>,
         at: String,
-    ) -> Result<(Vec<Entry>, State)> {
-        let mut probe = self.state.clone();
+        persist: impl FnOnce(&str, &[Entry]) -> Result<()>,
+    ) -> Result<()> {
         let mut planned = Vec::new();
         for (seq, event) in (self.entries.len() as Seq..).zip(events) {
             let entry = Entry {
@@ -539,27 +544,37 @@ impl Session {
                 at: at.clone(),
                 event,
             };
-            check_entry_size(&entry, &self.limits)?;
-            probe.apply(&entry, &self.limits)?;
+            let checked = check_entry_size(&entry, &self.limits)
+                .map(|_| ())
+                .and_then(|()| self.state.apply(&entry, &self.limits));
+            if let Err(error) = checked {
+                self.rebuild_state();
+                return Err(error);
+            }
             planned.push(entry);
         }
-        Ok((planned, probe))
-    }
-
-    /// Prepare once, persist atomically, then publish the exact state that was validated.
-    pub(crate) fn transition(
-        &mut self,
-        events: impl IntoIterator<Item = Event>,
-        at: String,
-        persist: impl FnOnce(&str, &[Entry]) -> Result<()>,
-    ) -> Result<()> {
-        let (entries, next) = self.prepare(events, at)?;
-        persist(&self.id, &entries)?;
-        self.state = next;
-        for entry in entries {
+        if let Err(error) = persist(&self.id, &planned) {
+            self.rebuild_state();
+            return Err(error);
+        }
+        for entry in planned {
             self.push(entry);
         }
         Ok(())
+    }
+
+    /// Rebuild the derived state from the journal. Called only after a failed append or
+    /// write; the journal itself never changed.
+    fn rebuild_state(&mut self) {
+        let mut state = State::default();
+        for entry in &self.entries {
+            if let Err(error) = state.apply(entry, &self.limits) {
+                // Every entry was validated when it was written, so replay cannot fail. If
+                // it does, the in-memory projection is corrupt and must not be used.
+                panic!("journal replay failed at seq {}: {error}", entry.seq);
+            }
+        }
+        self.state = state;
     }
 
     fn push(&mut self, entry: Entry) {

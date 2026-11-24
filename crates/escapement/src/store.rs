@@ -1186,10 +1186,16 @@ mod tests {
             )
         };
         store.lock().execute_batch("CREATE TRIGGER fail_consumption BEFORE UPDATE OF consumed_seq ON inbox BEGIN SELECT RAISE(ABORT, 'forced fault'); END;").unwrap();
+        let before = journal.state().clone();
         assert!(
             journal
                 .transition([event.clone(), Event::RunStart {}], "b".into(), persist)
                 .is_err()
+        );
+        assert_eq!(
+            journal.state(),
+            &before,
+            "a failed write must not move the projection"
         );
         assert_eq!(journal.last_seq(), 0);
         assert!(!journal.state().delivered(&delivery.id));
@@ -1222,6 +1228,21 @@ mod tests {
             )
             .unwrap();
         assert_eq!(consumed, 1, "the message, not the run start");
+
+        // A batch that fails validation halfway is rolled back the same way, not just the
+        // first event: the run was already staged when the config change was refused.
+        let before = journal.state().clone();
+        let error = journal
+            .transition(
+                [Event::InstructionsChanged {
+                    text: "inside a run".into(),
+                }],
+                "c".into(),
+                |_, _| Ok(()),
+            )
+            .unwrap_err();
+        assert!(matches!(error, Error::Invalid { .. }), "{error:?}");
+        assert_eq!(journal.state(), &before);
     }
 
     #[test]

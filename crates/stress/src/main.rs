@@ -218,6 +218,7 @@ async fn make_agent(
     engine
         .create_agent(CreateAgent {
             format_version: None,
+            id: None,
             name: name.into(),
             instructions: instructions.into(),
             provider_model,
@@ -338,6 +339,7 @@ fn synthetic(data_dir: &Path, report: &mut Value) {
         }
         let config = session.state().config().expect("config refs");
 
+        let build_started = Instant::now();
         while session.entries().len() < target {
             let user = session
                 .append(
@@ -352,53 +354,45 @@ fn synthetic(data_dir: &Path, report: &mut Value) {
             let run = session
                 .append(Event::RunStart {}, at.clone())
                 .expect("run start");
-            let assistant = session
-                .append(
-                    Event::AssistantStart {
-                        run,
-                        context: user,
-                        config,
-                        request: RequestSnapshot {
-                            compile_version: COMPILE_VERSION,
-                            provider_model: 1,
-                            max_output_tokens: 1024,
-                            context_window: 100_000,
-                            capabilities: Capabilities {
-                                tools: false,
-                                images: false,
-                                reasoning: false,
-                            },
-                        },
-                    },
-                    at.clone(),
-                )
-                .expect("assistant start");
-            for _ in 0..40 {
-                session
+            // Two entries per padding turn: a start/finish pair, so every append is a
+            // valid step boundary rather than input inside an open assistant.
+            for _ in 0..20 {
+                let assistant = session
                     .append(
-                        Event::UserMessage {
-                            content: vec![Content::text("padding padding padding")],
-                            source: None,
-                            delivery: None,
+                        Event::AssistantStart {
+                            run,
+                            context: user,
+                            config,
+                            request: RequestSnapshot {
+                                compile_version: COMPILE_VERSION,
+                                provider_model: 1,
+                                max_output_tokens: 1024,
+                                context_window: 100_000,
+                                capabilities: Capabilities {
+                                    tools: false,
+                                    images: false,
+                                    reasoning: false,
+                                },
+                            },
                         },
                         at.clone(),
                     )
-                    .expect("padding");
+                    .expect("assistant start");
+                session
+                    .append(
+                        Event::AssistantFinished {
+                            assistant,
+                            status: Outcome::Completed,
+                            finish: Some(Finish::Stop),
+                            text: "padding padding padding".into(),
+                            reasoning: String::new(),
+                            calls: vec![],
+                            response: ResponseMeta::default(),
+                        },
+                        at.clone(),
+                    )
+                    .expect("assistant end");
             }
-            session
-                .append(
-                    Event::AssistantFinished {
-                        assistant,
-                        status: Outcome::Completed,
-                        finish: Some(Finish::Stop),
-                        text: "benchmark reply".into(),
-                        reasoning: String::new(),
-                        calls: vec![],
-                        response: ResponseMeta::default(),
-                    },
-                    at.clone(),
-                )
-                .expect("assistant end");
             session
                 .append(
                     Event::RunEnd {
@@ -410,6 +404,7 @@ fn synthetic(data_dir: &Path, report: &mut Value) {
                 )
                 .expect("run end");
         }
+        let append_ms = build_started.elapsed().as_secs_f64() * 1000.0;
         for entry in session.entries() {
             store.append_entry(&session_id, entry).expect("append");
         }
@@ -425,6 +420,7 @@ fn synthetic(data_dir: &Path, report: &mut Value) {
         }
         scaling.push(json!({
             "entries": entries,
+            "append_ms": round(append_ms),
             "replay_ms": samples.summary(),
         }));
         println!(
@@ -885,6 +881,7 @@ async fn bigctx(options: &Options, engine: &Arc<Engine<HttpFactory>>, report: &m
         engine
             .create_agent(CreateAgent {
                 format_version: None,
+                id: None,
                 name: "bigctx".into(),
                 instructions: "You read source code. Answer every request in at most two \
                                sentences. Never write, edit, or run commands."

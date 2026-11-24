@@ -39,14 +39,14 @@ fn require_limit(condition: bool, seq: Seq, which: &'static str) -> Result<()> {
 const MAX_STORE_VALUE_BYTES: usize = 256 * 1024;
 const MAX_STORE_TOTAL_BYTES: usize = 1024 * 1024;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct AssistantTurn {
     status: Option<Outcome>,
     calls: Vec<Call>,
 }
 
 /// One assistant turn's calls between `assistant.end` and the last `toolcall.end`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct ToolBatch {
     assistant: Seq,
     calls: Vec<Call>,
@@ -55,14 +55,14 @@ struct ToolBatch {
 }
 
 /// A completed compaction checkpoint.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CompactionInfo {
     pub end: Seq,
     pub summary: String,
     pub keep_from: Option<Seq>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct State {
     session_id: String,
     cwd: String,
