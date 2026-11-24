@@ -118,3 +118,77 @@ async fn event_range_and_sse_share_the_same_entry_contract() {
         .unwrap();
     assert_eq!(&serde_json::from_str::<Value>(payload).unwrap(), row);
 }
+
+#[tokio::test]
+async fn deferred_model_patch_reports_and_applies_at_the_next_start() {
+    let engine = engine();
+    let timestamp = "2026-01-01T00:00:00Z";
+    let first = engine
+        .store()
+        .upsert_provider_model(
+            "http://127.0.0.1/v1",
+            "test",
+            "first",
+            &json!({}),
+            "first",
+            timestamp,
+        )
+        .unwrap();
+    let second = engine
+        .store()
+        .upsert_provider_model(
+            "http://127.0.0.1/v1",
+            "test",
+            "second",
+            &json!({}),
+            "second",
+            timestamp,
+        )
+        .unwrap();
+    let cwd = std::env::temp_dir().join(format!("escapement-http-deferred-{}", std::process::id()));
+    let agent = engine
+        .create_agent(
+            serde_json::from_value::<CreateAgent>(json!({
+                "name": "deferred",
+                "instructions": "test instructions",
+                "provider_model": first,
+                "cwd": cwd,
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let app = Router::new().nest("/agent-api", router(engine.clone(), Auth::HostManaged));
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/agent-api/agents/{}", agent.id))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"provider_model": second, "apply": "next_turn"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(body["provider_model"], first);
+    assert_eq!(body["provider_model_pending"], second);
+
+    engine.run(&agent.id).await.unwrap();
+
+    let response = app
+        .oneshot(request(&format!("/agent-api/agents/{}", agent.id)))
+        .await
+        .unwrap();
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(body["provider_model"], second);
+    assert_eq!(body["provider_model_pending"], Value::Null);
+    std::fs::remove_dir_all(cwd).unwrap();
+}

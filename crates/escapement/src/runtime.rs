@@ -72,6 +72,16 @@ pub struct CreateAgent {
     pub environment: Option<Value>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PatchApply {
+    /// Apply now; reject while a run is open.
+    #[default]
+    Now,
+    /// Apply at the next run boundary. A running turn keeps its model.
+    NextTurn,
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct PatchAgent {
     #[serde(default)]
@@ -90,6 +100,9 @@ pub struct PatchAgent {
     /// Omitted = keep, null = reset, string = replace.
     #[serde(default, deserialize_with = "nullable_patch")]
     pub compaction_prompt: Option<Option<String>>,
+    /// Only `provider_model` can be deferred; see `PatchApply`.
+    #[serde(default)]
+    pub apply: PatchApply,
 }
 
 fn nullable_patch<'de, D: serde::Deserializer<'de>>(
@@ -336,6 +349,9 @@ impl<F: BackendFactory> Engine<F> {
 
     pub async fn patch_agent(&self, agent_id: &str, patch: PatchAgent) -> Result<AgentRow> {
         self.agent(agent_id)?;
+        if patch.apply == PatchApply::NextTurn {
+            return self.defer_provider_model(agent_id, &patch);
+        }
         if self.is_running(agent_id) {
             return Err(Error::Conflict(
                 "agent is running; cancel it before changing configuration".into(),
@@ -402,8 +418,48 @@ impl<F: BackendFactory> Engine<F> {
             journal.append(Event::CompactionPromptChanged { text }, at)?;
         }
         // Validate all changes on the disposable journal before writing them together.
+        // A synchronous model change also supersedes any deferred one.
+        if patch.provider_model.is_some() {
+            self.store.append_entries_and_clear_pending_model(
+                journal.id(),
+                agent_id,
+                &journal.entries()[start..],
+            )?;
+        } else {
+            self.store
+                .append_entries(journal.id(), &journal.entries()[start..])?;
+        }
+        self.agent(agent_id)
+    }
+
+    /// Queue a model change for the next run boundary. Unlike the synchronous patch this
+    /// does not touch the journal, so a running step keeps the model it started with.
+    fn defer_provider_model(&self, agent_id: &str, patch: &PatchAgent) -> Result<AgentRow> {
+        let Some(provider_model) = patch.provider_model else {
+            return Err(Error::InvalidArgument(
+                "apply=next_turn requires provider_model".into(),
+            ));
+        };
+        if patch.instructions.is_some()
+            || patch.reasoning.is_some()
+            || patch.tools.is_some()
+            || patch.code_mode.is_some()
+            || patch.mcp_servers.is_some()
+            || patch.compaction_prompt.is_some()
+        {
+            return Err(Error::InvalidArgument(
+                "apply=next_turn only supports provider_model".into(),
+            ));
+        }
         self.store
-            .append_entries(journal.id(), &journal.entries()[start..])?;
+            .get_provider_model(provider_model)?
+            .ok_or(Error::NotFound)?;
+        if self.store.delivery_model(agent_id)? == Some(provider_model) {
+            self.store.clear_pending_provider_model(agent_id)?;
+        } else {
+            self.store
+                .set_pending_provider_model(agent_id, provider_model)?;
+        }
         self.agent(agent_id)
     }
 

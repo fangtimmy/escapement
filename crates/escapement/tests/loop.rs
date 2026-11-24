@@ -3001,3 +3001,124 @@ async fn cancelling_a_script_keeps_the_output_it_already_had() {
         .collect::<String>();
     assert!(text.contains("before"), "partial output survived: {text}");
 }
+
+#[tokio::test]
+async fn deferred_model_change_waits_for_the_next_run_and_keeps_the_current_one() {
+    use escapement::runtime::{PatchAgent, PatchApply};
+
+    let release = Arc::new(tokio::sync::Notify::new());
+    let started = Arc::new(tokio::sync::Notify::new());
+    let harness = Harness::new(vec![
+        Scripted {
+            text: "first".into(),
+            release: Some(release.clone()),
+            ..Default::default()
+        },
+        Scripted {
+            text: "second".into(),
+            ..Default::default()
+        },
+    ])
+    .await;
+    let second_model = harness
+        .store
+        .upsert_provider_model(
+            "http://fake/v1",
+            "key",
+            "fake-model-2",
+            &json!({
+                "id": "fake-model-2",
+                "context_window": 100_000,
+                "max_output_tokens": 4096,
+                "reasoning": false,
+                "tool_call": true,
+                "modalities": { "input": ["text"] },
+                "pricing": { "prompt": "0.000001", "completion": "0.000002" }
+            }),
+            "hash-fake-2",
+            &now(),
+        )
+        .unwrap();
+
+    let signal = started.clone();
+    harness.on_turn(move |_| signal.notify_one());
+    harness.deliver(Inject::Turn, "one");
+    let engine = harness.engine.clone();
+    let agent = harness.agent.clone();
+    let running = tokio::spawn(async move { engine.run(&agent).await });
+    started.notified().await;
+
+    // A second message may already be queued; it must still be answered by the new model.
+    harness.deliver(Inject::Turn, "two");
+    let row = harness
+        .engine
+        .patch_agent(
+            &harness.agent,
+            PatchAgent {
+                provider_model: Some(second_model),
+                apply: PatchApply::NextTurn,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.id, harness.agent);
+    assert_eq!(
+        harness
+            .store
+            .pending_provider_model(&harness.agent)
+            .unwrap(),
+        Some(second_model)
+    );
+    assert_eq!(
+        harness.store.delivery_model(&harness.agent).unwrap(),
+        Some(harness.provider_model),
+        "the running turn keeps its model"
+    );
+
+    release.notify_one();
+    running.await.unwrap().unwrap();
+
+    assert_eq!(
+        harness.store.delivery_model(&harness.agent).unwrap(),
+        Some(second_model)
+    );
+    assert_eq!(
+        harness
+            .store
+            .pending_provider_model(&harness.agent)
+            .unwrap(),
+        None
+    );
+    assert_eq!(harness.requests.lock().unwrap().len(), 2);
+    let journal = harness.journal();
+    assert_eq!(journal.request_config().provider_model, Some(second_model));
+    let last = serde_json::to_string(&harness.requests.lock().unwrap()[1]["messages"]).unwrap();
+    assert!(last.contains("two"));
+}
+
+#[tokio::test]
+async fn deferred_model_change_only_supports_the_model() {
+    let harness = Harness::new(Vec::new()).await;
+    let error = harness
+        .engine
+        .patch_agent(
+            &harness.agent,
+            escapement::runtime::PatchAgent {
+                provider_model: Some(harness.provider_model),
+                instructions: Some("changed".into()),
+                apply: escapement::runtime::PatchApply::NextTurn,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::InvalidArgument(_)));
+    assert_eq!(
+        harness
+            .store
+            .pending_provider_model(&harness.agent)
+            .unwrap(),
+        None
+    );
+}

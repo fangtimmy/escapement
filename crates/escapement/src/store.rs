@@ -47,6 +47,15 @@ CREATE TABLE IF NOT EXISTS agents (
 );
 CREATE INDEX IF NOT EXISTS agents_updated ON agents (updated_at DESC, id DESC);
 
+-- A configuration change requested while the agent was running. It is applied by the
+-- runner at the next run boundary, before any queued input opens a run. Kept separate
+-- from `agents` so the journal stays the source of truth for the active model.
+CREATE TABLE IF NOT EXISTS agent_pending_provider_models (
+  agent_id       TEXT PRIMARY KEY REFERENCES agents (id) ON DELETE CASCADE,
+  provider_model INTEGER NOT NULL,
+  created_at     TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS sessions (
   id             TEXT PRIMARY KEY,
   agent_id       TEXT NOT NULL,
@@ -391,6 +400,10 @@ impl Store {
 
     pub fn delete_agent(&self, id: &str) -> Result<()> {
         let conn = self.lock();
+        conn.execute(
+            "DELETE FROM agent_pending_provider_models WHERE agent_id = ?1",
+            params![id],
+        )?;
         conn.execute("DELETE FROM agents WHERE id = ?1", params![id])?;
         Ok(())
     }
@@ -414,6 +427,10 @@ impl Store {
         )?;
         tx.execute("DELETE FROM sessions WHERE id = ?1", params![session_id])?;
         tx.execute("DELETE FROM inbox WHERE agent_id = ?1", params![agent_id])?;
+        tx.execute(
+            "DELETE FROM agent_pending_provider_models WHERE agent_id = ?1",
+            params![agent_id],
+        )?;
         if delete_agent {
             tx.execute("DELETE FROM agents WHERE id = ?1", params![agent_id])?;
         }
@@ -461,6 +478,25 @@ impl Store {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
         insert_entries(&tx, session_id, entries)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Append entries and clear a pending model change in one transaction. Applying the
+    /// change must not leave a stale pending row that would be replayed after a crash.
+    pub(crate) fn append_entries_and_clear_pending_model(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        entries: &[Entry],
+    ) -> Result<()> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        insert_entries(&tx, session_id, entries)?;
+        tx.execute(
+            "DELETE FROM agent_pending_provider_models WHERE agent_id = ?1",
+            params![agent_id],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -627,8 +663,43 @@ impl Store {
         )
     }
 
-    pub(crate) fn delivery_model(&self, agent_id: &str) -> Result<Option<i64>> {
+    pub fn delivery_model(&self, agent_id: &str) -> Result<Option<i64>> {
         delivery_model(&self.lock(), agent_id)
+    }
+
+    pub fn pending_provider_model(&self, agent_id: &str) -> Result<Option<i64>> {
+        Ok(self
+            .lock()
+            .query_row(
+                "SELECT provider_model FROM agent_pending_provider_models WHERE agent_id = ?1",
+                [agent_id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn set_pending_provider_model(
+        &self,
+        agent_id: &str,
+        provider_model: i64,
+    ) -> Result<()> {
+        self.lock().execute(
+            "INSERT INTO agent_pending_provider_models (agent_id, provider_model, created_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT (agent_id) DO UPDATE SET
+                 provider_model = excluded.provider_model,
+                 created_at = excluded.created_at",
+            params![agent_id, provider_model, crate::runtime::now()],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn clear_pending_provider_model(&self, agent_id: &str) -> Result<()> {
+        self.lock().execute(
+            "DELETE FROM agent_pending_provider_models WHERE agent_id = ?1",
+            [agent_id],
+        )?;
+        Ok(())
     }
 
     /// Check that the model used by ingress is still current, and the agent still

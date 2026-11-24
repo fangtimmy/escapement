@@ -114,6 +114,9 @@ impl<F: BackendFactory> Engine<F> {
         agent_id: &str,
         control: &RunControl,
     ) -> Result<BoundaryWork> {
+        // A deferred model change belongs to the boundary between runs, never to a step
+        // inside one. Apply it before any queued input opens the next run.
+        self.apply_pending_model(journal, agent_id)?;
         // No run is open, so queued steering has lost its target. Discard it here, under
         // the same gate that accepts it, instead of injecting it into the next run.
         self.reject_pending_steering(journal, agent_id, control)?;
@@ -138,6 +141,30 @@ impl<F: BackendFactory> Engine<F> {
         control.new_run();
         self.store.set_status(agent_id, "running")?;
         Ok(BoundaryWork::RunOpened)
+    }
+
+    fn apply_pending_model(&self, journal: &mut Session, agent_id: &str) -> Result<()> {
+        let Some(provider_model) = self.store.pending_provider_model(agent_id)? else {
+            return Ok(());
+        };
+        if !journal.state().is_boundary() {
+            return Ok(());
+        }
+        if self.store.delivery_model(agent_id)? == Some(provider_model) {
+            self.store.clear_pending_provider_model(agent_id)?;
+            return Ok(());
+        }
+        self.store
+            .get_provider_model(provider_model)?
+            .ok_or(Error::NotFound)?;
+        let start = journal.entries().len();
+        journal.append(Event::ProviderModelChanged { provider_model }, super::now())?;
+        self.store.append_entries_and_clear_pending_model(
+            journal.id(),
+            agent_id,
+            &journal.entries()[start..],
+        )?;
+        Ok(())
     }
 
     fn reject_pending_steering(

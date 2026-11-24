@@ -306,10 +306,14 @@ async fn get_agent(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult<
 
 fn agent_json(ctx: &Ctx, agent: &crate::store::AgentRow, preview: bool) -> ApiResult<Value> {
     let last_seq = ctx.store().last_seq(&agent.session_id)?;
+    let provider_model = ctx.store().delivery_model(&agent.id)?;
+    let provider_model_pending = ctx.store().pending_provider_model(&agent.id)?;
     let mut value = json!({
         "id": agent.id,
         "name": agent.name,
         "status": agent.status,
+        "provider_model": provider_model,
+        "provider_model_pending": provider_model_pending,
         "cwd": agent.cwd,
         "created_at": agent.created_at,
         "updated_at": agent.updated_at,

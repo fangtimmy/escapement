@@ -494,10 +494,15 @@ trait Environment {
 |---|---|---|
 | `POST` | `/agents` | 建 agent：`{id?, name, cwd?, instructions, provider_model, reasoning?, tools?, code_mode?, mcp_servers?, compaction_prompt?, environment?}`。创建即建 session（`session.created` + 配置事件），首次返回 `201 {created: true}`；`id`（`ag_[A-Za-z0-9_-]{1,56}`）是幂等键，同 id 重投返回 `200 {created: false}` 与原 agent，session id 由 id 稳定推导 |
 | `GET` | `/agents` | 列表，游标；`?status=&include=preview&limit=&cursor=` |
-| `GET` | `/agents/{id}` | 单个 agent（含 status / session_id / last_seq / usage） |
-| `PATCH` | `/agents/{id}` | 改配置：`{instructions?, provider_model?, reasoning?, tools?, code_mode?, mcp_servers?, compaction_prompt?}`。**仅在空闲时允许**，否则 `409 conflict`，先 `cancel` |
+| `GET` | `/agents/{id}` | 单个 agent（含 status / session_id / last_seq / usage / `provider_model` / `provider_model_pending`） |
+| `PATCH` | `/agents/{id}` | 改配置：`{instructions?, provider_model?, reasoning?, tools?, code_mode?, mcp_servers?, compaction_prompt?, apply?}`。`apply` 默认 `now`，**仅在空闲时允许**，否则 `409 conflict`；`apply=next_turn` 只接受 `provider_model`，运行中也返回 `200`，变更在下一个 run 边界生效 |
 | `DELETE` | `/agents/{id}` | 先 `cancel` 并等 run 退出（2s 内未停则 `409 conflict`），再 `settle` 环境；session 默认保留可读（读路径不经过 agent 行），`?purge_session=true` 才删（不可逆） |
 | `POST` | `/agents/{id}/start` | 若 inbox 有 `Turn` 投递则开 run（幂等） |
+
+`apply=next_turn` 把目标模型写进 `agent_pending_provider_models`，不修改当前 journal。runner 在
+`run_inner` 的每个 run 边界、打开下一个 run 之前追加 `provider_model.changed` 并清除 pending。
+因此当前 run 的全部 step 仍用旧模型，排队中的用户消息和下一个 run 用新模型；重启后 pending
+仍在，重复提交同一模型是幂等的。
 
 **输入**
 
