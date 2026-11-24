@@ -126,14 +126,14 @@ struct Entry {
 | `run.start` | 无字段 | 边界 |
 | `run.end` | `run: Seq, status: Outcome, elapsed_ms?` | 边界 |
 | `assistant.start` | `run, context: Seq, config: ConfigRefs, request: RequestSnapshot` | turn 开始 |
-| `assistant.end` | `assistant, status: Outcome, finish?, text, reasoning, calls: Vec<Call>, response: ResponseMeta` | turn 结束；文本与 reasoning 一次写入 |
+| `assistant.end` | `assistant, status: Outcome, finish?, text, reasoning, calls: Vec<Call>, response: ResponseMeta {id?, model, error?}` | turn 结束；文本与 reasoning 一次写入 |
 | `usage.report` | `assistant, codec, report, raw` | turn 结束前后 |
 | `toolcall.start` | `call: CallRef {assistant, index}, idempotency_key?`（MCP 调用持有该 key） | 工具批次 |
 | `toolcall.output` | `call: CallRef, text` | 工具执行中（可选） |
 | `toolcall.end` | `call: CallRef, status, effect, content: Vec<Content>, store?（codemode 成功脚本的写入）, trace?（嵌套调用摘要，≤256）, elapsed_ms?` | 工具结束（被拒绝的调用可无 start） |
 | `context.compaction.start` | `context: Seq, keep_from: Seq`（必须是一条 `user.message` 的 seq）, `request: RequestSnapshot` | 边界 |
 | `context.compaction.end` | `checkpoint: Seq, status: Outcome, summary: Option<String>, usage?` | 边界 |
-| `context.compaction.skipped` | `reason: no_cut / already_checkpointed / still_over_budget` | 超预算但未压缩 |
+| `context.compaction.skipped` | `reason: no_cut / already_checkpointed / previous_attempt_failed / still_over_budget` | 超预算但未压缩（同一 floor 下同一原因只写一次） |
 
 ```rust
 enum Finish { Stop, ToolCalls, Length, Error }
@@ -229,11 +229,13 @@ enum Effect { None, Applied, Unknown }   // 副作用语义，见 §7.4
 模型回复只有明确收到与内容一致的 `stop` 或 `tool_calls` 才可完成；SSE 的 `[DONE]` 和传输 EOF 不是模型结束原因。未知/失败原因、缺失结束原因、损坏的工具批次都不执行任何调用，已收到的文本与用量仍可供查看（`length` 按下面的续写规则处理）。
 
 - **`length` 可续写**：`assistant.end{status: failed, finish: length}` 保留已生成的文本，并**继续投影**（它不是错误丢弃，而是被截断的真实内容）。同一个 run 内最多自动续写 2 次：写一条 `user.message{source: "output_limit"}` 要求模型从断点继续，不重复已写内容。超过上限后 run 以 `failed` 结束，下一次投递仍可继续。
-- **传输重试**：模型请求本身没有副作用，连接中断、超时、429/5xx 可在同一 run 内重试，最多 3 次（指数退避 + 抖动）。每次失败尝试都写一条 `assistant.end{status: failed}`；工具调用只在完成校验之后才执行，所以重试不会重复副作用。格式/校验失败（`length` 之外的坏批次、空完成）不重试。
+- **传输重试**：模型请求本身没有副作用。连接中断、超时、408、429 和 5xx 由 provider 层标记为 `Transient`，在同一 run 内最多尝试 3 次（含首次，即 2 次重试；指数退避 + 抖动）。每次失败尝试都写一条 `assistant.end{status: failed, response.error}`；工具调用只在完成校验之后才执行，所以重试不会重复副作用。格式/校验失败（`length` 之外的坏批次、空完成、4xx）不重试。checkpoint 摘要请求使用同一组重试和上限，但不写 `assistant.end`。
 
 ### 5.3 预算与压缩
 
 每次模型请求前估算实际投影（包含工具声明及刚完成的工具结果，不使用上次摘要调用的用量）。超过软预算时可在已结算的模型步骤之间写 `checkpoint_start` / `checkpoint_end`；不会另开 run，不裁待回答的输入，也不切开工具批次。只有成功摘要推进 floor；重新投影仍超过硬预算时明确失败，而不是继续发送或自动重试。手动压缩复用同一个 checkpoint 路径。
+
+「没有压缩」要留下原因，但同一 floor 下同一原因只写一次：`no_cut`（没有完整回合可压）、`already_checkpointed`（该切点已成功压过）、`previous_attempt_failed`（该切点上一次失败，等切点随新历史移动后再试）、`still_over_budget`（压完仍超硬预算）。摘要请求按 §5.2 的传输重试执行；重试耗尽后的失败不立即重试，避免每个模型步骤都烧一次摘要。
 
 `context_floor` 只在 `context.compaction.end{status: completed}` 时推进到 `keep_from`；否则保持不变。
 
@@ -335,11 +337,12 @@ core 管理 runner 唤醒和停止。`turn`、`compact` 或显式 `start` 可唤
   外部调用的幂等键、以及可能已生效的调用起止，仍立即写 `toolcall.output`。父调用的幂等键在
   `toolcall.start` 落下，嵌套 MCP 用 `<parent>/<n>` 派生。
 - 嵌套调用并行执行（`tools.x()` 返回真正的 Promise）；`Promise.allSettled()` 可同时发起多个调用，
-  但同时最多 8 个在飞，超出时脚本的下一次调用先等一个完成。单脚本最多 1000 次嵌套调用。
+  但同时最多 8 个在飞，超出时脚本的下一次调用先排队等一个完成（等待期间取消与脚本超时仍然生效）。
+  单脚本最多 1000 次嵌套调用。
   脚本结束时仍在运行的调用被取消，`effect` 记为 `Unknown`（可能已经发生副作用）。
 - 取消：`preempt`/`cancel` 置沙箱取消标志并由 QuickJS 中断处理器停下执行；正在执行的嵌套工具收到同一取消。
 - 限额：256 MB 堆、脚本输出 50 KiB（超出保留头尾并 spill 到 `tool-output/<session>/`）、
-  16 MiB 文本/base64 硬上限、10 万次 `text()/image()/console` 调用、单图 4 MiB、最多 8 张图。首行可写 `// @options: {"max_output_tokens": 10000, "timeout_ms": 60000}`；`timeout_ms` 默认 300000 ms（5 分钟）。
+  16 MiB 文本/base64 硬上限、10 万次 `text()/image()/console` 调用、单图 4 MiB、最多 8 张图。首行可写 `// @options: {"max_output_tokens": 10000, "timeout_ms": 60000}`；`timeout_ms` 默认 300000 ms（5 分钟），只能缩短，不能关掉。
 - 脚本可用 `store(key, value)` / `load(key)` 跨调用保存小型 JSON 状态。成功脚本的写入随
   `toolcall.end.store` 落 journal（`null` 表示删除），重放/回滚自然恢复；失败/取消的脚本不写。
   单值 ≤256 KiB、总量 ≤1 MiB。
@@ -745,7 +748,7 @@ relay：    POST /agents/{id}/deliver（带同一个 delivery_id）
 | 孤儿 tool call | 补 `No result provided` 的 synthetic 结果 | 整条丢 | v1 无异步工具，不会产生孤儿 |
 | 中断后的连续性 | 无 | 无（明确不做思考摘要） | 保持简单；需要连续性由下一条 user 消息自己带 |
 | 压缩切分 | 可在 turn 内切，配前缀摘要 | 只在 `user.message` 的 seq 上切 | 我们的边界不变量更严，换掉一整类状态 |
-| 压缩超窗恢复 | 失败后做 omission edits + 重试一次 | 不重试，`status: failed`，错误原样返回 | 不确定的副作用与重放不自动做 |
+| 压缩超窗恢复 | 失败后做 omission edits + 重试一次 | 摘要请求对传输失败重试 3 次；仍失败则 `status: failed`，同一个切点不立即重试 | 不确定的副作用与重放不自动做 |
 | 模型元数据 | 内置 catalog + 每模型 `inputLimits` | 只认 magpie `/models`，一组统一图片上限 | 我们不做供应商适配层 |
 | 工具结果 spill | 临时文件（`pi-output-*`） | `$DATA_DIR/tool-output/<session>/<seq>.log` | 可被保留策略覆盖，位置可预测 |
 | 压缩摘要存储 | 独立 `compaction` entry + `firstKeptEntryId` | `context.compaction.end{summary}` 事件 + `context_floor` | 事件枚举更少，重放规则不变 |

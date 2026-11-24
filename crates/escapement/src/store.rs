@@ -1344,6 +1344,29 @@ mod tests {
     }
 
     #[test]
+    fn creating_the_same_agent_twice_fails_and_the_winner_remains() {
+        let store = Store::in_memory().unwrap();
+        let agent = AgentRow {
+            id: "agent".into(),
+            session_id: "session".into(),
+            name: "test".into(),
+            cwd: "/tmp".into(),
+            env: Value::Null,
+            status: "idle".into(),
+            created_at: "a".into(),
+            updated_at: "a".into(),
+            preview: None,
+            usage: UsageTotals::default(),
+        };
+        store.create_agent_session(&agent, &[]).unwrap();
+        // The engine's idempotent-create branch relies on this: the loser gets an error,
+        // then re-reads the winner by id instead of surfacing the primary-key failure.
+        assert!(store.create_agent_session(&agent, &[]).is_err());
+        let winner = store.get_agent(&agent.id).unwrap().unwrap();
+        assert_eq!(winner.session_id, agent.session_id);
+    }
+
+    #[test]
     fn money_is_written_as_plain_decimal_text() {
         assert_eq!(decimal(0.0), "0");
         assert_eq!(decimal(1.6e-5), "0.000016");

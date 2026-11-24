@@ -2,6 +2,7 @@
 
 use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use serde_json::Value;
+use std::collections::VecDeque;
 
 use super::{
     BackendFactory, Engine, RunControl,
@@ -183,10 +184,83 @@ impl<F: BackendFactory> Engine<F> {
         let mut in_flight: FuturesUnordered<BoxFuture<'_, NestedCompletion>> =
             FuturesUnordered::new();
         let mut effect = Effect::None;
+        let mut requested = 0usize;
         let mut started = 0usize;
         let mut trace: Vec<String> = Vec::new();
+        let mut pending: VecDeque<QueuedNested> = VecDeque::new();
 
         loop {
+            // Start as many accepted calls as the in-flight budget allows. This work is
+            // synchronous, so the select below keeps observing cancellation and the
+            // sandbox deadline even while the budget is full. The old inner `await`
+            // loop blocked both of them until a call happened to finish.
+            while in_flight.len() < MAX_IN_FLIGHT {
+                let Some(queued) = pending.pop_front() else {
+                    break;
+                };
+                started += 1;
+                let QueuedNested {
+                    number,
+                    call: nested_call,
+                    prepared,
+                } = queued;
+                let nested_key = prepared
+                    .as_ref()
+                    .ok()
+                    .filter(|(target, _)| target.uses_key())
+                    .map(|_| format!("{idempotency_key}/{number}"));
+                let durable = nested_key.is_some()
+                    || prepared
+                        .as_ref()
+                        .is_ok_and(|(target, _)| target.preemptible());
+                let key = nested_key
+                    .as_ref()
+                    .map_or_else(String::new, |key| format!(" key={key}"));
+                // Keys and side-effecting starts are durable immediately: a crash must
+                // not lose the idempotency key of a call that may have run.
+                if durable {
+                    self.commit(
+                        journal,
+                        agent_id,
+                        Event::ToolOutput {
+                            call,
+                            text: format!("nested {number}: {}{key}", nested_call.name),
+                        },
+                    )?;
+                }
+                if trace.len() < MAX_NESTED_TRACES {
+                    trace.push(format!(
+                        "nested {number}: {}{key} args={}",
+                        nested_call.name,
+                        preview(&nested_call.arguments)
+                    ));
+                }
+                let session_id = &session_id;
+                let script_cancel = &script_cancel;
+                in_flight.push(Box::pin(async move {
+                    let result = match prepared {
+                        Ok((target, arguments)) => {
+                            dispatch
+                                .execute(
+                                    target,
+                                    &arguments,
+                                    session_id,
+                                    nested_key.as_deref(),
+                                    script_cancel,
+                                )
+                                .await
+                        }
+                        Err(result) => result,
+                    };
+                    NestedCompletion {
+                        call: nested_call,
+                        result,
+                        key: nested_key,
+                        durable,
+                    }
+                }));
+            }
+
             tokio::select! {
                 biased;
                 _ = cancel.wait() => {
@@ -233,7 +307,8 @@ impl<F: BackendFactory> Engine<F> {
                         });
                     }
                     codemode::Step::Call(nested_call) => {
-                        if started >= MAX_NESTED_CALLS {
+                        requested += 1;
+                        if requested > MAX_NESTED_CALLS {
                             responder.send(
                                 &nested_call,
                                 &tools::ToolResult::rejected(format!(
@@ -242,59 +317,30 @@ impl<F: BackendFactory> Engine<F> {
                             );
                             continue;
                         }
-                        // Backpressure: Promise.allSettled can queue hundreds of calls.
-                        // Keep at most MAX_IN_FLIGHT running so a script cannot open an
-                        // unbounded number of processes or MCP requests.
-                        while in_flight.len() >= MAX_IN_FLIGHT {
-                            if let Some(completion) = in_flight.next().await {
-                                effect = merge_effect(effect, completion.result.effect);
-                                self.settle_nested(
-                                    journal,
-                                    agent_id,
-                                    call,
-                                    completion,
-                                    &responder,
-                                    &mut trace,
-                                )
-                                .await?;
-                            }
-                        }
-                        started += 1;
                         let prepared = serde_json::from_str::<Value>(&nested_call.arguments)
-                            .map_err(|error| tools::ToolResult::rejected(format!("arguments are not JSON: {error}")))
+                            .map_err(|error| {
+                                tools::ToolResult::rejected(format!(
+                                    "arguments are not JSON: {error}"
+                                ))
+                            })
                             .and_then(|arguments| {
-                                dispatch::prepare(&catalog, servers.as_ref(), Surface::Script, &nested_call.name, &arguments)
-                                    .map(|target| (target, arguments))
+                                dispatch::prepare(
+                                    &catalog,
+                                    servers.as_ref(),
+                                    Surface::Script,
+                                    &nested_call.name,
+                                    &arguments,
+                                )
+                                .map(|target| (target, arguments))
                             });
-                        let nested_key = prepared.as_ref().ok().filter(|(target, _)| target.uses_key())
-                            .map(|_| format!("{idempotency_key}/{started}"));
-                        let durable = nested_key.is_some()
-                            || prepared.as_ref().is_ok_and(|(target, _)| target.preemptible());
-                        let key = nested_key.as_ref().map_or_else(String::new, |key| format!(" key={key}"));
-                        // Keys and side-effecting starts are durable immediately: a crash must
-                        // not lose the idempotency key of a call that may have run.
-                        if durable {
-                            self.commit(journal, agent_id, Event::ToolOutput {
-                                call,
-                                text: format!("nested {started}: {} {key}", nested_call.name),
-                            })?;
-                        }
-                        if trace.len() < MAX_NESTED_TRACES {
-                            trace.push(format!(
-                                "nested {started}: {}{key} args={}",
-                                nested_call.name,
-                                preview(&nested_call.arguments)
-                            ));
-                        }
-                        let session_id = &session_id;
-                        let script_cancel = &script_cancel;
-                        in_flight.push(Box::pin(async move {
-                            let result = match prepared {
-                                Ok((target, arguments)) => dispatch.execute(target, &arguments, session_id, nested_key.as_deref(), script_cancel).await,
-                                Err(result) => result,
-                            };
-                            NestedCompletion { call: nested_call, result, key: nested_key, durable }
-                        }));
+                        // Queue rather than await a free slot: the select must keep
+                        // polling the sandbox so a timeout or cancel is not held hostage
+                        // by eight long-running nested calls.
+                        pending.push_back(QueuedNested {
+                            number: requested,
+                            call: nested_call,
+                            prepared,
+                        });
                     }
                 },
                 Some(completion) = in_flight.next(), if !in_flight.is_empty() => {
@@ -363,6 +409,15 @@ struct NestedCompletion {
     result: tools::ToolResult,
     key: Option<String>,
     durable: bool,
+}
+
+/// A script call accepted by the host but not yet started because the in-flight budget
+/// is full. Preparing (name lookup, argument parse) happens on receipt; the idempotency
+/// key and the durable start record are only written when a slot frees.
+struct QueuedNested {
+    number: usize,
+    call: codemode::NestedCall,
+    prepared: std::result::Result<(Target, Value), tools::ToolResult>,
 }
 
 struct CodemodeOutput {

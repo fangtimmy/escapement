@@ -77,10 +77,11 @@ impl<F: BackendFactory> Engine<F> {
             match result {
                 Ok(completion) => break (assistant, Ok((completion, text, reasoning))),
                 Err(error) if attempt < MAX_ATTEMPTS && is_transient(&error) => {
+                    let message = error.to_string();
                     self.commit_batch(
                         journal,
                         agent_id,
-                        [failed_assistant(assistant, None, text)],
+                        [failed_assistant(assistant, None, text, Some(message))],
                         &[],
                     )?;
                     retry_delay(attempt).await;
@@ -93,10 +94,11 @@ impl<F: BackendFactory> Engine<F> {
             Ok(value) => value,
             Err((error, text)) => {
                 let interrupted = matches!(error, Error::Cancelled);
+                let message = error.to_string();
                 let event = if interrupted {
                     interrupted_assistant(assistant, Outcome::Interrupted, text)
                 } else {
-                    failed_assistant(assistant, None, text)
+                    failed_assistant(assistant, None, text, Some(message))
                 };
                 self.commit_batch(journal, agent_id, [event], &[])?;
                 let preempted = operation.finish();
@@ -124,7 +126,10 @@ impl<F: BackendFactory> Engine<F> {
                 text,
                 reasoning: String::new(),
                 calls: Vec::new(),
-                response: completion.response,
+                response: crate::session::ResponseMeta {
+                    error: Some(error.to_string()),
+                    ..completion.response
+                },
             }];
             events.extend(usage);
             if length && operation.continuation() {
@@ -265,32 +270,39 @@ impl<F: BackendFactory> Engine<F> {
 }
 
 /// Attempts per model request, including the first one.
-const MAX_ATTEMPTS: u32 = 3;
+pub(super) const MAX_ATTEMPTS: u32 = 3;
 
-/// Transport-level failures worth retrying. Validation failures (`length`, malformed
-/// batches, empty completions) are not: repeating the same request cannot fix them.
-fn is_transient(error: &Error) -> bool {
-    let Error::Upstream(message) = error else {
-        return false;
-    };
-    let message = message.to_ascii_lowercase();
-    [
-        "connection",
-        "timed out",
-        "timeout",
-        "temporarily",
-        "overloaded",
-        "rate limit",
-        "too many requests",
-        "502",
-        "503",
-        "504",
-    ]
-    .iter()
-    .any(|needle| message.contains(needle))
+/// Only failures the provider layer classified as retryable are retried. The
+/// classification happens where the status/transport error is still visible; by the
+/// time an error reaches here its message has lost that structure.
+pub(super) fn is_transient(error: &Error) -> bool {
+    matches!(error, Error::Transient(_))
 }
 
-async fn retry_delay(attempt: u32) {
+/// Send a request whose response is not journalled per attempt (checkpoint summaries).
+/// Transport failures are retried with the same budget as a reply; validation failures
+/// are returned immediately.
+pub(super) async fn stream_with_retry<B: ChatBackend>(
+    backend: &B,
+    compiled: session::CompiledRequest,
+    cancel: Cancel,
+) -> Result<Completion> {
+    let mut attempt = 0u32;
+    loop {
+        attempt += 1;
+        let result = backend
+            .stream(compiled.clone(), StreamSink::new(|_| {}), cancel.clone())
+            .await;
+        match result {
+            Err(error) if attempt < MAX_ATTEMPTS && is_transient(&error) => {
+                retry_delay(attempt).await;
+            }
+            result => return result,
+        }
+    }
+}
+
+pub(super) async fn retry_delay(attempt: u32) {
     // Exponential backoff with a little jitter so two agents do not retry in lockstep.
     let base = 250u64 << (attempt.saturating_sub(1));
     let jitter = std::time::SystemTime::now()
@@ -300,7 +312,12 @@ async fn retry_delay(attempt: u32) {
     tokio::time::sleep(std::time::Duration::from_millis(base + jitter)).await;
 }
 
-fn failed_assistant(assistant: Seq, finish: Option<Finish>, text: String) -> Event {
+fn failed_assistant(
+    assistant: Seq,
+    finish: Option<Finish>,
+    text: String,
+    error: Option<String>,
+) -> Event {
     Event::AssistantFinished {
         assistant,
         status: Outcome::Failed,
@@ -308,7 +325,10 @@ fn failed_assistant(assistant: Seq, finish: Option<Finish>, text: String) -> Eve
         text,
         reasoning: String::new(),
         calls: Vec::new(),
-        response: Default::default(),
+        response: crate::session::ResponseMeta {
+            error,
+            ..Default::default()
+        },
     }
 }
 

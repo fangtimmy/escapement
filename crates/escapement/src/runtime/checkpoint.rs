@@ -1,7 +1,10 @@
 //! Format 2 context checkpoints at settled model boundaries.
 
+use std::collections::HashSet;
+
+use super::model::stream_with_retry;
 use super::{BackendFactory, Engine};
-use crate::provider::{Cancel, ChatBackend, ModelInfo, StreamSink};
+use crate::provider::{Cancel, ModelInfo};
 use crate::session::{self, CompiledRequest, Event, Finish, Outcome, Seq, Session};
 use crate::store::ProviderModelRow;
 use crate::{Error, Result};
@@ -36,30 +39,42 @@ impl<F: BackendFactory> Engine<F> {
 
         let keep_budget = self.limits.keep_recent_tokens.min(soft_budget / 2);
         let cut = session::checkpoint_cut(journal, keep_budget);
-        let already = cut.is_some_and(|cut| {
-            journal.entries().iter().rev()
-                .take_while(|entry| entry.seq > journal.state().floor())
-                .any(|entry| matches!(entry.event, Event::CheckpointStart { keep_from, .. } if keep_from == cut))
+        let floor = journal.state().floor();
+        let recent = journal
+            .entries()
+            .iter()
+            .rev()
+            .take_while(|entry| entry.seq > floor);
+        let completed: HashSet<Seq> = recent
+            .clone()
+            .filter_map(|entry| match &entry.event {
+                Event::CheckpointEnd {
+                    checkpoint,
+                    status: Outcome::Completed,
+                    ..
+                } => Some(*checkpoint),
+                _ => None,
+            })
+            .collect();
+        // A failed checkpoint at the same cut must not look like a completed one: it is
+        // named separately and not retried until the cut moves (new history).
+        let attempt = cut.and_then(|cut| {
+            recent.clone().find_map(|entry| match &entry.event {
+                Event::CheckpointStart { keep_from, .. } if *keep_from == cut => Some(entry.seq),
+                _ => None,
+            })
         });
         match cut {
             None => {
-                self.commit(
-                    journal,
-                    agent,
-                    Event::CompactionSkipped {
-                        reason: "no_cut".into(),
-                    },
-                )?;
+                self.skip(journal, agent, "no_cut")?;
                 checked_context(journal, first?, hard_budget)
             }
-            Some(_) if already => {
-                self.commit(
-                    journal,
-                    agent,
-                    Event::CompactionSkipped {
-                        reason: "already_checkpointed".into(),
-                    },
-                )?;
+            Some(_) if attempt.is_some_and(|seq| completed.contains(&seq)) => {
+                self.skip(journal, agent, "already_checkpointed")?;
+                checked_context(journal, first?, hard_budget)
+            }
+            Some(_) if attempt.is_some() => {
+                self.skip(journal, agent, "previous_attempt_failed")?;
                 checked_context(journal, first?, hard_budget)
             }
             Some(cut) => {
@@ -68,17 +83,37 @@ impl<F: BackendFactory> Engine<F> {
                 let request = compile(journal)?;
                 let checked = checked_context(journal, request, hard_budget);
                 if checked.is_err() {
-                    self.commit(
-                        journal,
-                        agent,
-                        Event::CompactionSkipped {
-                            reason: "still_over_budget".into(),
-                        },
-                    )?;
+                    self.skip(journal, agent, "still_over_budget")?;
                 }
                 checked
             }
         }
+    }
+
+    /// Record why this request proceeded without compacting. The same reason at the same
+    /// context floor is only written once: repeating it on every model step adds journal
+    /// noise without adding information.
+    fn skip(&self, journal: &mut Session, agent: &str, reason: &str) -> Result<()> {
+        let floor = journal.state().floor();
+        let seen = journal
+            .entries()
+            .iter()
+            .rev()
+            .take_while(|entry| entry.seq > floor)
+            .any(|entry| {
+                matches!(&entry.event, Event::CompactionSkipped { reason: recorded } if recorded.as_str() == reason)
+            });
+        if seen {
+            return Ok(());
+        }
+        self.commit(
+            journal,
+            agent,
+            Event::CompactionSkipped {
+                reason: reason.into(),
+            },
+        )?;
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -119,9 +154,7 @@ impl<F: BackendFactory> Engine<F> {
                         .context_window
                         .saturating_sub(request.max_output_tokens) =>
             {
-                backend
-                    .stream(compiled, StreamSink::new(|_| {}), cancel.clone())
-                    .await
+                stream_with_retry(&backend, compiled, cancel.clone()).await
             }
             Ok(_) => Err(Error::Upstream(
                 "summary input does not fit in the context window".into(),

@@ -472,6 +472,19 @@ impl<F: BackendFactory> Engine<F> {
     /// `DELETE` the history must stay readable (spec §9), so nothing on the read path may
     /// require the agent row to exist.
     pub fn session(&self, session_id: &str) -> Result<Session> {
+        // Check the stored format before deserializing any entry. A retired format may
+        // contain event variants this build cannot parse; the caller should get a clean
+        // `FormatVersion`, not an "unknown variant" JSON error from somewhere inside.
+        match self.store.session_format(session_id) {
+            Ok(found) if found != session::FORMAT_VERSION => {
+                return Err(Error::FormatVersion {
+                    found,
+                    expected: session::FORMAT_VERSION,
+                });
+            }
+            Ok(_) | Err(Error::NotFound) => {}
+            Err(error) => return Err(error),
+        }
         let entries = self.store.all_entries(session_id)?;
         Session::open(session_id, entries, self.limits.clone())
     }

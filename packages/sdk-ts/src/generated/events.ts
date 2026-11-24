@@ -249,6 +249,11 @@ export interface Call {
 }
 export interface ResponseMeta {
   /**
+   * Why a failed attempt failed. Successful turns leave it empty. This is the only
+   * durable record of the transport error that triggered a retry.
+   */
+  error?: string | null;
+  /**
    * Provider response id, when it gives one.
    */
   id?: string | null;

@@ -4,8 +4,9 @@
 /// where the two overlap (see docs/spec/core.md §4.4).
 #[derive(Clone, Debug)]
 pub struct Limits {
-    /// One streamed delta.
-    pub max_delta_bytes: usize,
+    /// One tool call's JSON arguments. Generous because a single call may carry a
+    /// whole file or a batch payload; the entry limit still bounds the journal.
+    pub max_arguments_bytes: usize,
     /// One assistant turn's total generated text plus reasoning.
     pub max_assistant_bytes: usize,
     /// Serialized size of a single journal entry (images included).
@@ -31,7 +32,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            max_delta_bytes: 256 * 1024,
+            max_arguments_bytes: 1024 * 1024,
             max_assistant_bytes: 4 * 1024 * 1024,
             max_entry_bytes: 24 * 1024 * 1024,
             max_image_bytes: 4 * 1024 * 1024,

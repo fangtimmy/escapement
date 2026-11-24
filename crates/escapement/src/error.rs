@@ -44,6 +44,12 @@ pub enum Error {
 
     #[error("upstream: {0}")]
     Upstream(String),
+
+    /// An upstream failure that may succeed if the same request is sent again:
+    /// connection loss, timeout, 408, 429 or any 5xx. Format and validation failures
+    /// stay `Upstream` so a retry cannot replay a bad request.
+    #[error("upstream: {0}")]
+    Transient(String),
 }
 
 impl Error {
@@ -58,7 +64,7 @@ impl Error {
             Error::Json(_) | Error::Store(_) | Error::Io(_) => "internal",
             Error::NotFound => "not_found",
             Error::Conflict(_) | Error::Cancelled => "conflict",
-            Error::Upstream(_) => "upstream_error",
+            Error::Upstream(_) | Error::Transient(_) => "upstream_error",
         }
     }
 }

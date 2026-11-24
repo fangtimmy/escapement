@@ -67,8 +67,17 @@ Escapement 目前是“一个 daemon + HTTP API”，不是发布到 crates.io �
   `CompactionStart/End`；新增/保留 `AssistantFinished`、`CheckpointStart/End`。
 - `Purpose` 删除；`AssistantStart.purpose` 和 `RunStart.compact` 字段删除。
 - `Session::create_with_format`、`Engine::create_agent_with_format`、
-  `Session::compile_at`、`compile_compaction` / `context_tokens` / `should_compact` /
-  `keep_from` 删除。
+  `compile_compaction` / `context_tokens` / `should_compact` / `keep_from` 删除。
+- `Session::compile_at` **保留**：按 `assistant.start.context` 与记录的 `RequestSnapshot`
+  重建历史请求，是审计单个 turn 的入口。
+- `Limits::max_delta_bytes` 改名为 `max_arguments_bytes`（默认 1 MiB），只限工具参数；
+  流式 delta 已不存在。
+- `ResponseMeta` 新增 `error`（加性字段）：失败尝试记录原因。旧 journal 没有它仍可读。
+- `context.compaction.skipped.reason` 新增 `previous_attempt_failed`：该切点的上一次
+  checkpoint 失败，等切点随新历史移动后再试；同一 floor 下同一原因只写一次。
+- `Error` 新增 `Transient`：provider 层把连接/超时/408/429/5xx 归入这一类，模型请求
+  最多尝试 3 次。对 `Error` 做穷举匹配的代码要同时处理 `Upstream` 和 `Transient`。
+  两者在 HTTP 上都映射为 `upstream_error`（502），协议不变。
 - `Store::accept_delivery` 不再接收 `target_run`；`Store::insert_session` 不再接收
   format 参数。
 - 对事件做穷举匹配的代码必须按新枚举重写；只走 HTTP 的项目不受影响。

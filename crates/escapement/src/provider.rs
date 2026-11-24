@@ -298,6 +298,57 @@ pub fn snapshot_hash(base_url: &str, api_key: &str, model: &str, metadata: &Valu
         .collect()
 }
 
+/// Failures that are worth repeating: the request never had a side effect, so a
+/// connection reset, timeout, throttling response or server error can be retried.
+/// Client errors (400/401/404/... and malformed responses) are not.
+fn retryable_status(status: reqwest::StatusCode) -> bool {
+    status.is_server_error()
+        || status == reqwest::StatusCode::REQUEST_TIMEOUT
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+}
+
+/// Classify a reqwest failure by where it happened, not by matching its text. A
+/// transport/body failure may be retried; a request-builder or decode failure may not.
+fn transport_error(error: reqwest::Error) -> Error {
+    let retryable =
+        error.is_timeout() || error.is_connect() || error.is_body() || error.is_decode();
+    let message = error.to_string();
+    if retryable {
+        Error::Transient(message)
+    } else {
+        Error::Upstream(message)
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::retryable_status;
+    use reqwest::StatusCode;
+
+    #[test]
+    fn only_server_throttling_and_timeout_statuses_are_retryable() {
+        for status in [
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::GATEWAY_TIMEOUT,
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::REQUEST_TIMEOUT,
+        ] {
+            assert!(retryable_status(status), "{status} should be retried");
+        }
+        for status in [
+            StatusCode::BAD_REQUEST,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ] {
+            assert!(!retryable_status(status), "{status} must not be retried");
+        }
+    }
+}
+
 impl ChatBackend for Gateway {
     #[allow(clippy::manual_async_fn)]
     fn stream<'a>(
@@ -318,15 +369,17 @@ impl ChatBackend for Gateway {
             let response = tokio::select! {
                 biased;
                 _ = cancel.wait() => return Err(Error::Cancelled),
-                response = send => response.map_err(|error| Error::Upstream(error.to_string()))?,
+                response = send => response.map_err(transport_error)?,
             };
             if !response.status().is_success() {
                 let status = response.status();
                 let text = response.text().await.unwrap_or_default();
-                return Err(Error::Upstream(format!(
-                    "gateway returned {status}: {}",
-                    text.trim()
-                )));
+                let message = format!("gateway returned {status}: {}", text.trim());
+                return Err(if retryable_status(status) {
+                    Error::Transient(message)
+                } else {
+                    Error::Upstream(message)
+                });
             }
 
             let content_type = response
@@ -357,7 +410,7 @@ impl ChatBackend for Gateway {
                     chunk = stream.next() => chunk,
                 };
                 let Some(chunk) = chunk else { break };
-                let chunk = chunk.map_err(|error| Error::Upstream(error.to_string()))?;
+                let chunk = chunk.map_err(transport_error)?;
                 buffer.extend_from_slice(&chunk);
                 if let Some(last) = buffer.iter().rposition(|&byte| byte == b'\n') {
                     for line in buffer[..last].split(|&byte| byte == b'\n') {

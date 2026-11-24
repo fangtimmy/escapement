@@ -804,5 +804,5 @@ fn validate_arguments_size(arguments: &serde_json::Value, seq: Seq, limits: &Lim
     let len = serde_json::to_vec(arguments)
         .map(|v| v.len())
         .unwrap_or(usize::MAX);
-    require_limit(len <= limits.max_delta_bytes * 4, seq, "arguments bytes")
+    require_limit(len <= limits.max_arguments_bytes, seq, "arguments bytes")
 }

@@ -881,6 +881,13 @@
     "ResponseMeta": {
       "type": "object",
       "properties": {
+        "error": {
+          "description": "Why a failed attempt failed. Successful turns leave it empty. This is the only\ndurable record of the transport error that triggered a retry.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "id": {
           "description": "Provider response id, when it gives one.",
           "type": [

@@ -35,6 +35,9 @@ struct Scripted {
     fail: bool,
     /// A provider error with a specific message, for retry classification.
     fail_with: Option<String>,
+    /// Whether `fail_with` is a retryable transport failure (as the gateway would
+    /// classify a timeout/429/5xx) rather than a validation failure.
+    fail_transient: bool,
 }
 
 type Hook = Arc<dyn Fn(u32) + Send + Sync>;
@@ -90,7 +93,11 @@ impl ChatBackend for FakeBackend {
                 release.notified().await;
             }
             if let Some(message) = &turn.fail_with {
-                return Err(Error::Upstream(message.clone()));
+                return Err(if turn.fail_transient {
+                    Error::Transient(message.clone())
+                } else {
+                    Error::Upstream(message.clone())
+                });
             }
             if turn.fail {
                 return Err(Error::Upstream("scripted failure".into()));
@@ -638,6 +645,7 @@ async fn a_transient_stream_failure_is_retried() {
     let h = Harness::new(vec![
         Scripted {
             fail_with: Some("provider stream error: connection lost mid-reply".into()),
+            fail_transient: true,
             ..Default::default()
         },
         Scripted {
@@ -679,6 +687,243 @@ async fn a_transient_stream_failure_is_retried() {
         }
     ));
     assert_eq!(h.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_transient_failure_stops_after_three_attempts_and_keeps_each_reason() {
+    let h = Harness::new(vec![
+        Scripted {
+            fail_with: Some("gateway returned 503 Service Unavailable".into()),
+            fail_transient: true,
+            ..Default::default()
+        },
+        Scripted {
+            fail_with: Some("gateway returned 503 Service Unavailable".into()),
+            fail_transient: true,
+            ..Default::default()
+        },
+        Scripted {
+            fail_with: Some("gateway returned 503 Service Unavailable".into()),
+            fail_transient: true,
+            ..Default::default()
+        },
+        Scripted {
+            text: "must not be reached".into(),
+            ..Default::default()
+        },
+    ])
+    .await;
+    h.deliver(Inject::Turn, "hi");
+    let error = h.engine.run(&h.agent).await.unwrap_err();
+    assert!(matches!(error, Error::Transient(_)), "{error:?}");
+    assert_eq!(h.requests.lock().unwrap().len(), 3);
+    let journal = h.journal();
+    let failed = journal
+        .entries()
+        .iter()
+        .filter_map(|entry| match &entry.event {
+            Event::AssistantFinished {
+                status: Outcome::Failed,
+                response,
+                ..
+            } => Some(response.error.as_deref()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(failed.len(), 3);
+    assert!(
+        failed
+            .iter()
+            .all(|error| error.is_some_and(|text| text.contains("503"))),
+        "{failed:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_non_transient_failure_is_not_retried_even_when_its_text_looks_transient() {
+    let h = Harness::new(vec![
+        Scripted {
+            fail_with: Some("connection lost while reading the request".into()),
+            fail_transient: false,
+            ..Default::default()
+        },
+        Scripted {
+            text: "must not be reached".into(),
+            ..Default::default()
+        },
+    ])
+    .await;
+    h.deliver(Inject::Turn, "hi");
+    let error = h.engine.run(&h.agent).await.unwrap_err();
+    assert!(matches!(error, Error::Upstream(_)), "{error:?}");
+    assert_eq!(h.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_failed_attempt_records_the_transport_error() {
+    let h = Harness::new(vec![
+        Scripted {
+            fail_with: Some("connection reset by peer".into()),
+            fail_transient: true,
+            ..Default::default()
+        },
+        Scripted {
+            text: "recovered".into(),
+            ..Default::default()
+        },
+    ])
+    .await;
+    h.deliver(Inject::Turn, "hi");
+    h.run().await;
+    let journal = h.journal();
+    let reason = journal
+        .entries()
+        .iter()
+        .find_map(|entry| match &entry.event {
+            Event::AssistantFinished {
+                status: Outcome::Failed,
+                response,
+                ..
+            } => response.error.clone(),
+            _ => None,
+        });
+    assert!(
+        reason
+            .as_ref()
+            .is_some_and(|text| text.contains("connection reset")),
+        "{reason:?}"
+    );
+}
+
+#[tokio::test]
+async fn compile_at_rebuilds_the_request_a_recorded_turn_saw() {
+    let h = Harness::new(vec![
+        Scripted {
+            text: "first reply".into(),
+            ..Default::default()
+        },
+        Scripted {
+            text: "second reply".into(),
+            ..Default::default()
+        },
+    ])
+    .await;
+    h.deliver(Inject::Turn, "first question");
+    h.run().await;
+    h.deliver(Inject::Turn, "second question");
+    h.run().await;
+    let journal = h.journal();
+    let first = journal
+        .entries()
+        .iter()
+        .find(|entry| matches!(entry.event, Event::AssistantStart { .. }))
+        .unwrap()
+        .seq;
+    let compiled = escapement::session::compile_at(&journal, first).unwrap();
+    let request = serde_json::to_string(&compiled.messages).unwrap();
+    assert!(request.contains("first question"), "{request}");
+    assert!(!request.contains("second question"), "{request}");
+    // The recorded context is the boundary before the assistant start.
+    assert!(!request.contains("first reply"), "{request}");
+}
+
+#[tokio::test]
+async fn a_repeated_skip_reason_is_recorded_once() {
+    let h = Harness::with_window(
+        20_000,
+        vec![
+            Scripted {
+                calls: vec![Call {
+                    wire_id: "c1".into(),
+                    name: "read".into(),
+                    arguments: json!({ "path": "note.txt" }),
+                }],
+                ..Default::default()
+            },
+            Scripted {
+                text: "done".into(),
+                ..Default::default()
+            },
+        ],
+    )
+    .await;
+    std::fs::write(h.dir.join("workspace/note.txt"), "note").unwrap();
+    h.deliver(Inject::Turn, &"x".repeat(45_500));
+    h.run().await;
+    let journal = h.journal();
+    let reasons = journal
+        .entries()
+        .iter()
+        .filter_map(|entry| match &entry.event {
+            Event::CompactionSkipped { reason } => Some(reason.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(reasons, ["no_cut"]);
+    assert_eq!(h.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_failed_checkpoint_is_not_mistaken_for_a_completed_one() {
+    let limits = Limits {
+        keep_recent_tokens: 1,
+        ..Limits::default()
+    };
+    let h = Harness::with_limits(
+        20_000,
+        limits,
+        vec![
+            Scripted {
+                text: "old reply".into(),
+                ..Default::default()
+            },
+            // The automatic checkpoint before the next request fails.
+            Scripted {
+                fail: true,
+                ..Default::default()
+            },
+            Scripted {
+                calls: vec![Call {
+                    wire_id: "c1".into(),
+                    name: "read".into(),
+                    arguments: json!({ "path": "note.txt" }),
+                }],
+                ..Default::default()
+            },
+            Scripted {
+                text: "done".into(),
+                ..Default::default()
+            },
+        ],
+    )
+    .await;
+    std::fs::write(h.dir.join("workspace/note.txt"), "note").unwrap();
+    h.deliver(Inject::Turn, "old question");
+    h.run().await;
+    h.deliver(Inject::Turn, &"x".repeat(45_500));
+    h.run().await;
+    let journal = h.journal();
+    let starts = journal
+        .entries()
+        .iter()
+        .filter(|entry| matches!(entry.event, Event::CheckpointStart { .. }))
+        .count();
+    assert_eq!(
+        starts, 1,
+        "a failed checkpoint must not be retried at the same cut"
+    );
+    let reasons = journal
+        .entries()
+        .iter()
+        .filter_map(|entry| match &entry.event {
+            Event::CompactionSkipped { reason } => Some(reason.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(reasons, ["previous_attempt_failed"]);
+    // old turn + failed summary + tool-call reply + final reply
+    assert_eq!(h.requests.lock().unwrap().len(), 4);
+    assert_eq!(h.agent_row().status, "idle");
 }
 
 #[tokio::test]
@@ -1005,6 +1250,64 @@ async fn a_failed_compaction_does_not_move_the_floor() {
 }
 
 #[tokio::test]
+async fn a_transient_summary_failure_is_retried_before_compaction_gives_up() {
+    let limits = Limits {
+        keep_recent_tokens: 1,
+        ..Limits::default()
+    };
+    let harness = Harness::with_limits(
+        20_000,
+        limits,
+        vec![
+            Scripted {
+                text: "old reply".into(),
+                ..Default::default()
+            },
+            Scripted {
+                fail_with: Some("gateway returned 503 Service Unavailable".into()),
+                fail_transient: true,
+                ..Default::default()
+            },
+            Scripted {
+                text: "summary of the old turn".into(),
+                ..Default::default()
+            },
+            Scripted {
+                text: "after compaction".into(),
+                ..Default::default()
+            },
+        ],
+    )
+    .await;
+    harness.deliver(Inject::Turn, "old question");
+    harness.run().await;
+    harness.deliver(Inject::Turn, &"x".repeat(45_500));
+    harness.run().await;
+
+    let journal = harness.journal();
+    let completed = journal
+        .entries()
+        .iter()
+        .filter(|entry| {
+            matches!(
+                &entry.event,
+                Event::CheckpointEnd {
+                    status: Outcome::Completed,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(completed, 1);
+    assert!(journal.state().floor() > 0);
+    // old reply + failed summary + retried summary + reply
+    assert_eq!(harness.requests.lock().unwrap().len(), 4);
+    let last = serde_json::to_string(&harness.requests.lock().unwrap()[3]["messages"]).unwrap();
+    assert!(last.contains("<summary>"), "{last}");
+    assert!(last.contains("summary of the old turn"), "{last}");
+}
+
+#[tokio::test]
 async fn an_image_for_a_text_only_model_is_stored_as_text() {
     let harness = Harness::new(vec![Scripted {
         text: "saw something".into(),
@@ -1325,6 +1628,76 @@ async fn unknown_tools_are_rejected_without_a_start_event() {
         )
     });
     assert!(rejected);
+}
+
+#[tokio::test]
+async fn a_legacy_database_is_refused_before_its_entries_are_parsed() {
+    let dir = std::env::temp_dir().join(format!(
+        "escapement-legacy-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("escapement.db");
+    let store = Arc::new(Store::open(&db).unwrap());
+    let provider_model = store_with_model(&store, 100_000, false);
+    let engine = Engine::with_store(
+        store.clone(),
+        FakeFactory {
+            script: Arc::new(Mutex::new(VecDeque::new())),
+            requests: Arc::new(Mutex::new(Vec::new())),
+            hook: Arc::new(Mutex::new(None)),
+        },
+        Limits::default(),
+        dir.clone(),
+    );
+    let agent = engine
+        .create_agent(CreateAgent {
+            format_version: None,
+            id: None,
+            name: "legacy".into(),
+            instructions: "You are a test agent.".into(),
+            provider_model,
+            reasoning: None,
+            tools: None,
+            code_mode: Some(false),
+            mcp_servers: Default::default(),
+            compaction_prompt: None,
+            cwd: Some(dir.join("workspace").display().to_string()),
+            environment: None,
+        })
+        .await
+        .unwrap();
+    // Make the header old and replace an entry with an event this build cannot parse.
+    // The format check must win: a clean FormatVersion, not an unknown-variant JSON error.
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute(
+        "UPDATE sessions SET format_version = 1 WHERE id = ?1",
+        [&agent.session_id],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE entries SET body = ?1 WHERE session_id = ?2 AND seq = 1",
+        rusqlite::params![
+            r#"{"seq":1,"at":"x","type":"assistant_delta","assistant":0,"text":"old"}"#,
+            &agent.session_id
+        ],
+    )
+    .unwrap();
+    let error = engine.session(&agent.session_id).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            Error::FormatVersion {
+                found: 1,
+                expected: 2
+            }
+        ),
+        "{error:?}"
+    );
 }
 
 #[tokio::test]
@@ -2293,6 +2666,63 @@ async fn a_script_timeout_stops_the_sandbox() {
         .collect::<String>();
     assert!(text.to_lowercase().contains("timed out"), "{text}");
     assert!(text.contains("before"), "partial output survived: {text}");
+}
+
+#[tokio::test]
+async fn a_script_timeout_is_observed_while_backpressure_is_full() {
+    // Twelve calls fill the eight-slot budget, so the ninth arrives while every slot is
+    // busy. The deadline must still fire: waiting for a slot must not hide the sandbox's
+    // timer or a cancellation.
+    let script = "// @options: {\"timeout_ms\": 300}\n\
+const calls = [];\nfor (let i = 0; i < 12; i++) calls.push(tools.bash({ command: \"sleep 30\" }));\nawait Promise.allSettled(calls);\nreturn \"finished\";\n";
+    let harness = Harness::new(vec![
+        Scripted {
+            calls: vec![Call {
+                name: "codemode".into(),
+                arguments: json!({ "code": script }),
+                wire_id: "w1".into(),
+            }],
+            ..Default::default()
+        },
+        Scripted {
+            text: "done".into(),
+            ..Default::default()
+        },
+    ])
+    .await
+    .with_code_mode()
+    .await;
+    harness.deliver(Inject::Turn, "go");
+    let started = std::time::Instant::now();
+    harness.run().await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "a 300 ms deadline took {elapsed:?} while slots were full"
+    );
+    let journal = harness.journal();
+    let (content, status) = journal
+        .entries()
+        .iter()
+        .find_map(|entry| match &entry.event {
+            Event::ToolEnd {
+                content, status, ..
+            } => Some((content, *status)),
+            _ => None,
+        })
+        .expect("codemode result");
+    assert!(
+        matches!(status, ToolOutcome::Failed | ToolOutcome::Interrupted),
+        "{status:?}"
+    );
+    let text = content
+        .iter()
+        .filter_map(Content::as_text)
+        .collect::<String>();
+    assert!(
+        text.to_lowercase().contains("timed out") || text.to_lowercase().contains("interrupt"),
+        "{text}"
+    );
 }
 
 #[tokio::test]

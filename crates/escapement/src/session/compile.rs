@@ -59,6 +59,43 @@ pub fn compile(
     compile_reply(journal, capabilities, max_output_tokens)
 }
 
+/// Rebuild the exact request behind a recorded `assistant.start` (or `checkpoint.start`)
+/// from its `context` seq and its recorded projection snapshot, instead of compiling the
+/// current head with today's configuration.
+///
+/// This is the audit entry point promised by `RequestSnapshot`: after a run has moved on,
+/// it answers "what did the model actually see for that turn?".
+pub fn compile_at(journal: &Session, assistant: Seq) -> Result<CompiledRequest> {
+    let invalid = |reason| Error::Invalid {
+        seq: assistant,
+        reason,
+    };
+    let index = usize::try_from(assistant).map_err(|_| invalid("assistant seq out of range"))?;
+    let Some(entry) = journal.entries().get(index) else {
+        return Err(invalid("not an assistant start"));
+    };
+    match &entry.event {
+        Event::CheckpointStart {
+            context,
+            keep_from,
+            request,
+        } => {
+            let prefix = journal.prefix(*context)?;
+            super::compaction::compile_checkpoint(&prefix, *keep_from, *request)
+        }
+        Event::AssistantStart {
+            context, request, ..
+        } => {
+            if request.compile_version != super::COMPILE_VERSION {
+                return Err(invalid("unsupported compile version"));
+            }
+            let prefix = journal.prefix(*context)?;
+            compile(&prefix, request.capabilities, request.max_output_tokens)
+        }
+        _ => Err(invalid("not an assistant start")),
+    }
+}
+
 fn compile_reply(
     journal: &Session,
     capabilities: Capabilities,

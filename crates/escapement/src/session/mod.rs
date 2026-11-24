@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use crate::{Error, Limits, Result};
 
 pub(crate) use compaction::{checkpoint_cut, compile_checkpoint, projected_tokens};
-pub use compile::{CompiledRequest, compile};
+pub use compile::{CompiledRequest, compile, compile_at};
 pub use config::{McpBinding, McpServer, McpServers, RequestConfig};
 pub use state::{CompactionInfo, State};
 
@@ -264,6 +264,10 @@ pub struct ResponseMeta {
     pub id: Option<String>,
     #[serde(default)]
     pub model: String,
+    /// Why a failed attempt failed. Successful turns leave it empty. This is the only
+    /// durable record of the transport error that triggered a retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Journal events. `deny_unknown_fields` keeps a newer writer from silently feeding

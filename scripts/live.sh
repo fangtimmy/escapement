@@ -12,6 +12,7 @@
 #   scripts/live.sh rewind [model] truncate a journal and continue after it
 #   scripts/live.sh formats       assert only format 2 exists
 #   scripts/live.sh idempotency   create the same agent id twice
+#   scripts/live.sh race [n]      fire two creates with the same id at once
 #   scripts/live.sh events <sid>  print a compact journal tail
 #   scripts/live.sh logs          tail the daemon log
 #
@@ -437,6 +438,36 @@ cmd_idempotency() {
     echo "    201 then 200, session $sid1  OK"
 }
 
+# Two creates with the same id race at the database: exactly one must be 201 and the
+# other 200 with the same session. A 500 means the idempotency key is not race-safe.
+cmd_race() {
+    local attempts=${1:-3} model=${2:-$ESCAPEMENT_MODEL} row i id body codes sid1 sid2 p1 p2
+    row=$(ensure_model "$model")
+    echo "==> concurrent create / $model"
+    for i in $(seq 1 "$attempts"); do
+        id="ag_live_race_$$_$i"
+        body=$(jq -nc --arg id "$id" --argjson pm "$row" \
+            '{id:$id,name:"race",instructions:"You are a smoke-test agent.",provider_model:$pm,code_mode:true}')
+        curl -s -o "/tmp/escapement-race-$i-1.json" -w '%{http_code}\n' -X POST "$BASE/agents" \
+            -H "authorization: Bearer $(token)" -H 'content-type: application/json' -d "$body" \
+            > "/tmp/escapement-race-$i-1.code" &
+        p1=$!
+        curl -s -o "/tmp/escapement-race-$i-2.json" -w '%{http_code}\n' -X POST "$BASE/agents" \
+            -H "authorization: Bearer $(token)" -H 'content-type: application/json' -d "$body" \
+            > "/tmp/escapement-race-$i-2.code" &
+        p2=$!
+        wait "$p1" "$p2"
+        codes=$(cat "/tmp/escapement-race-$i-1.code" "/tmp/escapement-race-$i-2.code" | sort | tr '\n' ' ')
+        [[ "$codes" == "200 201 " ]] || die "race $i codes: $codes"
+        sid1=$(jq -r '.session.id' "/tmp/escapement-race-$i-1.json")
+        sid2=$(jq -r '.session.id' "/tmp/escapement-race-$i-2.json")
+        [[ "$sid1" == "$sid2" ]] || die "race $i sessions differ: $sid1 / $sid2"
+        rm -f "/tmp/escapement-race-$i-1.json" "/tmp/escapement-race-$i-2.json" \
+            "/tmp/escapement-race-$i-1.code" "/tmp/escapement-race-$i-2.code"
+    done
+    echo "    $attempts races: one 201 + one 200, same session  OK"
+}
+
 cmd_control() {
     local model failed=0
     for model in "$ESCAPEMENT_MODEL" "$ESCAPEMENT_MODEL_ALT"; do
@@ -481,10 +512,11 @@ case "${1:-}" in
     rewind) shift; cmd_rewind "$@" ;;
     formats) cmd_formats ;;
     idempotency) shift; cmd_idempotency "$@" ;;
+    race) shift; cmd_race "$@" ;;
     events) shift; [[ $# -eq 1 ]] || die "usage: $0 events <session_id>"; cmd_events "$1" ;;
     logs) cmd_logs ;;
     *)
-        sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+        sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
         exit 1
         ;;
 esac
