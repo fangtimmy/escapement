@@ -364,6 +364,10 @@ core 管理 runner 唤醒和停止。`turn`、`compact` 或显式 `start` 可唤
 
 参数名与语义**照抄 pi**（`read/write/edit/bash`），不设 `file_path`、`old_string` 之类的别名——模型对这几个名字最熟。`bash` 的结果文本带退出码、耗时与截断说明（`Command timed out after N seconds` / `Command aborted`）。
 
+`read`、`write`、`edit` 的路径先按 session cwd 做词法规范化，再按 `environment.access` 放行：`read` 可用 `access.read` 与 `access.write`，`write`/`edit` 只用 `access.write`。cwd 永远可读可写，grants 只扩展、不挪动它。越界返回 `invalid_argument`，消息列出允许的根。
+
+`access` 不约束 `bash`：shell 不是沙箱，只靠路径检查冒充隔离是自欺。真正的围栏是容器（§8），本机 `local` 环境就是整台机器。
+
 这四者也是脚本里的 `tools.read/write/edit/bash`；默认 code mode 下模型不直接看到它们（§7.1）。
 
 不做的：异步执行、`yield_time`、`write_stdin`、会话复用、`grep`/`glob`/`ls`/`find`（用 `bash`）、`submit_*` 之类的业务工具。
@@ -458,8 +462,9 @@ trait Environment {
 
 - 容器名由工作目录哈希推导（`escapement-<hash>`）；容器丢了就从磁盘上的工作目录重建。
 - 文件读写走 bind mount，不走 archive API（同一份字节、少一次 tar 往返）。
+- `environment.access` 目前只对 `local` 生效；容器只有 `/workspace` 一个挂载，host 路径没有意义，所以非空的 `access` 在 docker 环境上直接拒绝（`invalid_argument`），不静默忽略。
 - 取消或超时 ⇒ 杀掉容器（Docker 无法单杀一个 exec），标记该环境失效，下一次 `exec` 自动重建。
-- `agent.env` 在创建时定，之后不可改：中途换执行位置会让 journal 无法解释。
+- `agent.env` 在创建时定，之后不可改：中途换执行位置会让 journal 无法解释；`access` 随它一起不可变，要改就重建 agent。
 
 ### 8.3 生命周期
 
@@ -492,7 +497,7 @@ trait Environment {
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| `POST` | `/agents` | 建 agent：`{id?, name, cwd?, instructions, provider_model, reasoning?, tools?, code_mode?, mcp_servers?, compaction_prompt?, environment?}`。创建即建 session（`session.created` + 配置事件），首次返回 `201 {created: true}`；`id`（`ag_[A-Za-z0-9_-]{1,56}`）是幂等键，同 id 重投返回 `200 {created: false}` 与原 agent，session id 由 id 稳定推导 |
+| `POST` | `/agents` | 建 agent：`{id?, name, cwd?, instructions, provider_model, reasoning?, tools?, code_mode?, mcp_servers?, compaction_prompt?, environment?}`。`environment` 形如 `{"kind":"local","access":{"read":["/abs"],"write":["/abs"]}}` 或 `{"kind":"docker","image":"…"}`；`access` 省略即只有 cwd，输出路径必须是绝对路径，未知键拒绝。创建即建 session（`session.created` + 配置事件），首次返回 `201 {created: true}`；`id`（`ag_[A-Za-z0-9_-]{1,56}`）是幂等键，同 id 重投返回 `200 {created: false}` 与原 agent，session id 由 id 稳定推导 |
 | `GET` | `/agents` | 列表，游标；`?status=&include=preview&limit=&cursor=` |
 | `GET` | `/agents/{id}` | 单个 agent（含 status / session_id / last_seq / usage / `provider_model` / `provider_model_pending`） |
 | `PATCH` | `/agents/{id}` | 改配置：`{instructions?, provider_model?, reasoning?, tools?, code_mode?, mcp_servers?, compaction_prompt?, apply?}`。`apply` 默认 `now`，**仅在空闲时允许**，否则 `409 conflict`；`apply=next_turn` 只接受 `provider_model`，运行中也返回 `200`，变更在下一个 run 边界生效 |

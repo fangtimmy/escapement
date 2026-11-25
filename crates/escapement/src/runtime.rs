@@ -26,7 +26,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::codemode;
-use crate::environment::{EnvSpec, Environment};
+use crate::environment::{Access, EnvSpec, Environment};
 use crate::mcp::{self, McpServerInputs};
 use crate::provider::{Cancel, ChatBackend, Gateway, ModelInfo};
 use crate::session::{
@@ -1130,10 +1130,18 @@ fn with_code_mode(mut tools: Vec<ToolDecl>, enabled: bool, limits: &Limits) -> V
 /// Unknown kinds are refused rather than defaulted: silently running on the host when the
 /// caller asked for a container is exactly the kind of surprise that costs a user data.
 fn env_spec(cwd: &str, env: &Value) -> Result<EnvSpec> {
+    let access = parse_access(env.get("access"))?;
     let kind = env.get("kind").and_then(Value::as_str).unwrap_or("local");
     match kind {
-        "local" => Ok(EnvSpec::local(cwd)),
+        "local" => Ok(EnvSpec::local(cwd).with_access(access)),
         "docker" => {
+            if !access.is_empty() {
+                // The container mounts the workspace at /workspace; host paths in a grant
+                // would have no meaning inside it. Refuse rather than silently ignore.
+                return Err(Error::InvalidArgument(
+                    "docker environments do not support access grants yet".into(),
+                ));
+            }
             let image = env.get("image").and_then(Value::as_str).ok_or_else(|| {
                 Error::InvalidArgument("docker environment needs an image".into())
             })?;
@@ -1143,6 +1151,53 @@ fn env_spec(cwd: &str, env: &Value) -> Result<EnvSpec> {
             "unknown environment kind {other:?}"
         ))),
     }
+}
+
+/// `access: {"read": ["…"], "write": ["…"]}`. Unknown keys are refused: a typo must not
+/// quietly widen or narrow what an agent can touch.
+fn parse_access(value: Option<&Value>) -> Result<Access> {
+    let Some(value) = value else {
+        return Ok(Access::default());
+    };
+    let object = value
+        .as_object()
+        .ok_or_else(|| Error::InvalidArgument("access must be an object".into()))?;
+    for key in object.keys() {
+        if key != "read" && key != "write" {
+            return Err(Error::InvalidArgument(format!(
+                "unknown access key {key:?}"
+            )));
+        }
+    }
+    Ok(Access {
+        read: parse_access_roots(object.get("read"))?,
+        write: parse_access_roots(object.get("write"))?,
+    })
+}
+
+fn parse_access_roots(value: Option<&Value>) -> Result<Vec<PathBuf>> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let items = value
+        .as_array()
+        .ok_or_else(|| Error::InvalidArgument("access roots must be an array".into()))?;
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for item in items {
+        let raw = item
+            .as_str()
+            .ok_or_else(|| Error::InvalidArgument("access roots must be strings".into()))?;
+        let path = Path::new(raw);
+        if raw.trim().is_empty() || !path.is_absolute() {
+            return Err(Error::InvalidArgument(format!(
+                "access root {raw:?} must be an absolute path"
+            )));
+        }
+        if !roots.iter().any(|known| known == path) {
+            roots.push(path.to_path_buf());
+        }
+    }
+    Ok(roots)
 }
 
 /// Wall-clock stamp for journal entries: UTC, millisecond precision, RFC3339.
@@ -1166,4 +1221,47 @@ pub async fn resolve_provider_model(
 /// Path helper used by the daemon, kept here so the engine's data layout has one owner.
 pub fn workspace_root(data_dir: &Path) -> PathBuf {
     data_dir.join("workspaces")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{env_spec, parse_access};
+    use serde_json::json;
+    use std::path::PathBuf;
+
+    #[test]
+    fn access_grants_must_be_absolute_and_are_deduplicated() {
+        let access = parse_access(Some(
+            &json!({"read": ["/data/workspaces", "/data/workspaces"]}),
+        ))
+        .unwrap();
+        assert_eq!(access.read, vec![PathBuf::from("/data/workspaces")]);
+        assert!(access.write.is_empty());
+    }
+
+    #[test]
+    fn access_refuses_relative_roots_and_unknown_keys() {
+        assert!(parse_access(Some(&json!({"read": ["data/workspaces"]}))).is_err());
+        assert!(parse_access(Some(&json!({"reed": ["/data"]}))).is_err());
+        assert!(parse_access(Some(&json!({"read": "/data"}))).is_err());
+        assert!(parse_access(None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn docker_environments_refuse_access_grants() {
+        let error = env_spec(
+            "/tmp/ws",
+            &json!({"kind": "docker", "image": "alpine", "access": {"read": ["/data"]}}),
+        )
+        .unwrap_err();
+        assert!(format!("{error}").contains("access grants"), "{error}");
+        assert!(env_spec("/tmp/ws", &json!({"kind": "local"})).is_ok());
+        assert!(
+            env_spec(
+                "/tmp/ws",
+                &json!({"kind": "local", "access": {"read": ["/data"]}})
+            )
+            .is_ok()
+        );
+    }
 }

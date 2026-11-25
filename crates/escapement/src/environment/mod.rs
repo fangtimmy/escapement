@@ -23,7 +23,7 @@ mod docker;
 mod local;
 
 pub use docker::DockerEnvironment;
-pub use local::{EnvSpec, ExecOutcome, LocalEnvironment};
+pub use local::{Access, EnvSpec, ExecOutcome, LocalEnvironment};
 
 use std::path::{Component, Path, PathBuf};
 
@@ -101,6 +101,15 @@ impl Environment {
 /// Lexical, not filesystem-based: a path cannot escape even when the target does not exist
 /// yet, and the same rule applies to a container where "exists" would cost a round trip.
 pub fn resolve_within(root: &Path, raw: &str) -> Result<PathBuf> {
+    resolve_in(root, &[], raw, "workspace")
+}
+
+/// Resolve a model-supplied path against the workspace root plus granted roots.
+///
+/// `kind` only labels the error ("readable" / "writable"). Grants are checked after
+/// lexical normalization, so `..` can neither climb out of the workspace nor be used
+/// to slip past a grant.
+pub fn resolve_in(root: &Path, extra: &[PathBuf], raw: &str, kind: &str) -> Result<PathBuf> {
     if raw.trim().is_empty() {
         return Err(Error::InvalidArgument("empty path".into()));
     }
@@ -124,10 +133,100 @@ pub fn resolve_within(root: &Path, raw: &str) -> Result<PathBuf> {
             other => normalized.push(other),
         }
     }
-    if !normalized.starts_with(root) {
+    if normalized.starts_with(root) || extra.iter().any(|grant| normalized.starts_with(grant)) {
+        return Ok(normalized);
+    }
+    if extra.is_empty() {
         return Err(Error::InvalidArgument(format!(
             "path {raw:?} escapes the workspace"
         )));
     }
-    Ok(normalized)
+    let mut roots = vec![root.display().to_string()];
+    roots.extend(extra.iter().map(|grant| grant.display().to_string()));
+    Err(Error::InvalidArgument(format!(
+        "path {raw:?} is outside the {kind} roots: {}",
+        roots.join(", ")
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{resolve_in, resolve_within};
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn grants_extend_reads_without_moving_the_workspace() {
+        let root = Path::new("/data/workspaces/t1");
+        let shared = PathBuf::from("/data/workspaces");
+        assert_eq!(
+            resolve_in(root, std::slice::from_ref(&shared), "notes.md", "readable").unwrap(),
+            PathBuf::from("/data/workspaces/t1/notes.md")
+        );
+        assert_eq!(
+            resolve_in(
+                root,
+                std::slice::from_ref(&shared),
+                "../_router/x.pdf",
+                "readable"
+            )
+            .unwrap(),
+            PathBuf::from("/data/workspaces/_router/x.pdf")
+        );
+        assert_eq!(
+            resolve_in(
+                root,
+                std::slice::from_ref(&shared),
+                "../t2/a.md",
+                "readable"
+            )
+            .unwrap(),
+            PathBuf::from("/data/workspaces/t2/a.md")
+        );
+    }
+
+    #[test]
+    fn grants_never_widen_writes() {
+        let root = Path::new("/data/workspaces/t1");
+        assert!(resolve_in(root, &[], "../_router/x.pdf", "writable").is_err());
+        assert!(
+            resolve_in(
+                root,
+                &[PathBuf::from("/data/workspaces/t2")],
+                "../_router/x.pdf",
+                "writable"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn grants_cannot_escape_their_roots() {
+        let root = Path::new("/data/workspaces/t1");
+        let shared = PathBuf::from("/data/workspaces");
+        assert!(
+            resolve_in(
+                root,
+                std::slice::from_ref(&shared),
+                "/etc/passwd",
+                "readable"
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_in(
+                root,
+                std::slice::from_ref(&shared),
+                "../../etc/passwd",
+                "readable"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn the_plain_workspace_rule_is_unchanged() {
+        let root = Path::new("/data/workspaces/t1");
+        assert!(resolve_within(root, "a/b.md").is_ok());
+        assert!(resolve_within(root, "../t2/x.md").is_err());
+    }
 }

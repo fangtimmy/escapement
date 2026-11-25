@@ -22,6 +22,27 @@ pub struct EnvSpec {
     pub shell: String,
     /// `Some(image)` ⇒ run in a container from that image instead of on this machine.
     pub docker_image: Option<String>,
+    /// Extra trees the built-in file tools may touch beyond `root`. `bash` ignores this:
+    /// a shell is not a sandbox, and pretending otherwise would be a lie the journal has
+    /// to keep.
+    pub access: Access,
+}
+
+/// Granted roots for `read`/`write`/`edit`, as `(path, may_write)` pairs.
+///
+/// The workspace root is always readable and writable; these extend it without
+/// moving it, so a worker can read the shared tree while still writing its own
+/// directory by default.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Access {
+    pub read: Vec<PathBuf>,
+    pub write: Vec<PathBuf>,
+}
+
+impl Access {
+    pub fn is_empty(&self) -> bool {
+        self.read.is_empty() && self.write.is_empty()
+    }
 }
 
 impl EnvSpec {
@@ -30,6 +51,7 @@ impl EnvSpec {
             root: root.into(),
             shell: "bash".to_string(),
             docker_image: None,
+            access: Access::default(),
         }
     }
 
@@ -38,7 +60,13 @@ impl EnvSpec {
             root: root.into(),
             shell: "sh".to_string(),
             docker_image: Some(image.into()),
+            access: Access::default(),
         }
+    }
+
+    pub fn with_access(mut self, access: Access) -> Self {
+        self.access = access;
+        self
     }
 }
 
@@ -79,14 +107,18 @@ impl LocalEnvironment {
         &self.spec.root
     }
 
-    /// Resolve a model-supplied path inside the workspace. `..` is normalized lexically
-    /// so a path cannot escape even when the target does not exist yet.
-    pub fn resolve(&self, raw: &str) -> Result<PathBuf> {
-        super::resolve_within(&self.spec.root, raw)
+    /// Resolve a model-supplied path for reading: the workspace plus read grants.
+    pub fn resolve_read(&self, raw: &str) -> Result<PathBuf> {
+        super::resolve_in(&self.spec.root, &self.spec.access.read, raw, "readable")
+    }
+
+    /// Resolve a model-supplied path for writing: the workspace plus write grants.
+    pub fn resolve_write(&self, raw: &str) -> Result<PathBuf> {
+        super::resolve_in(&self.spec.root, &self.spec.access.write, raw, "writable")
     }
 
     pub async fn read(&self, path: &str) -> Result<(PathBuf, Vec<u8>)> {
-        let resolved = self.resolve(path)?;
+        let resolved = self.resolve_read(path)?;
         let bytes = tokio::fs::read(&resolved)
             .await
             .map_err(|error| Error::InvalidArgument(format!("read {path}: {error}")))?;
@@ -94,7 +126,7 @@ impl LocalEnvironment {
     }
 
     pub async fn write(&self, path: &str, content: &str) -> Result<PathBuf> {
-        let resolved = self.resolve(path)?;
+        let resolved = self.resolve_write(path)?;
         if let Some(parent) = resolved.parent() {
             tokio::fs::create_dir_all(parent).await.map_err(|error| {
                 Error::InvalidArgument(format!("mkdir {}: {error}", parent.display()))
@@ -303,6 +335,36 @@ mod tests {
         // SIGKILL makes the child disappear; signal 0 only probes for existence.
         let alive = unsafe { libc::kill(child, 0) } == 0;
         assert!(!alive, "background child {child} survived cancellation");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn grants_extend_reads_but_not_writes() {
+        let root = std::env::temp_dir().join(format!("escapement-access-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let shared = root.join("shared");
+        let workspace = root.join("ws");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(shared.join("shared.txt"), b"hello").unwrap();
+        let env = LocalEnvironment::new(
+            EnvSpec::local(&workspace).with_access(Access {
+                read: vec![shared.clone()],
+                write: Vec::new(),
+            }),
+            root.join("out"),
+        )
+        .unwrap();
+
+        let (_, bytes) = env.read("../shared/shared.txt").await.unwrap();
+        assert_eq!(bytes, b"hello");
+        let error = env.write("../shared/new.txt", "x").await.unwrap_err();
+        assert!(
+            format!("{error}").contains("escapes the workspace"),
+            "{error}"
+        );
+        assert!(!shared.join("new.txt").exists());
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }
